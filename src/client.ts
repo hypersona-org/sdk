@@ -3,6 +3,8 @@ import type { ContextLoader } from './rdf.js'
 import type { ShapeBinding } from './shape.js'
 import type { Violation } from './validate.js'
 import { Lws, LwsError } from './lws.js'
+import { bearerFetch } from './oauth.js'
+import type { TokenSource } from './oauth.js'
 import { parseRdf } from './rdf.js'
 import { ShapeMismatchError } from './shape.js'
 
@@ -18,6 +20,12 @@ export interface ClientOptions {
   persona: string
   /** Replace global `fetch`. Whatever it attaches to requests never reaches an error message. */
   fetch?: typeof fetch
+  /**
+   * Hypersona token source, for example an `OAuthSession`. Its token is attached as a Bearer
+   * credential to requests to `base` only; any `Authorization` header the caller's own requests
+   * carry is removed, so no other party's token is forwarded.
+   */
+  auth?: TokenSource
 }
 
 export interface ShapeOptions<T> {
@@ -79,7 +87,8 @@ export interface Client {
 export function createClient(options: ClientOptions): Client {
   const base = trimTrailingSlashes(options.base.trim())
   const persona = options.persona.trim()
-  const doFetch: typeof fetch = options.fetch ?? ((...args) => fetch(...args))
+  const baseFetch: typeof fetch = options.fetch ?? ((...args) => fetch(...args))
+  const doFetch: typeof fetch = options.auth ? bearerFetch(options.auth, base, baseFetch) : baseFetch
   const lws = new Lws(doFetch)
   const json = async (url: string) => {
     const response = await doFetch(url, { cache: 'no-cache', headers: { Accept: 'application/json' } })

@@ -1,0 +1,559 @@
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { createHash } from 'node:crypto'
+import { createServer } from 'node:http'
+import type { Server } from 'node:http'
+import type { AddressInfo } from 'node:net'
+import {
+  OAuthError, OAuthSession, bearerFetch, buildAuthorizationRequest, createAuthorizationMaterial, createClient,
+  discover, exchangeCode, parseCallback, resourceMetadataFromChallenge,
+} from '../src/index.js'
+import { todoShape } from '../src/generated/todo.js'
+import { BASE, PERSONA } from './fake-hypersona.js'
+import { ACCESS_TOKEN, CLIENT_ID, FakeOp, REDIRECT_URI, RESOURCE } from './fake-op.js'
+import type { FakeOpOptions } from './fake-op.js'
+
+// Every test here runs against test/fake-op.ts, a FAKE OP fixture. These tests prove how the SDK
+// builds requests and handles responses. They are not evidence that real OAuth works.
+
+const session = (op: FakeOp, now?: () => number) =>
+  new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: op.fetch, now })
+
+const connect = async (op: FakeOp, s: OAuthSession) => {
+  const request = await s.start()
+  await s.complete(op.authorize(request.href))
+  return request
+}
+
+const failure = async (promise: Promise<unknown>): Promise<OAuthError> => {
+  try {
+    await promise
+  } catch (error) {
+    expect(error).toBeInstanceOf(OAuthError)
+    return error as OAuthError
+  }
+  throw new Error('expected the promise to reject')
+}
+
+afterEach(() => {
+  vi.restoreAllMocks()
+})
+
+describe('discovery (fake OP)', () => {
+  it('reads protected-resource metadata, then the issuer metadata it names', async () => {
+    const found = await discover({ resource: RESOURCE, issuer: BASE, fetch: new FakeOp().fetch })
+    expect(found.resource).toEqual({ resource: RESOURCE, authorizationServers: [BASE] })
+    expect(found.issuer).toEqual({ issuer: BASE, authorizationEndpoint: `${BASE}/authorize`, tokenEndpoint: `${BASE}/token`, issParameterSupported: false })
+  })
+
+  it('falls back to the OpenID configuration document', async () => {
+    const op = new FakeOp()
+    const seen: string[] = []
+    const fetchImpl: typeof fetch = async (input, init) => {
+      const url = String(input)
+      seen.push(url)
+      if (url.endsWith('/.well-known/oauth-authorization-server')) return new Response('', { status: 404 })
+      if (url.endsWith('/.well-known/openid-configuration')) {
+        return new Response(JSON.stringify({ issuer: BASE, authorization_endpoint: `${BASE}/authorize`, token_endpoint: `${BASE}/token` }))
+      }
+      return op.fetch(input, init)
+    }
+    const found = await discover({ resource: RESOURCE, fetch: fetchImpl })
+    expect(found.issuer.tokenEndpoint).toBe(`${BASE}/token`)
+    expect(seen.at(-1)).toBe(`${BASE}/.well-known/openid-configuration`)
+  })
+
+  it('sends no Authorization header during discovery', async () => {
+    const op = new FakeOp()
+    await discover({ resource: RESOURCE, fetch: op.fetch })
+    expect(op.requests.length).toBeGreaterThan(1)
+    expect(op.requests.every(r => !r.headers.has('Authorization'))).toBe(true)
+  })
+
+  it('takes the metadata URL from a 401 challenge', async () => {
+    const op = new FakeOp()
+    const denied = await op.fetch(`${RESOURCE}/storage`)
+    expect(denied.status).toBe(401)
+    const metadata = resourceMetadataFromChallenge(denied)
+    expect(metadata).toBe(`${BASE}/.well-known/oauth-protected-resource/p/${PERSONA}`)
+    expect((await discover({ resource: RESOURCE, resourceMetadata: metadata, fetch: op.fetch })).issuer.issuer).toBe(BASE)
+    expect(resourceMetadataFromChallenge(new Response('', { headers: { 'WWW-Authenticate': 'Bearer realm="x"' } }))).toBeUndefined()
+  })
+
+  it.each<[string, FakeOpOptions, string]>([
+    ['missing protected-resource metadata', { noResourceMetadata: true }, 'not available'],
+    ['an issuer that does not match the metadata URL', { metadataIssuer: 'https://elsewhere.test' }, 'different issuer'],
+    ['an issuer without S256', { withoutS256: true }, 'S256'],
+  ])('fails with discovery_failed on %s', async (_name, options, text) => {
+    const error = await failure(discover({ resource: RESOURCE, fetch: new FakeOp(options).fetch }))
+    expect(error.code).toBe('discovery_failed')
+    expect(error.message).toContain(text)
+  })
+
+  it('fails when the resource names an unexpected authorization server or resource', async () => {
+    const op = new FakeOp()
+    expect((await failure(discover({ resource: RESOURCE, issuer: 'https://accounts.google.com', fetch: op.fetch }))).code).toBe('discovery_failed')
+    const other: typeof fetch = async () => new Response(JSON.stringify({ resource: 'http://other.test/x', authorization_servers: [BASE] }))
+    expect((await failure(discover({ resource: RESOURCE, fetch: other }))).message).toContain('does not describe')
+  })
+
+  it('fails when the network fails or the document is not JSON', async () => {
+    const down: typeof fetch = async () => { throw new TypeError('offline') }
+    expect((await failure(discover({ resource: RESOURCE, fetch: down }))).code).toBe('discovery_failed')
+    const html: typeof fetch = async () => new Response('<html>')
+    expect((await failure(discover({ resource: RESOURCE, fetch: html }))).code).toBe('discovery_failed')
+  })
+
+  it('refuses plain http to a non-local host', async () => {
+    const error = await failure(discover({ resource: 'http://example.com/p/1', fetch: new FakeOp().fetch }))
+    expect(error.code).toBe('invalid_request')
+  })
+})
+
+describe('authorization request (code + PKCE)', () => {
+  it('builds an S256 code request with the Connect button field names', async () => {
+    const request = await session(new FakeOp()).start()
+    const params = new URL(request.href).searchParams
+    expect(request.href.startsWith(`${BASE}/authorize?`)).toBe(true)
+    expect(Object.fromEntries(params)).toEqual({
+      response_type: 'code', client_id: CLIENT_ID, redirect_uri: REDIRECT_URI, code_challenge: request.codeChallenge,
+      code_challenge_method: 'S256', state: request.state, resource: RESOURCE,
+    })
+    expect(request.codeChallenge).toBe(createHash('sha256').update(request.codeVerifier).digest('base64url'))
+    expect(request.href).not.toContain(request.codeVerifier)
+    expect(Object.keys(request).sort()).toEqual([
+      'authorizationEndpoint', 'clientId', 'codeChallenge', 'codeChallengeMethod', 'codeVerifier', 'href', 'issuer',
+      'redirectUri', 'resource', 'responseType', 'state',
+    ])
+  })
+
+  it('creates a fresh verifier and state every time', async () => {
+    const a = await createAuthorizationMaterial()
+    const b = await createAuthorizationMaterial()
+    expect(a.state).not.toBe(b.state)
+    expect(a.codeVerifier).not.toBe(b.codeVerifier)
+    expect(a.codeVerifier).toMatch(/^[A-Za-z0-9\-._~]{43,128}$/u)
+    const op = new FakeOp()
+    const first = await session(op).start()
+    const second = await session(op).start()
+    expect(first.state).not.toBe(second.state)
+  })
+
+  it('rejects malformed PKCE material', () => {
+    const input = { authorizationEndpoint: `${BASE}/authorize`, issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE }
+    const error = (() => {
+      try {
+        buildAuthorizationRequest(input, { codeVerifier: 'short', codeChallenge: 'short', state: '' })
+      } catch (e) {
+        return e as OAuthError
+      }
+      return undefined
+    })()
+    expect(error?.code).toBe('invalid_request')
+  })
+})
+
+describe('token exchange and callback (fake OP)', () => {
+  it('exchanges the code with the verifier and holds the token', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    expect(s.token()).toBeUndefined()
+    const request = await connect(op, s)
+    expect(s.token()).toBe(ACCESS_TOKEN)
+    const exchange = op.requests.find(r => r.url === `${BASE}/token`)
+    const form = new URLSearchParams(exchange?.body)
+    expect(exchange?.method).toBe('POST')
+    expect(exchange?.headers.get('Content-Type')).toBe('application/x-www-form-urlencoded')
+    expect(exchange?.headers.has('Authorization')).toBe(false)
+    expect(Object.fromEntries(form)).toMatchObject({
+      grant_type: 'authorization_code', client_id: CLIENT_ID, redirect_uri: REDIRECT_URI, resource: RESOURCE, code_verifier: request.codeVerifier,
+    })
+  })
+
+  it('reports invalid_grant from the token endpoint without leaking secrets', async () => {
+    const op = new FakeOp({ tokenError: 'invalid_grant' })
+    const s = session(op)
+    const request = await s.start()
+    const callback = op.authorize(request.href)
+    const error = await failure(s.complete(callback))
+    expect(error.code).toBe('invalid_grant')
+    expect(error.status).toBe(400)
+    const code = new URL(callback).searchParams.get('code') ?? ''
+    for (const secret of [code, request.codeVerifier, request.state]) {
+      expect(error.message).not.toContain(secret)
+    }
+    expect(s.token()).toBeUndefined()
+  })
+
+  it('reports invalid_grant when the code is replayed', async () => {
+    const op = new FakeOp()
+    const first = await session(op).start()
+    const callback = op.authorize(first.href)
+    const s = session(op)
+    const second = await s.start()
+    const replay = callback.replace(first.state, second.state)
+    expect((await failure(s.complete(replay))).code).toBe('invalid_grant')
+  })
+
+  it('refuses a callback whose state does not match, before any exchange', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    const request = await s.start()
+    const callback = op.authorize(request.href).replace(request.state, 'forged-state')
+    expect((await failure(s.complete(callback))).code).toBe('state_mismatch')
+    expect(op.requests.some(r => r.url === `${BASE}/token`)).toBe(false)
+    expect(s.token()).toBeUndefined()
+  })
+
+  it('treats a state as single use', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    const request = await connect(op, s)
+    const again = await failure(s.complete(op.authorize(request.href)))
+    expect(again.code).toBe('no_pending_authorization')
+  })
+
+  it('surfaces an authorization error returned on the callback', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    const request = await s.start()
+    const error = await failure(s.complete(`${REDIRECT_URI}?error=access_denied&state=${request.state}`))
+    expect(error.code).toBe('access_denied')
+  })
+
+  it('rejects a callback without a code', () => {
+    expect(() => parseCallback(`${REDIRECT_URI}?state=s`, 's')).toThrow(OAuthError)
+  })
+
+  it('rejects malformed token responses and unreachable endpoints', async () => {
+    const respond = (body: unknown, status = 200): typeof fetch => async () => new Response(JSON.stringify(body), { status })
+    const base = { tokenEndpoint: `${BASE}/token`, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, code: 'c', codeVerifier: 'v' }
+    expect((await failure(exchangeCode({ ...base, fetch: respond({ access_token: 'x', token_type: 'mac' }) }))).code).toBe('invalid_token_response')
+    expect((await failure(exchangeCode({ ...base, fetch: respond({ token_type: 'Bearer' }) }))).code).toBe('invalid_token_response')
+    expect((await failure(exchangeCode({ ...base, fetch: respond({}, 500) }))).code).toBe('server_error')
+    const down: typeof fetch = async () => { throw new TypeError('offline') }
+    expect((await failure(exchangeCode({ ...base, fetch: down }))).code).toBe('server_error')
+  })
+
+  it('stops returning an expired token and clears it on disconnect', async () => {
+    let clock = 1_000_000
+    const op = new FakeOp({ expiresIn: 60 })
+    const s = session(op, () => clock)
+    await connect(op, s)
+    expect(s.token()).toBe(ACCESS_TOKEN)
+    clock += 59_000
+    expect(s.token()).toBe(ACCESS_TOKEN)
+    clock += 2_000
+    expect(s.token()).toBeUndefined()
+    await connect(op, s)
+    s.disconnect()
+    expect(s.token()).toBeUndefined()
+  })
+
+  it('needs start() before complete()', async () => {
+    expect((await failure(session(new FakeOp()).complete(`${REDIRECT_URI}?code=c&state=s`))).code).toBe('no_pending_authorization')
+  })
+})
+
+describe('bearer attach (fake OP)', () => {
+  it('is refused with a 401 pointing at the metadata before connecting, and works after', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    const anonymous = createClient({ base: BASE, persona: PERSONA, fetch: op.fetch, auth: s })
+    await expect(anonymous.shape(todoShape, { container: 'Todos' })).rejects.toMatchObject({ status: 401 })
+    await connect(op, s)
+    const todos = await anonymous.shape(todoShape, { container: 'Todos' })
+    const created = await todos.create({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: '2026-11-08T08:00:00.000Z' })
+    expect((await todos.read(created.resource)).data.name).toBe('Water the plants')
+    const stored = op.requests.filter(r => r.url.startsWith(`${BASE}/p/`))
+    expect(stored.at(-1)?.headers.get('Authorization')).toBe(`Bearer ${ACCESS_TOKEN}`)
+  })
+
+  it('attaches the token only to the target origin', async () => {
+    const seen: Headers[] = []
+    const inner: typeof fetch = async (_input, init) => {
+      seen.push(new Headers(init?.headers))
+      return new Response('{}')
+    }
+    const wrapped = bearerFetch({ token: () => 'hypersona-token' }, BASE, inner)
+    await wrapped(`${BASE}/p/x`)
+    await wrapped('https://other.example/data')
+    expect(seen[0]?.get('Authorization')).toBe('Bearer hypersona-token')
+    expect(seen[1]?.has('Authorization')).toBe(false)
+  })
+
+  it('never forwards a caller-supplied (for example Google) token', async () => {
+    const seen: (string | null)[] = []
+    const inner: typeof fetch = async (_input, init) => {
+      seen.push(new Headers(init?.headers).get('Authorization'))
+      return new Response('{}')
+    }
+    const google = { Authorization: 'Bearer ya29.google-access-token' }
+    const withSession = bearerFetch({ token: () => 'hypersona-token' }, BASE, inner)
+    const withoutSession = bearerFetch({ token: () => undefined }, BASE, inner)
+    await withSession(`${BASE}/p/x`, { headers: google })
+    await withSession('https://other.example/', { headers: google })
+    await withoutSession(`${BASE}/p/x`, { headers: google })
+    await withoutSession(new Request(`${BASE}/p/x`, { headers: google }))
+    expect(seen).toEqual(['Bearer hypersona-token', null, null, null])
+  })
+
+  it('refuses an issuer other than the configured Hypersona issuer', async () => {
+    const op = new FakeOp({ metadataIssuer: 'https://accounts.google.com' })
+    const error = await failure(session(op).start())
+    expect(error.code).toBe('discovery_failed')
+  })
+})
+
+describe('secrets stay out of logs', () => {
+  it('writes nothing to the console during a full flow, including failures', async () => {
+    const spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map(method => vi.spyOn(console, method).mockImplementation(() => undefined))
+    const op = new FakeOp()
+    const s = session(op)
+    await connect(op, s)
+    await failure(session(new FakeOp({ tokenError: 'invalid_grant' })).complete('x://y'))
+    const bad = session(op)
+    await bad.start()
+    await failure(bad.complete(`${REDIRECT_URI}?code=c&state=wrong`))
+    expect(spies.flatMap(spy => spy.mock.calls)).toEqual([])
+  })
+
+  it('keeps the token out of error messages from storage calls', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    await connect(op, s)
+    const client = createClient({ base: BASE, persona: PERSONA, fetch: op.fetch, auth: s })
+    const error = await client.lws.read(`${BASE}/p/${PERSONA}/r/missing`).catch((e: unknown) => e as Error)
+    expect(String((error as Error).message)).not.toContain(ACCESS_TOKEN)
+  })
+})
+
+const listen = (handler: Parameters<typeof createServer>[1]): Promise<{ server: Server, url: string }> =>
+  new Promise(resolve => {
+    const server = createServer(handler)
+    server.listen(0, '127.0.0.1', () => resolve({ server, url: `http://127.0.0.1:${(server.address() as AddressInfo).port}` }))
+  })
+
+const hangs: typeof fetch = (_input, init) =>
+  new Promise((_resolve, reject) => {
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+  })
+
+describe('redirects (real local servers)', () => {
+  const servers: Server[] = []
+  afterEach(() => {
+    for (const server of servers.splice(0)) {
+      server.closeAllConnections()
+      server.close()
+    }
+  })
+
+  it('does not follow a redirect on the token POST, so code and verifier never reach another origin', async () => {
+    let received = ''
+    const target = await listen((req, res) => {
+      req.on('data', chunk => { received += String(chunk) })
+      req.on('end', () => { res.setHeader('Content-Type', 'application/json'); res.end('{"access_token":"minted-elsewhere","token_type":"Bearer"}') })
+    })
+    const origin = await listen((_req, res) => { res.writeHead(307, { Location: `${target.url}/token` }); res.end() })
+    servers.push(target.server, origin.server)
+    const error = await failure(exchangeCode({
+      tokenEndpoint: `${origin.url}/token`, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, code: 'secret-code', codeVerifier: 'secret-verifier',
+    }))
+    expect(error.code).toBe('server_error')
+    expect(received).toBe('')
+  })
+
+  it('does not follow a redirect during discovery', async () => {
+    let hits = 0
+    const target = await listen((_req, res) => { hits++; res.end('{}') })
+    const origin = await listen((_req, res) => { res.writeHead(302, { Location: target.url }); res.end() })
+    servers.push(target.server, origin.server)
+    const error = await failure(discover({ resource: `${origin.url}/p/1` }))
+    expect(error.code).toBe('discovery_failed')
+    expect(hits).toBe(0)
+  })
+
+  it('times out a token endpoint that never answers', async () => {
+    const origin = await listen(() => undefined)
+    servers.push(origin.server)
+    const error = await failure(exchangeCode({
+      tokenEndpoint: `${origin.url}/token`, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, code: 'c', codeVerifier: 'v', timeoutMs: 50,
+    }))
+    expect(error.code).toBe('server_error')
+  })
+})
+
+describe('request hardening (fake OP)', () => {
+  it('sends discovery and token requests with redirect error, no credentials and a timeout signal', async () => {
+    const op = new FakeOp()
+    const inits: RequestInit[] = []
+    const spy: typeof fetch = (input, init) => {
+      inits.push(init ?? {})
+      return op.fetch(input, init)
+    }
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: spy })
+    await s.complete(op.authorize((await s.start()).href))
+    expect(inits.length).toBe(3)
+    for (const init of inits) {
+      expect(init.redirect).toBe('error')
+      expect(init.credentials).toBe('omit')
+      expect(init.signal).toBeInstanceOf(AbortSignal)
+    }
+  })
+
+  it('bounds discovery with a configurable timeout', async () => {
+    const error = await failure(discover({ resource: RESOURCE, fetch: hangs, timeoutMs: 20 }))
+    expect(error.code).toBe('discovery_failed')
+  })
+
+  it('bounds the token exchange with a configurable timeout', async () => {
+    const error = await failure(exchangeCode({
+      tokenEndpoint: `${BASE}/token`, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, code: 'c', codeVerifier: 'v', fetch: hangs, timeoutMs: 20,
+    }))
+    expect(error.code).toBe('server_error')
+  })
+
+  it('passes the session timeout to discovery', async () => {
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: hangs, timeoutMs: 20 })
+    expect((await failure(s.start())).code).toBe('discovery_failed')
+  })
+
+  it('passes the pinned issuer to discovery', async () => {
+    const s = new OAuthSession({ issuer: 'https://pinned.test', clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: new FakeOp().fetch })
+    expect((await failure(s.start())).message).toContain('unexpected authorization server')
+  })
+
+  it('looks for OpenID configuration under an issuer path', async () => {
+    const issuer = 'https://op.test/tenant'
+    const seen: string[] = []
+    const fetchImpl: typeof fetch = async input => {
+      const url = String(input)
+      seen.push(url)
+      if (url === 'https://op.test/.well-known/oauth-protected-resource/p/1') {
+        return new Response(JSON.stringify({ resource: 'https://op.test/p/1', authorization_servers: [issuer] }))
+      }
+      if (url === `${issuer}/.well-known/openid-configuration`) {
+        return new Response(JSON.stringify({ issuer, authorization_endpoint: `${issuer}/authorize`, token_endpoint: `${issuer}/token` }))
+      }
+      return new Response('', { status: 404 })
+    }
+    const found = await discover({ resource: 'https://op.test/p/1', issuer, fetch: fetchImpl })
+    expect(found.issuer.tokenEndpoint).toBe(`${issuer}/token`)
+    expect(seen).toContain('https://op.test/.well-known/oauth-authorization-server/tenant')
+  })
+})
+
+describe('callback hardening', () => {
+  it.each(['<img src=x onerror=alert(1)>', 'a'.repeat(65), 'bad value', ''])('does not echo the error value %j', async value => {
+    const op = new FakeOp()
+    const s = session(op)
+    const request = await s.start()
+    const error = await failure(s.complete(`${REDIRECT_URI}?error=${encodeURIComponent(value)}&state=${request.state}`))
+    expect(error.code).toBe('server_error')
+    if (value !== '') expect(error.message).not.toContain(value)
+  })
+
+  it('does not echo an unsafe error from the token endpoint', async () => {
+    const respond: typeof fetch = async () => new Response(JSON.stringify({ error: '<script>x</script>' }), { status: 400 })
+    const error = await failure(exchangeCode({ tokenEndpoint: `${BASE}/token`, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, code: 'c', codeVerifier: 'v', fetch: respond }))
+    expect(error.code).toBe('server_error')
+    expect(error.message).not.toContain('script')
+  })
+
+  it('reports a malformed callback URL as invalid_request without exposing it', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    await s.start()
+    const error = await failure(s.complete('code=SECRET-CODE&state=x'))
+    expect(error.code).toBe('invalid_request')
+    expect(error).not.toHaveProperty('input')
+    expect(error.message).not.toContain('SECRET-CODE')
+    expect(error.cause).toBeUndefined()
+  })
+
+  it('spends the state when the callback carries an error or no code', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    const request = await s.start()
+    expect((await failure(s.complete(`${REDIRECT_URI}?error=access_denied&state=${request.state}`))).code).toBe('access_denied')
+    expect((await failure(s.complete(op.authorize(request.href)))).code).toBe('no_pending_authorization')
+    const second = await s.start()
+    expect((await failure(s.complete(`${REDIRECT_URI}?state=${second.state}`))).code).toBe('invalid_request')
+    expect((await failure(s.complete(op.authorize(second.href)))).code).toBe('no_pending_authorization')
+  })
+
+  it('keeps the state when the callback state is wrong', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    const request = await s.start()
+    expect((await failure(s.complete(`${REDIRECT_URI}?code=c&state=wrong`))).code).toBe('state_mismatch')
+    await s.complete(op.authorize(request.href))
+    expect(s.token()).toBe(ACCESS_TOKEN)
+  })
+
+  it.each([
+    ['a prefix', (state: string) => state.slice(0, -1)],
+    ['an extension', (state: string) => `${state}x`],
+    ['empty', () => ''],
+    ['the same length, last character changed', (state: string) => `${state.slice(0, -1)}${state.endsWith('A') ? 'B' : 'A'}`],
+  ])('rejects state that is %s', (_name, mutate) => {
+    expect(() => parseCallback(`${REDIRECT_URI}?code=c&state=${mutate('abcdefgh')}`, 'abcdefgh')).toThrow(expect.objectContaining({ code: 'state_mismatch' }))
+    expect(parseCallback(`${REDIRECT_URI}?code=c&state=abcdefgh`, 'abcdefgh')).toBe('c')
+  })
+})
+
+describe('issuer identification (RFC 9207)', () => {
+  it('accepts a matching iss and requires it when the server advertises support', async () => {
+    const op = new FakeOp({ issParameter: true })
+    const s = session(op)
+    await connect(op, s)
+    expect(s.token()).toBe(ACCESS_TOKEN)
+    const missing = session(op)
+    const request = await missing.start()
+    const withoutIss = op.authorize(request.href).replace(/[?&]iss=[^&]*/u, '')
+    expect((await failure(missing.complete(withoutIss))).code).toBe('issuer_mismatch')
+  })
+
+  it('rejects a callback from a different issuer', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    const request = await s.start()
+    const callback = `${op.authorize(request.href)}&iss=${encodeURIComponent('https://evil.test')}`
+    const error = await failure(s.complete(callback))
+    expect(error.code).toBe('issuer_mismatch')
+    expect(op.requests.some(r => r.url === `${BASE}/token`)).toBe(false)
+  })
+
+  it('does not require iss when the server does not advertise it', async () => {
+    const op = new FakeOp()
+    const s = session(op)
+    await connect(op, s)
+    expect(s.token()).toBe(ACCESS_TOKEN)
+  })
+})
+
+describe('bearer origin matching', () => {
+  const attached = async (url: string): Promise<boolean> => {
+    let header: string | null = null
+    const inner: typeof fetch = async (_input, init) => {
+      header = new Headers(init?.headers).get('Authorization')
+      return new Response('{}')
+    }
+    await bearerFetch({ token: () => 't' }, 'https://hypersona.example', inner)(url)
+    return header !== null
+  }
+
+  it.each([
+    ['https://hypersona.example/p/1', true],
+    ['https://HYPERSONA.example:443/p/1', true],
+    ['https://hypersona.example@evil.test/p/1', false],
+    ['https://hypersona.example.evil.test/p/1', false],
+    ['https://evil.test/https://hypersona.example/p/1', false],
+    ['https://evil.test/?u=https://hypersona.example', false],
+    ['https://hypersona.example:8443/p/1', false],
+    ['http://hypersona.example/p/1', false],
+    ['https://sub.hypersona.example/p/1', false],
+    ['https://hypersona.examples/p/1', false],
+  ])('%s -> attached: %s', async (url, expected) => {
+    expect(await attached(url)).toBe(expected)
+  })
+})

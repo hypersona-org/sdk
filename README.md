@@ -1,4 +1,4 @@
-# @hypersona/sdk (slice T1)
+# @hypersona/sdk (slices T1, T2)
 
 A minimal TypeScript SDK core for Hypersona. It works from plain JavaScript (built ESM plus `.d.ts`). The package name is provisional, the package is `private`, and nothing is published.
 
@@ -22,10 +22,27 @@ console.log(first.data, first.raw.text) // typed data and the stored document, u
 ## What this does not give you
 
 - **Types are not validity.** A generated type describes JSON shape only. It does not guarantee that a document is valid RDF or satisfies the SHACL shape. The server decides and may answer `422`; the problem, including its `violations`, is kept on `LwsError.problem`. The optional `/validate` pre-check follows the JSON Schema, which differs from the SHACL validator in documented edge cases, so passing it proves nothing either.
-- **Shapes are not authorization.** Knowing a shape, or binding to it, grants no access. Reads and writes are allowed or refused by the server. T1 sends no `Authorization` header of its own.
-- **No OAuth, no PKCE, no tokens, no consent.** T2 adds those. Nothing in T1 completes or simulates a login.
+- **Shapes are not authorization.** Knowing a shape, or binding to it, grants no access. Reads and writes are allowed or refused by the server. Without `auth`, the SDK sends no `Authorization` header.
+- **No consent, no grants.** The SDK does not decide authorization or model consent; the server does. T2's OAuth client code (below) has only been exercised against a FAKE OP fixture. No test completes a real login or proves a real token, issuer or resource server.
 - **Fixtures are not a server.** `fixtures/` and `test/fake-hypersona.ts` are labelled fixtures (see `fixtures/README.md`). Passing tests are not evidence about authorization or about a deployed server.
 - Values are returned as stored. Native coercion applies: a numeric property written as `"007"` may read back as `7`.
+
+## OAuth client (slice T2, fixture-tested only)
+
+`OAuthSession`, `discover`, `createAuthorizationMaterial`, `buildAuthorizationRequest`, `exchangeCode`, `parseCallback`, `bearerFetch` (`src/oauth.ts`). Flow: `discover` reads RFC 9728 protected-resource metadata (or the `resource_metadata` URL from a 401, see `resourceMetadataFromChallenge`), then the issuer's `oauth-authorization-server` (falling back to `openid-configuration`) document; `session.start()` returns an authorization request (code + PKCE S256, fresh verifier and `state` each time, `resource` parameter) for the host to navigate to; `session.complete(callbackUrl)` checks `state`, exchanges the code and holds the token in memory; `createClient({ ..., auth: session })` attaches it as `Authorization: Bearer` to requests to `base` only.
+
+```js
+const session = new OAuthSession({ issuer, clientId, redirectUri, resource: `${base}/p/${persona}` })
+const { href } = await session.start()            // navigate to href
+await session.complete(window.location.href)      // on the redirect back
+const todos = await createClient({ base, persona, auth: session }).shape(todoShape)
+```
+
+`AuthorizationRequest` and `PkceMaterial` use the field names of `HConnectAuthorizationRequest` and `HConnectPkceMaterial` in the design system's Connect button (design-system PR 79), so the button's `createAuthorizationMaterial` prop can be fed from `createAuthorizationMaterial`. That PR still contains its own local copy of the PKCE and URL logic; until it consumes this SDK there are two implementations of the same few lines.
+
+Hardening: discovery and token requests use `redirect: 'error'` and `credentials: 'omit'` (a redirect fails instead of sending the code and verifier elsewhere) and a `timeoutMs` bound (default 10 s, settable on `OAuthSession`, `discover`, `exchangeCode`). The callback's `state` is compared in constant time and spent once verified. RFC 9207: an `iss` on the callback must equal the issuer, and is required when the metadata advertises `authorization_response_iss_parameter_supported`. Callback and token `error` values are restricted to a safe charset and length, else reported as `server_error`. `AuthorizationRequest.codeVerifier` is secret: hosts must not log it or keep it past the redirect. `exchangeCode` and `OAuthSession` do not require the token and authorization endpoints to share the issuer's origin.
+
+Limits: no refresh tokens, no token persistence (memory only; closing the page disconnects), no dynamic client registration, no automatic retry after a 401, no consent or grant handling. A caller-supplied `Authorization` header is always removed by `bearerFetch`, so another party's (for example Google's) token is never forwarded, and no credential goes to other origins. Errors carry the server's OAuth `error` code (`OAuthError.code`, for example `invalid_grant`) and never the code, verifier, state or token. `test/fake-op.ts` is a labelled fake: it signs in nobody, shows no consent and issues no real token.
 
 ## Supported and refused shape constructs
 
