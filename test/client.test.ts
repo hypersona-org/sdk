@@ -1,0 +1,160 @@
+import { beforeEach, describe, expect, it } from 'vitest'
+import { createClient, ClientViolationError, LwsError, ShapeMismatchError } from '../src/index.js'
+import type { Collection } from '../src/client.js'
+import type { Todo } from '../src/generated/todo.js'
+import { todoShape } from '../src/generated/todo.js'
+import { compileValidator } from '../src/validate.js'
+import { BASE, FakeHypersona, PERSONA } from './fake-hypersona.js'
+import { readFileSync } from 'node:fs'
+
+// Every test here runs against test/fake-hypersona.ts: a fixture with no authentication,
+// OAuth, tokens or consent. Nothing below is evidence about real authorization.
+
+const now = '2026-11-08T08:00:00.000Z'
+const open: Todo = { name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: now }
+
+let fake: FakeHypersona
+let todos: Collection<Todo>
+
+beforeEach(async () => {
+  fake = new FakeHypersona()
+  todos = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos' })
+})
+
+describe('typed Todo collection (fixture server)', () => {
+  it('creates, lists and reads a todo, keeping endTime optional', async () => {
+    const created = await todos.create(open)
+    const [listed] = await todos.list()
+    expect(listed?.data).toEqual(open)
+    expect(listed?.data).not.toHaveProperty('endTime')
+    expect((await todos.read(created.resource)).data).toEqual(open)
+  })
+
+  it('updates through the returned etag and reads the change back', async () => {
+    const created = await todos.create(open)
+    const done: Todo = { ...open, actionStatus: 'CompletedActionStatus', endTime: now }
+    const updated = await todos.update(created, done)
+    expect(updated.etag).not.toBe(created.etag)
+    expect((await todos.read(created.resource)).data).toEqual(done)
+  })
+
+  it('refuses a stale etag with the server problem', async () => {
+    const created = await todos.create(open)
+    await todos.update(created, { ...open, name: 'Changed' })
+    await expect(todos.update(created, open)).rejects.toMatchObject({ status: 412 })
+  })
+
+  it('removes a todo', async () => {
+    const created = await todos.create(open)
+    await todos.remove(created)
+    expect(await todos.list()).toEqual([])
+  })
+
+  it('lists through a container listing when the server has no search service', async () => {
+    const plain = new FakeHypersona({ search: false })
+    const collection = await createClient({ base: BASE, persona: PERSONA, fetch: plain.fetch }).shape(todoShape, { container: 'Todos' })
+    await collection.create(open)
+    expect((await collection.list()).map(e => e.data)).toEqual([open])
+  })
+
+  it('reuses the titled container instead of creating another', async () => {
+    const again = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos' })
+    expect(again.container).toBe(todos.container)
+  })
+
+  it('keeps the raw document and the metadata inspectable', async () => {
+    const created = await todos.create(open)
+    const read = await todos.read(created.resource)
+    expect(JSON.parse(read.raw.text)).toMatchObject({ '@type': 'Todo', 'actionStatus': 'PotentialActionStatus', 'name': 'Water the plants' })
+    expect(read.raw.mediaType).toContain('json')
+    const metadata = await todos.metadata(created.resource)
+    expect(metadata.iri).toBe(`${created.resource}/meta`)
+  })
+
+  it('maps a status outside the enumeration to a named failure', async () => {
+    const created = await todos.create(open)
+    fake.update(created.resource, JSON.stringify({ ...JSON.parse(created.raw.text), actionStatus: 'ActiveActionStatus' }))
+    await expect(todos.read(created.resource)).rejects.toMatchObject({ code: 'outside-enumeration' })
+    await expect(todos.read(created.resource)).rejects.toBeInstanceOf(ShapeMismatchError)
+  })
+
+  it('lists a stored todo outside the enumeration as an error instead of dropping it', async () => {
+    const created = await todos.create(open)
+    fake.update(created.resource, JSON.stringify({ ...JSON.parse(created.raw.text), actionStatus: 'ActiveActionStatus' }))
+    await expect(todos.list()).rejects.toMatchObject({ name: 'ShapeMismatchError', code: 'outside-enumeration' })
+  })
+
+  it('lists a stored todo missing a required value as an error', async () => {
+    const created = await todos.create(open)
+    const { name: _name, ...incomplete } = JSON.parse(created.raw.text) as Record<string, unknown>
+    fake.update(created.resource, JSON.stringify(incomplete))
+    await expect(todos.list()).rejects.toMatchObject({ code: 'missing-required' })
+  })
+
+  it('still skips members that are not this shape at all', async () => {
+    await todos.create(open)
+    fake.add({ kind: 'data', parent: todos.container, body: '<urn:x> <https://schema.org/name> "other" .', mediaType: 'text/turtle', conformsTo: ['https://hypersona.org/shapehub/todo/1.0.0#Todo'] })
+    expect((await todos.list()).map(e => e.data)).toEqual([open])
+  })
+
+  it('names a missing shape version instead of guessing', async () => {
+    const newer = { ...todoShape, package: { slug: 'todo', version: '9.9.9' } }
+    await expect(createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(newer)).rejects.toThrow(/todo 9\.9\.9/)
+  })
+})
+
+describe('server refusals (fixture server)', () => {
+  const violations = [{ path: 'name', kind: 'minCount', message: 'name is required' }]
+
+  it('keeps the 422 violations on create', async () => {
+    fake.refuse = () => ({ title: 'Unprocessable', violations })
+    const error = await todos.create(open).catch((e: unknown) => e)
+    expect(error).toBeInstanceOf(LwsError)
+    expect((error as LwsError).status).toBe(422)
+    expect((error as LwsError).problem.violations).toEqual(violations)
+  })
+
+  it('keeps the 422 violations on update when the schema accepted the document', async () => {
+    const validate = compileValidator(JSON.parse(readFileSync(new URL('../fixtures/todo-1.0.0/Todo.schema.json', import.meta.url), 'utf8')) as object)
+    const checked = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', validate })
+    const created = await checked.create(open)
+    fake.refuse = () => ({ title: 'Unprocessable', violations })
+    await expect(checked.update(created, { ...open, name: 'Renamed' })).rejects.toMatchObject({ status: 422, problem: { violations } })
+  })
+
+  it('runs the optional client pre-check and reports its violations without calling the server', async () => {
+    const validate = compileValidator(JSON.parse(readFileSync(new URL('../fixtures/todo-1.0.0/Todo.schema.json', import.meta.url), 'utf8')) as object)
+    const checked = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', validate })
+    const before = fake.requests.length
+    await expect(checked.create({ ...open, dateCreated: 'yesterday' })).rejects.toBeInstanceOf(ClientViolationError)
+    expect(fake.requests).toHaveLength(before)
+  })
+})
+
+describe('credential hygiene', () => {
+  it('never puts a caller-supplied Authorization value into an error', async () => {
+    const secret = 'Bearer FIXTURE-SECRET-NOT-A-REAL-TOKEN'
+    const logged: unknown[] = []
+    const spy = (...args: unknown[]) => logged.push(args)
+    const original = { log: console.log, error: console.error, warn: console.warn }
+    Object.assign(console, { log: spy, error: spy, warn: spy })
+    const authed: typeof fetch = (input, init) => fake.fetch(input, { ...init, headers: { ...Object.fromEntries(new Headers(init?.headers)), Authorization: secret } })
+    fake.refuse = () => ({ title: 'Unprocessable', violations: [{ message: 'bad' }] })
+    try {
+      const collection = await createClient({ base: BASE, persona: PERSONA, fetch: authed }).shape(todoShape, { container: 'Todos' })
+      const error = await collection.create(open).catch((e: unknown) => e) as LwsError
+      expect(error.message).not.toContain('FIXTURE-SECRET')
+      expect(JSON.stringify(error.problem)).not.toContain('FIXTURE-SECRET')
+      expect(String(error.stack)).not.toContain('FIXTURE-SECRET')
+    }
+    finally {
+      Object.assign(console, original)
+    }
+    expect(JSON.stringify(logged)).not.toContain('FIXTURE-SECRET')
+    expect(fake.requests.some(r => r.headers.get('Authorization') === secret)).toBe(true)
+  })
+
+  it('sends no Authorization header of its own', () => {
+    expect(fake.requests.every(r => !r.headers.has('Authorization'))).toBe(true)
+  })
+})

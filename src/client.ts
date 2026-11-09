@@ -1,0 +1,277 @@
+import type { Fetched, ListingPage, Member } from './lws.js'
+import type { ContextLoader } from './rdf.js'
+import type { ShapeBinding } from './shape.js'
+import type { Violation } from './validate.js'
+import { Lws, LwsError } from './lws.js'
+import { parseRdf } from './rdf.js'
+import { ShapeMismatchError } from './shape.js'
+
+const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'
+const DCTERMS_TITLE = 'http://purl.org/dc/terms/title'
+const JSON_LD = 'application/ld+json'
+const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
+
+export interface ClientOptions {
+  /** Server base URL, for example `https://hypersona.example`. */
+  base: string
+  /** Persona identifier the storage lives under. */
+  persona: string
+  /** Replace global `fetch`. Whatever it attaches to requests never reaches an error message. */
+  fetch?: typeof fetch
+}
+
+export interface ShapeOptions<T> {
+  /** Title of the container that holds this shape's resources. Created when absent. Defaults to the shape name plus `s`. */
+  container?: string
+  /** Optional client-side pre-check, for example from `@hypersona/sdk/validate`. Never replaces server validation. */
+  validate?: (document: Record<string, unknown>) => Violation[]
+  /** Phantom, keeps T inferable. */
+  _type?: T
+}
+
+export interface Entity<T> {
+  /** IRI of the stored resource. */
+  resource: string
+  /** IRI of the RDF node described, the document's `@id`. */
+  id: string
+  etag: string
+  data: T
+  /** The document exactly as the server returned it. */
+  raw: { text: string, mediaType: string }
+}
+
+export class ClientViolationError extends Error {
+  readonly violations: Violation[]
+
+  constructor(violations: Violation[]) {
+    const listed = violations.map(v => `${v.path} ${v.message}`).join('; ')
+    super(`The document fails the shape's JSON Schema: ${listed}`)
+    this.name = 'ClientViolationError'
+    this.violations = violations
+  }
+}
+
+export interface Collection<T> {
+  readonly container: string
+  /**
+   * Reads every member. Members that hold no node of this shape's class are skipped; a member that
+   * is of this class but invalid (missing required value, status outside the enumeration) makes
+   * the call reject with a ShapeMismatchError, so stored data is never silently dropped.
+   */
+  list(): Promise<Entity<T>[]>
+  read(resource: string): Promise<Entity<T>>
+  create(data: T, options?: { id?: string }): Promise<Entity<T>>
+  update(entity: Entity<T>, data: T): Promise<Entity<T>>
+  remove(entity: Entity<T>): Promise<void>
+  /** The resource's metadata document, as stored. */
+  metadata(resource: string): Promise<{ iri: string, text: string, mediaType: string }>
+}
+
+interface Listing {
+  packages: { slug: string, version: string, shapes: { iri: string, name: string, targetClass: string, context: string, schema: string }[] }[]
+}
+
+export interface Client {
+  readonly lws: Lws
+  shape<T>(binding: ShapeBinding<T>, options?: ShapeOptions<T>): Promise<Collection<T>>
+}
+
+export function createClient(options: ClientOptions): Client {
+  const base = trimTrailingSlashes(options.base.trim())
+  const persona = options.persona.trim()
+  const doFetch: typeof fetch = options.fetch ?? ((...args) => fetch(...args))
+  const lws = new Lws(doFetch)
+  const json = async (url: string) => {
+    const response = await doFetch(url, { cache: 'no-cache', headers: { Accept: 'application/json' } })
+    if (!response.ok) {
+      throw new LwsError({ status: response.status, detail: `GET ${url} answered ${response.status}` })
+    }
+    return response.json() as Promise<unknown>
+  }
+  const loadContext = cachingLoader(json)
+
+  return {
+    lws,
+    async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
+      const listing = await json(`${base}/shapes`) as Listing
+      const published = listing.packages
+        .filter(pkg => pkg.slug === binding.package.slug && pkg.version === binding.package.version)
+        .flatMap(pkg => pkg.shapes)
+        .find(shape => shape.name === binding.name)
+      if (!published) {
+        throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
+      }
+      const storage = await lws.storage(base, persona)
+      const container = await findOrCreateContainer(lws, storage.root, shapeOptions.container ?? `${binding.name}s`, loadContext)
+      return collection(lws, binding, { context: published.context, container, search: storage.search, loadContext, validate: shapeOptions.validate })
+    },
+  }
+}
+
+interface Wiring {
+  context: string
+  container: string
+  search?: string
+  loadContext: ContextLoader
+  validate?: (document: Record<string, unknown>) => Violation[]
+}
+
+function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Collection<T> {
+  const document = (data: T, id: string): Record<string, unknown> => {
+    const fields = data as Record<string, unknown>
+    const body: Record<string, unknown> = { '@context': wiring.context, '@id': id, '@type': binding.name }
+    for (const name of Object.keys(binding.properties)) {
+      if (fields[name] !== undefined) {
+        body[name] = fields[name]
+      }
+    }
+    return body
+  }
+
+  const write = (data: T, id: string): { text: string } => {
+    const body = document(data, id)
+    const violations = wiring.validate?.(body) ?? []
+    if (violations.length > 0) {
+      throw new ClientViolationError(violations)
+    }
+    return { text: JSON.stringify(body) }
+  }
+
+  const parse = async (resource: string, fetched: Fetched): Promise<Entity<T>> => {
+    const triples = await parseRdf(fetched.text, fetched.mediaType, resource, wiring.loadContext)
+    const node = triples.find(t => t.predicate === RDF_TYPE && t.object.value === binding.targetClass)?.subject
+    if (!node) {
+      throw new ShapeMismatchError('not-this-shape', `${resource} holds no ${binding.targetClass} node`)
+    }
+    const values = (iri: string) => triples.filter(t => t.subject.kind === node.kind && t.subject.value === node.value && t.predicate === iri).map(t => t.object.value)
+    const data: Record<string, unknown> = {}
+    for (const [name, property] of Object.entries(binding.properties)) {
+      const [value] = values(property.iri)
+      if (value === undefined) {
+        if (property.required) {
+          throw new ShapeMismatchError('missing-required', `${resource} has no value for required property ${name}`)
+        }
+        continue
+      }
+      data[name] = decode(name, property.kind, property.values, value, resource)
+    }
+    return { resource, id: node.value, etag: fetched.etag, data: data as T, raw: { text: fetched.text, mediaType: fetched.mediaType } }
+  }
+
+  const read = async (resource: string) => parse(resource, await lws.read(resource))
+
+  return {
+    container: wiring.container,
+    read,
+    async list() {
+      const pages: ListingPage[] = wiring.search
+        ? await lws.search(wiring.search, { [CONFORMS_TO]: [binding.iri] })
+        : await lws.list(wiring.container)
+      const members: Member[] = pages.flatMap(page => page.items).filter(item => !item.type.includes('Container'))
+      const found: Entity<T>[] = []
+      for (const member of members) {
+        try {
+          found.push(await read(member.id))
+        }
+        catch (error) {
+          if (!(error instanceof ShapeMismatchError) || error.code !== 'not-this-shape') {
+            throw error
+          }
+        }
+      }
+      return found
+    },
+    async create(data, createOptions = {}) {
+      const id = createOptions.id ?? `urn:uuid:${crypto.randomUUID()}`
+      const { text } = write(data, id)
+      const created = await lws.create(wiring.container, text, JSON_LD, [binding.iri])
+      return { resource: created.iri, id, etag: created.etag, data, raw: { text, mediaType: JSON_LD } }
+    },
+    async update(entity, data) {
+      const { text } = write(data, entity.id)
+      const etag = await lws.replace(entity.resource, text, JSON_LD, entity.etag)
+      return { resource: entity.resource, id: entity.id, etag, data, raw: { text, mediaType: JSON_LD } }
+    },
+    async remove(entity) {
+      await lws.remove(entity.resource, entity.etag)
+    },
+    async metadata(resource) {
+      const iri = await lws.describedBy(resource)
+      const fetched = await lws.read(iri)
+      return { iri, text: fetched.text, mediaType: fetched.mediaType }
+    },
+  }
+}
+
+function trimTrailingSlashes(value: string): string {
+  let end = value.length
+  while (end > 0 && value[end - 1] === '/') {
+    end--
+  }
+  return value.slice(0, end)
+}
+
+function decode(name: string, kind: string, values: Readonly<Record<string, string>> | undefined, value: string, resource: string): unknown {
+  switch (kind) {
+    case 'string':
+    case 'dateTime':
+      return value
+    case 'boolean':
+      return value === 'true' || value === '1'
+    case 'integer':
+    case 'number':
+      return Number(value)
+    case 'enum': {
+      const short = Object.entries(values ?? {}).find(([, iri]) => iri === value)?.[0]
+      if (short === undefined) {
+        throw new ShapeMismatchError('outside-enumeration', `${resource} holds ${value} for ${name}, which is outside the shape's enumeration`)
+      }
+      return short
+    }
+    default:
+      throw new Error(`${name} has unknown kind ${kind}`)
+  }
+}
+
+export async function findOrCreateContainer(lws: Lws, root: string, title: string, loadContext: ContextLoader): Promise<string> {
+  for (const page of await lws.list(root)) {
+    for (const member of page.items.filter(item => item.type.includes('Container'))) {
+      if (await titled(lws, member.id, title, loadContext)) {
+        return member.id
+      }
+    }
+  }
+  const container = await lws.createContainer(root)
+  const metadata = await lws.describedBy(container)
+  const current = await lws.read(metadata)
+  await lws.replace(metadata, `<${container}> <${DCTERMS_TITLE}> ${JSON.stringify(title)} .\n`, 'text/turtle', current.etag)
+  return container
+}
+
+async function titled(lws: Lws, container: string, title: string, loadContext: ContextLoader): Promise<boolean> {
+  const metadata = await lws.describedBy(container)
+  const fetched = await lws.read(metadata)
+  if (fetched.text.trim() === '') {
+    return false
+  }
+  try {
+    const triples = await parseRdf(fetched.text, fetched.mediaType, metadata, loadContext)
+    return triples.some(t => t.subject.value === container && t.predicate === DCTERMS_TITLE && t.object.value === title)
+  }
+  catch {
+    return false
+  }
+}
+
+function cachingLoader(json: (url: string) => Promise<unknown>): ContextLoader {
+  const cache = new Map<string, Promise<unknown>>()
+  return url => {
+    if (!cache.has(url)) {
+      cache.set(url, json(url).catch(error => {
+        cache.delete(url)
+        throw error
+      }))
+    }
+    return cache.get(url)!
+  }
+}

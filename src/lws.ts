@@ -1,0 +1,236 @@
+const CONTAINER_TYPE = 'https://www.w3.org/ns/lws#Container'
+const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
+const QUERY_TYPE = 'application/lws-query+json'
+
+export interface ServerViolation {
+  path?: string
+  kind?: string
+  message: string
+  value?: string
+}
+
+export interface Problem {
+  status: number
+  title?: string
+  detail?: string
+  violations?: ServerViolation[]
+}
+
+export class LwsError extends Error {
+  readonly problem: Problem
+
+  constructor(problem: Problem) {
+    super(problem.detail ?? problem.title ?? `HTTP ${problem.status}`)
+    this.problem = problem
+  }
+
+  get status(): number {
+    return this.problem.status
+  }
+}
+
+export interface Member {
+  id: string
+  type: string[]
+  format?: string
+  modified: string
+}
+
+export interface ListingPage {
+  url: string
+  etag: string
+  items: Member[]
+  query?: string
+}
+
+export interface Storage {
+  root: string
+  search?: string
+}
+
+export interface Fetched {
+  text: string
+  mediaType: string
+  etag: string
+}
+
+type Fetch = typeof fetch
+
+export class Lws {
+  private readonly fetch: Fetch
+
+  constructor(fetchImpl: Fetch = (...args) => fetch(...args)) {
+    this.fetch = fetchImpl
+  }
+
+  async storage(base: string, persona: string): Promise<Storage> {
+    const response = await this.request(`${base}/p/${encodeURIComponent(persona)}/storage`)
+    const description = await response.json() as { service?: { '@type': string, serviceEndpoint: string }[] }
+    const endpoint = (type: string) => description.service?.find(service => service['@type'] === type)?.serviceEndpoint
+    const root = endpoint('StorageRoot')
+    if (!root) {
+      throw new LwsError({ status: response.status, detail: 'The storage description names no StorageRoot' })
+    }
+    return { root, search: endpoint('TypeSearchService') }
+  }
+
+  async list(container: string): Promise<ListingPage[]> {
+    const pages: ListingPage[] = []
+    let url: string | undefined = container
+    while (url) {
+      const response: Response = await this.request(url, { headers: { Accept: 'application/lws+json' } })
+      const body = await response.json() as { items?: unknown[] }
+      pages.push({ url, etag: response.headers.get('ETag') ?? '', items: members(body.items) })
+      url = links(response.headers, 'next')[0]
+    }
+    return pages
+  }
+
+  async search(endpoint: string, filter: Record<string, string[]>): Promise<ListingPage[]> {
+    const query = JSON.stringify(filter)
+    const pages: ListingPage[] = []
+    let url: string | undefined = endpoint
+    while (url) {
+      const response: Response = await this.request(url, searchInit(query))
+      const body = await response.json() as { items?: unknown[] }
+      pages.push({ url, etag: response.headers.get('ETag') ?? '', items: members(body.items), query })
+      url = links(response.headers, 'next')[0]
+    }
+    return pages
+  }
+
+  async changed(page: ListingPage): Promise<boolean> {
+    const init = page.query === undefined ? { headers: {} } : searchInit(page.query)
+    const response = await this.request(page.url, {
+      ...init,
+      headers: { 'Accept': 'application/lws+json', ...init.headers, 'If-None-Match': page.etag },
+    }, [304])
+    return response.status !== 304
+  }
+
+  async read(iri: string): Promise<Fetched> {
+    return fetched(await this.request(iri))
+  }
+
+  async readIfChanged(iri: string, etag: string): Promise<Fetched | 'unchanged'> {
+    const response = await this.request(iri, { headers: { 'If-None-Match': etag } }, [304])
+    return response.status === 304 ? 'unchanged' : fetched(response)
+  }
+
+  async describedBy(iri: string): Promise<string> {
+    const response = await this.request(iri, { method: 'HEAD' })
+    const metadata = links(response.headers, 'describedby')[0]
+    if (!metadata) {
+      throw new LwsError({ status: response.status, detail: `${iri} links no describedby metadata` })
+    }
+    return metadata
+  }
+
+  async createContainer(parent: string): Promise<string> {
+    const response = await this.request(parent, { method: 'POST', headers: { Link: `<${CONTAINER_TYPE}>; rel="type"` } })
+    return location(response)
+  }
+
+  async create(container: string, body: string, contentType: string, conformsTo: string[] = []): Promise<{ iri: string, etag: string }> {
+    const headers = new Headers({ 'Content-Type': contentType })
+    conformsTo.forEach(shape => headers.append('Link', `<${shape}>; rel="${CONFORMS_TO}"`))
+    const response = await this.request(container, { method: 'POST', headers, body })
+    return { iri: location(response), etag: response.headers.get('ETag') ?? '' }
+  }
+
+  async replace(iri: string, body: string, contentType: string, ifMatch: string): Promise<string> {
+    const response = await this.request(iri, { method: 'PUT', headers: { 'Content-Type': contentType, 'If-Match': ifMatch }, body })
+    return response.headers.get('ETag') ?? ''
+  }
+
+  async remove(iri: string, ifMatch: string): Promise<void> {
+    await this.request(iri, { method: 'DELETE', headers: { 'If-Match': ifMatch } })
+  }
+
+  private async request(url: string, init: RequestInit = {}, accepted: number[] = []): Promise<Response> {
+    const response = await this.fetch(url, { cache: 'no-store', credentials: 'include', ...init })
+    if (!response.ok && !accepted.includes(response.status)) {
+      throw new LwsError(await problem(response))
+    }
+    return response
+  }
+}
+
+function searchInit(query: string): RequestInit & { headers: Record<string, string> } {
+  return { method: 'QUERY', headers: { 'Accept': 'application/lws+json', 'Content-Type': QUERY_TYPE }, body: query }
+}
+
+async function problem(response: Response): Promise<Problem> {
+  const fallback = { status: response.status, title: response.statusText }
+  if (!(response.headers.get('Content-Type') ?? '').includes('json')) {
+    return fallback
+  }
+  try {
+    return { ...fallback, ...await response.json() as Partial<Problem>, status: response.status }
+  }
+  catch {
+    return fallback
+  }
+}
+
+async function fetched(response: Response): Promise<Fetched> {
+  return { text: await response.text(), mediaType: response.headers.get('Content-Type') ?? '', etag: response.headers.get('ETag') ?? '' }
+}
+
+function location(response: Response): string {
+  const value = response.headers.get('Location')
+  if (!value) {
+    throw new LwsError({ status: response.status, detail: 'The server created a resource without a Location' })
+  }
+  return new URL(value, response.url || undefined).toString()
+}
+
+export function members(items: unknown[] | undefined): Member[] {
+  return (items ?? []).flatMap(item => {
+    const member = listingMember(item)
+    return member ? [member] : []
+  })
+}
+
+export function listingMember(raw: unknown): Member | null {
+  if (raw === null || typeof raw !== 'object') {
+    return null
+  }
+  const record = raw as Record<string, unknown>
+  const id = text(record.id ?? record['@id'])
+  if (!id) {
+    return null
+  }
+  const format = text(record.format)
+  return {
+    id,
+    type: types(record.type ?? record['@type']),
+    modified: text(record.modified) ?? '',
+    ...(format ? { format } : {}),
+  }
+}
+
+function types(value: unknown): string[] {
+  if (Array.isArray(value)) {
+    return value.flatMap(item => {
+      const type = text(item)
+      return type ? [type] : []
+    })
+  }
+  const type = text(value)
+  return type ? [type] : []
+}
+
+function text(value: unknown): string | undefined {
+  return typeof value === 'string' && value.length > 0 ? value : undefined
+}
+
+export function links(headers: Headers, rel: string): string[] {
+  const header = headers.get('Link')
+  if (!header) {
+    return []
+  }
+  return [...header.matchAll(/<([^>]*)>\s*((?:;\s*[^;,]+)*)/g)]
+    .filter(([, , params]) => /;\s*rel="?([^";]+)"?/i.exec(params ?? '')?.[1]?.split(/\s+/).includes(rel))
+    .map(([, target]) => target!)
+}

@@ -1,0 +1,6 @@
+# FIXTURES, not a live server
+
+Everything under `fixtures/` and `test/fake-hypersona.ts` is a checked-in fixture.
+
+- `todo-1.0.0/Todo.schema.json` and `Todo.context.jsonld` are recorded copies of what ShapeHub serves for package `todo` 1.0.0 (`src/main/resources/shapehub/todo-1.0.0.ttl`). They are the same files the Todo demo tests use. They are not fetched at test time and are not re-verified against a running server by CI.
+- `test/fake-hypersona.ts` is an in-memory fake of the storage, search and shape endpoints. It has no authentication, no OAuth, no tokens and no consent or grant checks. A passing test against it says nothing about authorization.

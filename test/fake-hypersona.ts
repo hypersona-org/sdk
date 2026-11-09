@@ -1,0 +1,205 @@
+import { readFileSync } from 'node:fs'
+
+// FIXTURE: an in-memory stand-in for a Hypersona server. It performs no authentication,
+// no OAuth and no consent checks, and it is not evidence about the real server.
+const fixture = (name: string) => readFileSync(new URL(`../fixtures/todo-1.0.0/${name}`, import.meta.url), 'utf8')
+const context = fixture('Todo.context.jsonld')
+const schema = JSON.parse(fixture('Todo.schema.json')) as object
+
+export const BASE = 'http://hypersona.test'
+export const PERSONA = 'persona-1'
+export const SHAPE = 'https://hypersona.org/shapehub/todo/1.0.0#Todo'
+export const CONTEXT = `${BASE}/shapes/todo/1.0.0/Todo.context.jsonld`
+const SCHEMA = `${BASE}/shapes/todo/1.0.0/Todo.schema.json`
+const SEARCH = `${BASE}/p/${PERSONA}/types/search`
+const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
+
+interface Stored {
+  kind: 'container' | 'data' | 'metadata'
+  parent?: string
+  body: string
+  mediaType: string
+  version: number
+  modified: number
+  conformsTo: string[]
+}
+
+export interface FakeOptions {
+  search?: boolean
+  pageSize?: number
+}
+
+export interface Request {
+  method: string
+  url: string
+  headers: Headers
+  body?: string
+}
+
+export class FakeHypersona {
+  readonly resources = new Map<string, Stored>()
+  readonly requests: Request[] = []
+  readonly root: string
+  schema: object = schema
+  private firstBody: string | undefined
+  refuse: ((request: Request) => object | undefined) | undefined
+  readonly unindexed = new Set<string>()
+  holdIndex = false
+  private next = 0
+  private clock = 0
+  private readonly options: Required<FakeOptions>
+
+  constructor(options: FakeOptions = {}) {
+    this.options = { search: true, pageSize: 100, ...options }
+    this.root = this.add({ kind: 'container', body: '', mediaType: '' })
+  }
+
+  add(resource: Omit<Stored, 'version' | 'modified' | 'conformsTo'> & { conformsTo?: string[] }): string {
+    const iri = `${BASE}/p/${PERSONA}/r/${++this.next}`
+    this.resources.set(iri, { conformsTo: [], ...resource, version: 1, modified: ++this.clock })
+    if (resource.kind !== 'metadata') {
+      this.resources.set(`${iri}/meta`, { kind: 'metadata', parent: undefined, body: '', mediaType: 'text/turtle', version: 1, modified: this.clock, conformsTo: [] })
+    }
+    return iri
+  }
+
+  update(iri: string, body: string, mediaType = 'application/ld+json') {
+    const stored = this.resources.get(iri)!
+    Object.assign(stored, { body, mediaType, version: stored.version + 1, modified: ++this.clock })
+  }
+
+  index() {
+    this.unindexed.clear()
+  }
+
+  indexed(): string[] {
+    return [...this.resources.entries()]
+      .filter(([iri, r]) => r.kind === 'data' && r.conformsTo.includes(SHAPE) && !this.unindexed.has(iri))
+      .map(([iri]) => iri)
+  }
+
+  members(container: string): string[] {
+    return [...this.resources.entries()].filter(([, r]) => r.parent === container).map(([iri]) => iri)
+  }
+
+  readonly fetch: typeof fetch = async (input, init = {}) => {
+    const request: Request = { method: init.method ?? 'GET', url: String(input), headers: new Headers(init.headers), body: init.body as string | undefined }
+    this.requests.push(request)
+    return this.handle(request)
+  }
+
+  private handle(request: Request): Response {
+    const { method, url, headers } = request
+    if (url === `${BASE}/shapes`) {
+      return json({ packages: [{ slug: 'todo', version: '1.0.0', shapes: [{ iri: SHAPE, name: 'Todo', targetClass: 'https://schema.org/Action', context: CONTEXT, schema: SCHEMA }] }] })
+    }
+    if (url === CONTEXT) {
+      return new Response(context, { headers: { 'Content-Type': 'application/ld+json' } })
+    }
+    if (url === SCHEMA) {
+      return json(this.schema)
+    }
+    if (url === `${BASE}/p/${PERSONA}/storage`) {
+      return json({ service: [{ '@type': 'StorageRoot', serviceEndpoint: this.root }, ...(this.options.search ? [{ '@type': 'TypeSearchService', serviceEndpoint: SEARCH }] : [])] })
+    }
+    if (url.split('?')[0] === SEARCH) {
+      return this.search(request)
+    }
+    const stored = this.resources.get(url)
+    if (!stored) {
+      return problem(404)
+    }
+    const etag = stored.kind === 'container' ? `"listing-${this.listingVersion(url)}"` : `"${stored.version}"`
+    const links = stored.kind === 'metadata' ? [] : [`<${url}/meta>; rel="describedby"`]
+    const ifMatch = headers.get('If-Match')
+    if (ifMatch && ifMatch !== etag) {
+      return problem(412)
+    }
+    if ((method === 'GET' || method === 'HEAD') && headers.get('If-None-Match') === etag) {
+      return new Response(null, { status: 304, headers: { ETag: etag } })
+    }
+    switch (method) {
+      case 'HEAD':
+        return new Response(null, { headers: { 'ETag': etag, 'Link': links.join(', ') } })
+      case 'GET':
+        return stored.kind === 'container'
+          ? new Response(JSON.stringify({ items: this.members(url).map(id => this.item(id)) }), { headers: { 'Content-Type': 'application/lws+json', ETag: etag, Link: links.join(', ') } })
+          : new Response(stored.body, { headers: { 'Content-Type': stored.mediaType, ETag: etag, Link: links.join(', ') } })
+      case 'POST':
+        return this.create(request, url)
+      case 'PUT': {
+        const refusal = this.refuse?.(request)
+        if (refusal) {
+          return json({ status: 422, ...refusal }, 422)
+        }
+        this.update(url, request.body ?? '', headers.get('Content-Type') ?? '')
+        return new Response(null, { status: 204, headers: { ETag: `"${stored.version}"` } })
+      }
+      case 'DELETE':
+        this.resources.delete(url)
+        this.resources.delete(`${url}/meta`)
+        return new Response(null, { status: 204 })
+      default:
+        return problem(405)
+    }
+  }
+
+  private search(request: Request): Response {
+    if (request.method !== 'QUERY') {
+      return problem(405)
+    }
+    const filter = JSON.parse(request.body ?? '{}') as Record<string, string[]>
+    const wanted = filter[CONFORMS_TO] ?? []
+    const after = Number(new URL(request.url).searchParams.get('after') ?? 0)
+    if (after > 0 && request.body !== this.firstBody) {
+      return problem(404)
+    }
+    if (after === 0) {
+      this.firstBody = request.body
+    }
+    const matches = this.indexed().filter(iri => wanted.every(shape => this.resources.get(iri)!.conformsTo.includes(shape)))
+    const page = matches.slice(after, after + this.options.pageSize)
+    const body = JSON.stringify({ type: 'ContainerPage', totalItems: matches.length, items: page.map(iri => this.item(iri)) })
+    const etag = `"search-${after}-${page.map(iri => `${iri}@${this.resources.get(iri)!.version}`).join('|')}"`
+    const headers: Record<string, string> = { 'Content-Type': 'application/lws+json', 'ETag': etag }
+    if (after + this.options.pageSize < matches.length) {
+      headers.Link = `<${SEARCH}?after=${after + this.options.pageSize}>; rel="next"`
+    }
+    return request.headers.get('If-None-Match') === etag ? new Response(null, { status: 304, headers }) : new Response(body, { headers })
+  }
+
+  private create(request: Request, container: string): Response {
+    const link = request.headers.get('Link') ?? ''
+    if (link.includes('lws#Container')) {
+      const iri = this.add({ kind: 'container', parent: container, body: '', mediaType: '' })
+      return new Response(null, { status: 201, headers: { Location: iri } })
+    }
+    const refusal = this.refuse?.(request)
+    if (refusal) {
+      return json({ status: 422, ...refusal }, 422)
+    }
+    const conformsTo = [...link.matchAll(new RegExp(`<([^>]+)>; rel="${CONFORMS_TO}"`, 'g'))].map(m => m[1]!)
+    const iri = this.add({ kind: 'data', parent: container, body: request.body ?? '', mediaType: request.headers.get('Content-Type') ?? '', conformsTo })
+    if (this.holdIndex) {
+      this.unindexed.add(iri)
+    }
+    return new Response(null, { status: 201, headers: { Location: iri, ETag: '"1"' } })
+  }
+
+  private item(iri: string) {
+    const stored = this.resources.get(iri)!
+    return { id: iri, type: [stored.kind === 'container' ? 'Container' : 'DataResource'], modified: String(stored.modified) }
+  }
+
+  private listingVersion(container: string): string {
+    return this.members(container).map(id => `${id}@${this.resources.get(id)!.modified}`).join('|')
+  }
+}
+
+function json(body: unknown, status = 200): Response {
+  return new Response(JSON.stringify(body), { status, headers: { 'Content-Type': status === 200 ? 'application/json' : 'application/problem+json' } })
+}
+
+function problem(status: number): Response {
+  return json({ status, title: `HTTP ${status}` }, status)
+}
