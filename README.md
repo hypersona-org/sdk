@@ -48,6 +48,8 @@ Limits: no refresh tokens, no token persistence (memory only; closing the page d
 
 Supported: `string`, `date-time` strings, `boolean`, `integer`, `number`, string enumerations (exposed as a union of short names, with the full IRI kept in the binding), required and optional (`0..1`) properties. Enumerations whose members are absent from the context fail.
 
+`sensitive` on a property is an annotation, not a constraint. `true` is copied onto the generated interface as `/** @sensitive */` and onto the binding as `sensitive: true`. `false`, or no keyword, leaves the property unmarked. Any other value fails generation. The published `todo` 1.0.0 fixture has no sensitive properties, so its checked-in module is unchanged. The mark does not remove the property from reads, writes, or listings, and it is not a grant. Shape-based grant filtering stays unimplemented.
+
 `list()` skips only members that hold no node of the shape's class. A member of that class that is invalid (missing required value, status outside the enumeration) makes `list()` reject with a `ShapeMismatchError` (`code`), exactly as `read()` does; stored data is never silently dropped.
 
 **Constraints are never silently lost.** Only `type`, `format`, `enum`, `$ref` to a local enumeration and, next to `format: date-time`, the `pattern` ShapeHub emits for that datatype are carried. Any other keyword (`minLength`, `maxLength`, `minimum`, `maximum`, `multipleOf`, `const`, `pattern` on a plain string, `additionalProperties`, ...) makes generation fail with `UnsupportedShapeError` `code: 'keyword'`. The date-time pattern itself is not enforced by the types; use the optional `/validate` pre-check or the server.

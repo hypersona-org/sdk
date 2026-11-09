@@ -17,7 +17,7 @@ type Json = Record<string, unknown>
 const ANNOTATIONS = ['title', 'description', '$comment']
 // Anything outside these lists is a constraint or construct the generated types cannot carry. It is refused, never dropped.
 const ROOT_KEYWORDS = [...ANNOTATIONS, '$schema', '$id', 'type', 'properties', 'required', '$defs']
-const PROPERTY_KEYWORDS = [...ANNOTATIONS, 'type', 'format', 'pattern', 'enum', '$ref']
+const PROPERTY_KEYWORDS = [...ANNOTATIONS, 'sensitive', 'type', 'format', 'pattern', 'enum', '$ref']
 const DEFINITION_KEYWORDS = [...ANNOTATIONS, 'type', 'enum']
 const RESERVED = new Set(['@context', '@id', '@type'])
 
@@ -39,15 +39,26 @@ export function generateShapeModule(input: TypegenInput): string {
       continue
     }
     const path = `${name}.${property}`
+    const propertySchema = object(raw, path, 'property')
     const iri = termIri(terms[property], property, path)
     const optional = required.has(property) ? '' : '?'
-    const described = describe(object(raw, path, 'property'), defs, terms[property], path)
-    const binding: PropertyBinding = { iri, kind: described.kind, required: required.has(property), ...(described.values ? { values: described.values } : {}) }
+    const sensitive = sensitiveMark(propertySchema, path)
+    const described = describe(propertySchema, defs, terms[property], path)
+    const binding: PropertyBinding = {
+      iri,
+      kind: described.kind,
+      required: required.has(property),
+      ...(sensitive ? { sensitive: true } : {}),
+      ...(described.values ? { values: described.values } : {}),
+    }
     let tsType = described.tsType
     if (described.values) {
       const alias = `${name}${capitalize(property)}`
       enums.push(`export type ${alias} = ${Object.keys(described.values).map(v => JSON.stringify(v)).join(' | ')}`)
       tsType = alias
+    }
+    if (sensitive) {
+      members.push('  /** @sensitive */')
     }
     members.push(`  ${safeKey(property)}${optional}: ${tsType}`)
     bindings.push(`    ${safeKey(property)}: ${JSON.stringify(binding)},`)
@@ -77,6 +88,19 @@ export function generateShapeModule(input: TypegenInput): string {
     '}',
     '',
   ].join('\n')
+}
+
+function sensitiveMark(schema: Json, path: string): boolean {
+  if (!('sensitive' in schema)) {
+    return false
+  }
+  if (schema.sensitive === true) {
+    return true
+  }
+  if (schema.sensitive === false) {
+    return false
+  }
+  return unsupported('keyword', path, 'sensitive is an annotation and must be a boolean')
 }
 
 function describe(schema: Json, defs: Json, term: unknown, path: string): { kind: PropertyKind, tsType: string, values?: Record<string, string> } {

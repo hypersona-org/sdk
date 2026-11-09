@@ -4,6 +4,11 @@ export interface PropertyBinding {
   readonly iri: string
   readonly kind: PropertyKind
   readonly required: boolean
+  /**
+   * Set when the schema's `sensitive` annotation is `true`.
+   * A mark only: reads and writes still include the property, and it grants nothing.
+   */
+  readonly sensitive?: true
   /** Enumerations only: short name to full IRI. The short name is what the typed API exposes. */
   readonly values?: Readonly<Record<string, string>>
 }

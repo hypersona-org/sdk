@@ -1,6 +1,7 @@
 import { beforeEach, describe, expect, it } from 'vitest'
 import { createClient, ClientViolationError, LwsError, ShapeMismatchError } from '../src/index.js'
 import type { Collection } from '../src/client.js'
+import type { ShapeBinding } from '../src/shape.js'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
 import { compileValidator } from '../src/validate.js'
@@ -22,6 +23,24 @@ beforeEach(async () => {
 })
 
 describe('typed Todo collection (fixture server)', () => {
+  it('returns a property the binding marks sensitive', async () => {
+    const name = todoShape.properties.name
+    if (name === undefined) {
+      throw new Error('todo fixture has no name property')
+    }
+    const marked: ShapeBinding<Todo> = {
+      ...todoShape,
+      properties: {
+        ...todoShape.properties,
+        name: { iri: name.iri, kind: name.kind, required: name.required, sensitive: true },
+      },
+    }
+    const collection = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(marked, { container: 'Todos' })
+    const created = await collection.create(open)
+    expect((await collection.read(created.resource)).data.name).toBe('Water the plants')
+    expect((await collection.list())[0]?.data.name).toBe('Water the plants')
+  })
+
   it('creates, lists and reads a todo, keeping endTime optional', async () => {
     const created = await todos.create(open)
     const [listed] = await todos.list()
