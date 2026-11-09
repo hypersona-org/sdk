@@ -35,6 +35,66 @@ describe('typegen refuses what it cannot map', () => {
   })
 })
 
+describe('typegen carries SHACL property hints', () => {
+  it('emits sh:name and sh:description as a doc comment and orders fields by sh:order', () => {
+    const i = input()
+    i.schema.properties.name['sh:name'] = 'Title'
+    i.schema.properties.name['sh:description'] = 'What the to-do is called.'
+    i.schema.properties.name['sh:order'] = 2
+    i.schema.properties.endTime['sh:order'] = 0
+    i.schema.properties.endTime['sh:description'] = 'When it was finished.\nMay be absent.'
+    i.schema.properties.actionStatus['sh:description'] = 'do not close */ the comment'
+
+    const source = generateShapeModule(i)
+    const body = source.slice(source.indexOf('export interface'), source.indexOf('export const'))
+
+    expect(body).toContain(`  /**\n   * When it was finished.\n   * May be absent.\n   */\n  endTime?: string`)
+    expect(body).toContain(`  /**\n   * Title\n   *\n   * What the to-do is called.\n   */\n  name: string`)
+    expect(body).toContain('   * do not close *\\/ the comment')
+    expect(body.indexOf('endTime?:')).toBeLessThan(body.indexOf('name:'))
+    expect(body.indexOf('name:')).toBeLessThan(body.indexOf('actionStatus:'))
+    expect(body.indexOf('actionStatus:')).toBeLessThan(body.indexOf('dateCreated:'))
+    expect(source.indexOf('endTime: {"iri"')).toBeLessThan(source.indexOf('name: {"iri"'))
+  })
+
+  it('keeps equal sh:order values in their previous order and places unordered fields after them', () => {
+    const i = input()
+    i.schema.properties.actionStatus['sh:order'] = 1
+    i.schema.properties.dateCreated['sh:order'] = 1
+    const source = generateShapeModule(i)
+    const body = source.slice(source.indexOf('export interface'), source.indexOf('export const'))
+
+    expect(body).toContain('actionStatus: TodoActionStatus\n  dateCreated: string\n  name: string\n  endTime?: string')
+    expect(body).not.toContain('/**')
+  })
+
+  it('a non-numeric sh:order', () => {
+    const i = input()
+    i.schema.properties.name['sh:order'] = '1'
+    try {
+      generateShapeModule(i)
+      expect.unreachable('expected an UnsupportedShapeError')
+    }
+    catch (error) {
+      expect(error).toBeInstanceOf(UnsupportedShapeError)
+      expect((error as UnsupportedShapeError).code).toBe('order')
+    }
+  })
+
+  it('a blank sh:name', () => {
+    const i = input()
+    i.schema.properties.name['sh:name'] = '   '
+    try {
+      generateShapeModule(i)
+      expect.unreachable('expected an UnsupportedShapeError')
+    }
+    catch (error) {
+      expect(error).toBeInstanceOf(UnsupportedShapeError)
+      expect((error as UnsupportedShapeError).code).toBe('keyword')
+    }
+  })
+})
+
 describe('README SHACL feature table', () => {
   it('matches the typegen feature list', () => {
     const readmeUrl = new URL('../README.md', import.meta.url)

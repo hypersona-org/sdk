@@ -16,8 +16,9 @@ type Json = Record<string, unknown>
 
 const ANNOTATIONS = ['title', 'description', '$comment']
 // Anything outside these lists is a constraint or construct the generated types cannot carry. It is refused, never dropped.
+// sh:name and sh:description are doc comments. sh:order sorts fields. ShapeHub copies them onto the property schema.
 const ROOT_KEYWORDS = [...ANNOTATIONS, '$schema', '$id', 'type', 'properties', 'required', '$defs']
-const PROPERTY_KEYWORDS = [...ANNOTATIONS, 'sensitive', 'type', 'format', 'pattern', 'enum', '$ref']
+const PROPERTY_KEYWORDS = [...ANNOTATIONS, 'sensitive', 'type', 'format', 'pattern', 'enum', '$ref', 'sh:name', 'sh:description', 'sh:order']
 const DEFINITION_KEYWORDS = [...ANNOTATIONS, 'type', 'enum']
 const RESERVED = new Set(['@context', '@id', '@type'])
 
@@ -34,10 +35,8 @@ export function generateShapeModule(input: TypegenInput): string {
   const members: string[] = []
   const bindings: string[] = []
   const enums: string[] = []
-  for (const [property, raw] of Object.entries(properties)) {
-    if (RESERVED.has(property)) {
-      continue
-    }
+  const fields = Object.entries(properties).filter(([property]) => !RESERVED.has(property))
+  for (const [property, raw] of sortByOrder(name, fields)) {
     const path = `${name}.${property}`
     const propertySchema = object(raw, path, 'property')
     const iri = termIri(terms[property], property, path)
@@ -57,10 +56,8 @@ export function generateShapeModule(input: TypegenInput): string {
       enums.push(`export type ${alias} = ${Object.keys(described.values).map(v => JSON.stringify(v)).join(' | ')}`)
       tsType = alias
     }
-    if (sensitive) {
-      members.push('  /** @sensitive */')
-    }
-    members.push(`  ${safeKey(property)}${optional}: ${tsType}`)
+    const mark = sensitive ? '  /** @sensitive */\n' : ''
+    members.push(`${docComment(described.doc)}${mark}  ${safeKey(property)}${optional}: ${tsType}`)
     bindings.push(`    ${safeKey(property)}: ${JSON.stringify(binding)},`)
   }
 
@@ -90,6 +87,11 @@ export function generateShapeModule(input: TypegenInput): string {
   ].join('\n')
 }
 
+interface FieldDoc {
+  name?: string
+  description?: string
+}
+
 function sensitiveMark(schema: Json, path: string): boolean {
   if (!('sensitive' in schema)) {
     return false
@@ -103,11 +105,17 @@ function sensitiveMark(schema: Json, path: string): boolean {
   return unsupported('keyword', path, 'sensitive is an annotation and must be a boolean')
 }
 
-function describe(schema: Json, defs: Json, term: unknown, path: string): { kind: PropertyKind, tsType: string, values?: Record<string, string> } {
+function describe(schema: Json, defs: Json, term: unknown, path: string): { kind: PropertyKind, tsType: string, values?: Record<string, string>, doc?: FieldDoc } {
   if (schema.type === 'array' || schema.type === 'object') {
     unsupported('type', path, `type ${schema.type} has no verified mapping`)
   }
   refuseKeywords(schema, path, PROPERTY_KEYWORDS)
+  const doc = fieldDoc(schema, path)
+  const described = mapProperty(schema, defs, term, path)
+  return doc === undefined ? described : { ...described, doc }
+}
+
+function mapProperty(schema: Json, defs: Json, term: unknown, path: string): { kind: PropertyKind, tsType: string, values?: Record<string, string> } {
   if ('pattern' in schema && schema.format !== 'date-time') {
     unsupported('keyword', path, 'a pattern is only accepted next to the date-time format, where ShapeHub emits it for the datatype')
   }
@@ -191,6 +199,73 @@ function object(value: unknown, path: string, what: string): Json {
 
 function unsupported(code: string, path: string, detail: string): never {
   throw new UnsupportedShapeError(code, path, detail)
+}
+
+function sortByOrder(shape: string, fields: [string, unknown][]): [string, unknown][] {
+  const ranked = fields.map((entry, index) => ({ entry, index, order: readOrder(shape, entry[0], entry[1]) }))
+  if (ranked.every(field => field.order === undefined)) {
+    return fields
+  }
+  return ranked
+    .sort((left, right) => {
+      if (left.order !== undefined && right.order !== undefined && left.order !== right.order) {
+        return left.order - right.order
+      }
+      if (left.order !== undefined && right.order === undefined) {
+        return -1
+      }
+      if (left.order === undefined && right.order !== undefined) {
+        return 1
+      }
+      return left.index - right.index
+    })
+    .map(field => field.entry)
+}
+
+function readOrder(shape: string, property: string, raw: unknown): number | undefined {
+  if (typeof raw !== 'object' || raw === null || Array.isArray(raw) || !('sh:order' in raw)) {
+    return undefined
+  }
+  const order = (raw as Json)['sh:order']
+  if (typeof order !== 'number' || !Number.isFinite(order)) {
+    return unsupported('order', `${shape}.${property}`, 'sh:order must be a finite number')
+  }
+  return order
+}
+
+function fieldDoc(schema: Json, path: string): FieldDoc | undefined {
+  const name = annotation(schema, 'sh:name', path)
+  const description = annotation(schema, 'sh:description', path)
+  if (name === undefined && description === undefined) {
+    return undefined
+  }
+  return { ...(name === undefined ? {} : { name }), ...(description === undefined ? {} : { description }) }
+}
+
+function annotation(schema: Json, key: string, path: string): string | undefined {
+  if (!(key in schema)) {
+    return undefined
+  }
+  const value = schema[key]
+  if (typeof value !== 'string' || value.trim() === '') {
+    return unsupported('keyword', path, `${key} must be a non-empty string`)
+  }
+  return value
+}
+
+function docComment(doc: FieldDoc | undefined): string {
+  if (doc === undefined) {
+    return ''
+  }
+  const blocks: string[][] = []
+  if (doc.name !== undefined) {
+    blocks.push(doc.name.split('\n'))
+  }
+  if (doc.description !== undefined) {
+    blocks.push(doc.description.split('\n'))
+  }
+  const lines = blocks.flatMap((block, index) => index === 0 ? block : ['', ...block])
+  return `  /**\n${lines.map(line => line.length === 0 ? '   *' : `   * ${line.replaceAll('*/', '*\\/')}`).join('\n')}\n   */\n`
 }
 
 function capitalize(value: string): string {

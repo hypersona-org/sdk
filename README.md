@@ -81,11 +81,13 @@ Typegen reads the JSON Schema and JSON-LD context ShapeHub emits for a shape. Th
 | a sensitive annotation on an enumeration definition | refused | `keyword` | `sensitive` on the enumeration definition. |
 <!-- /generated:typegen-shape-features -->
 
-**Constraints are never silently lost.** Generation carries `type`, `format`, `enum`, a `$ref` to a local enumeration, `pattern` only beside `format: date-time`, and a boolean `sensitive` annotation. Any other keyword fails with `UnsupportedShapeError` (`code: 'keyword'`). The date-time pattern is not enforced by the type; use the optional `/validate` pre-check or the server. `boolean`, `integer`, and `number` are carried in `src/typegen.ts` and stay out of the table until a typegen test records them. `anyOf`, `allOf`, `not`, and conditionals fail as other keywords; the tests record `oneOf`.
+**Constraints are never silently lost.** Generation carries `type`, `format`, `enum`, a `$ref` to a local enumeration, `pattern` only beside `format: date-time`, a boolean `sensitive` annotation, and the property hints `sh:name`, `sh:description`, and `sh:order`. Any other keyword fails with `UnsupportedShapeError` (`code: 'keyword'`). The date-time pattern is not enforced by the type; use the optional `/validate` pre-check or the server. `boolean`, `integer`, and `number` are carried in `src/typegen.ts` and stay out of the table until a typegen test records them. `anyOf`, `allOf`, `not`, and conditionals fail as other keywords; the tests record `oneOf`.
 
 `sensitive` on a property is an annotation, not a constraint. `true` is copied onto the generated interface as `/** @sensitive */` and onto the binding as `sensitive: true`. `false`, or no keyword, leaves the property unmarked. Any other value fails generation. The published `todo` 1.0.0 fixture has no sensitive properties, so its checked-in module is unchanged. The mark does not remove the property from reads, writes, or listings, and it is not a grant. Shape-based grant filtering stays unimplemented.
 
 `list()` skips only members that hold no node of the shape's class. A member of that class that is invalid (missing required value, status outside the enumeration) makes `list()` reject with a `ShapeMismatchError` (`code`), exactly as `read()` does; stored data is never silently dropped.
+
+`sh:name` and `sh:description` on a property are emitted as a doc comment. `sh:order` (a finite number) orders the fields: a lower value comes first, and a property without `sh:order` stays after the ordered ones, in its previous order. Without those keys the field list is the schema's property order and the field has no doc comment.
 
 `hsd:nodeShape` and `hsd:extends` surface as these errors because they produce such schemas; this is not verified against a generated example.
 
