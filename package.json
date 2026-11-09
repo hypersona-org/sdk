@@ -34,6 +34,7 @@
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "generate": "npm run build && node dist/bin.js --schema fixtures/todo-1.0.0/Todo.schema.json --context fixtures/todo-1.0.0/Todo.context.jsonld --slug todo --version 1.0.0 --iri https://hypersona.org/shapehub/todo/1.0.0#Todo --out src/generated/todo.ts",
+    "generate:support": "GENERATE_SUPPORT=1 vitest run test/typegen.test.ts",
     "test": "npm run typecheck && npm run build && vitest run --coverage && node test/plain-js.mjs",
     "coverage": "vitest run --coverage"
   },
