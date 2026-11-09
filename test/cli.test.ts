@@ -5,13 +5,23 @@ import { describe, expect, it } from 'vitest'
 import { run } from '../src/cli.js'
 
 const fixtures = (name: string) => new URL(`../fixtures/todo-1.0.0/${name}`, import.meta.url).pathname
-const args = (out: string) => ['--schema', fixtures('Todo.schema.json'), '--context', fixtures('Todo.context.jsonld'), '--slug', 'todo', '--version', '1.0.0', '--iri', 'https://hypersona.org/shapehub/todo/1.0.0#Todo', '--out', out]
+const scheme = new URL('../../../src/main/resources/shapehub-documents/todo/status/1.0.0.jsonld', import.meta.url).pathname
+const args = (out: string) => ['--schema', fixtures('Todo.schema.json'), '--context', fixtures('Todo.context.jsonld'), '--slug', 'todo', '--version', '1.0.0', '--iri', 'https://hypersona.org/shapehub/todo/1.0.0#Todo', '--concepts', scheme, '--out', out]
 
 describe('hypersona-typegen CLI (fixture inputs)', () => {
   it('writes the generated module and exits 0', () => {
     const out = join(mkdtempSync(join(tmpdir(), 'typegen-')), 'todo.ts')
     expect(run(args(out))).toBe(0)
     expect(readFileSync(out, 'utf8')).toBe(readFileSync(new URL('../src/generated/todo.ts', import.meta.url), 'utf8'))
+  })
+
+  it('writes the module when no concept scheme is passed', () => {
+    const out = join(mkdtempSync(join(tmpdir(), 'typegen-')), 'todo.ts')
+    const bare = args(out).flatMap((arg, index, all) => arg === '--concepts' || all[index - 1] === '--concepts' ? [] : [arg])
+    expect(run(bare)).toBe(0)
+    const written = readFileSync(out, 'utf8')
+    expect(written).toContain('export interface Todo')
+    expect(written).not.toContain('shapehub/todo/status')
   })
 
   it('reports usage for an unknown option', () => {

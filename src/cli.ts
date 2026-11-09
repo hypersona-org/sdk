@@ -1,22 +1,27 @@
 import { readFileSync, writeFileSync } from 'node:fs'
 import { generateShapeModule } from './typegen.js'
 
-const OPTIONS = ['schema', 'context', 'slug', 'version', 'iri', 'out'] as const
-type Args = Record<(typeof OPTIONS)[number], string>
+const REQUIRED = ['schema', 'context', 'slug', 'version', 'iri', 'out'] as const
+const OPTIONAL = ['concepts'] as const
+const FLAGS = [...REQUIRED, ...OPTIONAL] as const
+type Args = Record<(typeof REQUIRED)[number], string> & Partial<Record<(typeof OPTIONAL)[number], string>>
 
 export function parseArgs(argv: string[]): Args {
   const values: Partial<Record<string, string>> = {}
   for (let i = 0; i < argv.length; i += 2) {
     const key = argv[i]?.replace(/^--/, '')
-    if (!key || !(OPTIONS as readonly string[]).includes(key) || argv[i + 1] === undefined) {
-      const flags = OPTIONS.map(o => `--${o} <value>`).join(' ')
+    if (!key || !(FLAGS as readonly string[]).includes(key) || argv[i + 1] === undefined) {
+      const flags = [
+        ...REQUIRED.map(option => `--${option} <value>`),
+        ...OPTIONAL.map(option => `[--${option} <value>]`),
+      ].join(' ')
       throw new Error(`Usage: hypersona-typegen ${flags}`)
     }
     values[key] = argv[i + 1]
   }
-  const missing = OPTIONS.filter(option => values[option] === undefined)
+  const missing = REQUIRED.filter(option => values[option] === undefined)
   if (missing.length > 0) {
-    const names = missing.map(o => `--${o}`).join(', ')
+    const names = missing.map(option => `--${option}`).join(', ')
     throw new Error(`Missing ${names}`)
   }
   return values as Args
@@ -32,6 +37,7 @@ export function run(argv: string[], report: (message: string) => void = console.
       slug: args.slug,
       version: args.version,
       iri: args.iri,
+      ...(args.concepts === undefined ? {} : { concepts: JSON.parse(readFileSync(args.concepts, 'utf8')) as unknown }),
     }))
     return 0
   }

@@ -5,7 +5,15 @@ import { UnsupportedShapeError } from '../src/shape.js'
 import { refusedFeatures, supportedFeatures, withShapeFeatureTable, type FixtureInput } from './shape-features.js'
 
 const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../fixtures/todo-1.0.0/${name}`, import.meta.url), 'utf8')) as Record<string, any>
-const input = (): FixtureInput => ({ schema: fixture('Todo.schema.json'), context: fixture('Todo.context.jsonld'), slug: 'todo', version: '1.0.0', iri: 'https://hypersona.org/shapehub/todo/1.0.0#Todo' })
+const scheme = () => JSON.parse(readFileSync(new URL('../../../src/main/resources/shapehub-documents/todo/status/1.0.0.jsonld', import.meta.url), 'utf8')) as Record<string, any>
+const input = (): FixtureInput & { concepts: Record<string, any> } => ({
+  schema: fixture('Todo.schema.json'),
+  context: fixture('Todo.context.jsonld'),
+  slug: 'todo',
+  version: '1.0.0',
+  iri: 'https://hypersona.org/shapehub/todo/1.0.0#Todo',
+  concepts: scheme(),
+})
 
 describe('typegen on the recorded todo 1.0.0 fixture', () => {
   it('matches the checked-in generated module', () => {
@@ -17,6 +25,167 @@ describe('typegen on the recorded todo 1.0.0 fixture', () => {
     const fixtureInput = input()
     feature.mutate?.(fixtureInput)
     expect(feature.shownBy(generateShapeModule(fixtureInput), fixtureInput)).toBe(true)
+  })
+
+  it('puts scheme labels and definitions in a comment and leaves the binding alone', () => {
+    const withScheme = generateShapeModule(input())
+    const { concepts: _concepts, ...bare } = input()
+    const withoutScheme = generateShapeModule(bare)
+    expect(withScheme).toContain('Todo status (https://hypersona.org/shapehub/todo/status/1.0.0).')
+    expect(withScheme).toContain('The shape enumeration remains the closed list.')
+    expect(withScheme).toContain('- `PotentialActionStatus` — Potential. A description of an action that is regarded as being in a potential state.')
+    expect(withScheme).toContain('- `CompletedActionStatus` — Completed. An action that has already taken place.')
+    expect(withScheme.slice(withScheme.indexOf('export interface'))).toBe(withoutScheme.slice(withoutScheme.indexOf('export interface')))
+    expect(withoutScheme).not.toContain('editor')
+    expect(withoutScheme).not.toContain('Potential. A description')
+  })
+
+  it('reads labels from the other shapes a concept scheme document can take', () => {
+    const label = 'http://www.w3.org/2004/02/skos/core#prefLabel'
+    const definition = 'http://www.w3.org/2004/02/skos/core#definition'
+    const source = generateShapeModule({
+      ...input(),
+      concepts: [
+        { '@id': 12 },
+        null,
+        {
+          '@id': 'https://example.org/scheme',
+          '@type': 'http://www.w3.org/2004/02/skos/core#ConceptScheme',
+          [label]: [{ '@value': 'Status' }],
+          [definition]: [{ '@value': 'Labels.', '@language': 'en-GB' }],
+        },
+        {
+          '@id': 'https://example.org/half',
+          [label]: [{ '@value': 'Moitie', '@language': 'fr' }],
+        },
+        {
+          '@id': 'https://schema.org/PotentialActionStatus',
+          '@type': 'http://www.w3.org/2004/02/skos/core#Concept',
+          [label]: [null, { '@value': 2 }, 'Potential'],
+          [definition]: 'A description.\nStill one hint.',
+        },
+        {
+          '@id': 'https://schema.org/CompletedActionStatus',
+          '@type': 5,
+          [label]: [{ '@value': 'Fait', '@language': 'fr' }, { '@value': 'Completed', '@language': 'en' }],
+          [definition]: [{ '@value': 'Done.' }],
+        },
+      ],
+    })
+    expect(source).toContain('Status (https://example.org/scheme).')
+    expect(source).toContain('Labels.')
+    expect(source).toContain('- `PotentialActionStatus` — Potential. A description. Still one hint.')
+    expect(source).toContain('- `CompletedActionStatus` — Completed. Done.')
+    expect(source).not.toContain('Moitie')
+    expect(source).not.toContain('Fait')
+  })
+
+  it('still hints when the scheme does not name itself', () => {
+    const source = generateShapeModule({
+      ...input(),
+      concepts: {
+        '@graph': [{
+          '@id': 'https://schema.org/PotentialActionStatus',
+          '@type': ['http://www.w3.org/2004/02/skos/core#Concept'],
+          'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': 'Potential', '@language': 'en' }],
+          'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': 'Open.', '@language': 'en' }],
+        }],
+      },
+    })
+    expect(source).toContain(' * Concept scheme.')
+    expect(source).not.toContain('Concept scheme (')
+    expect(source).toContain('- `PotentialActionStatus` — Potential. Open.')
+    expect(source).not.toContain('CompletedActionStatus` —')
+  })
+
+  it('keeps a scheme that has a definition and no preferred label', () => {
+    const source = generateShapeModule({
+      ...input(),
+      concepts: {
+        '@graph': [
+          {
+            '@id': 'https://example.org/scheme',
+            '@type': ['http://www.w3.org/2004/02/skos/core#ConceptScheme'],
+            'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': 'Just a definition.', '@language': 'en' }],
+          },
+          {
+            '@id': 'https://schema.org/PotentialActionStatus',
+            '@type': ['http://www.w3.org/2004/02/skos/core#Concept'],
+            'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': 'Potential', '@language': 'en' }],
+            'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': 'Open.', '@language': 'en' }],
+          },
+        ],
+      },
+    })
+    expect(source).toContain('Concept scheme (https://example.org/scheme).')
+    expect(source).toContain('Just a definition.')
+  })
+
+  it('keeps a scheme that has a label and no definition', () => {
+    const source = generateShapeModule({
+      ...input(),
+      concepts: {
+        '@graph': [
+          {
+            '@id': 'https://example.org/scheme',
+            '@type': 'http://www.w3.org/2004/02/skos/core#ConceptScheme',
+            'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': 'Named', '@language': 'en' }],
+          },
+          {
+            '@id': 'https://schema.org/PotentialActionStatus',
+            'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': 'Potential', '@language': 'en' }],
+            'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': 'Open.', '@language': 'en' }],
+          },
+        ],
+      },
+    })
+    expect(source).toContain('Named (https://example.org/scheme).')
+    expect(source).toContain('- `PotentialActionStatus` — Potential. Open.')
+    expect(source).not.toContain('Just a definition')
+  })
+
+  it('adds no hint when no concept matches the enumeration', () => {
+    const unlabeled = generateShapeModule({
+      ...input(),
+      concepts: {
+        '@id': 'https://example.org/scheme',
+        '@type': 'http://www.w3.org/2004/02/skos/core#ConceptScheme',
+        'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': 'Other', '@language': 'en' }],
+        'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': 'Not a status.', '@language': 'en' }],
+      },
+    })
+    const ignored = generateShapeModule({ ...input(), concepts: { '@graph': 'nope' } })
+    const nested = generateShapeModule({
+      ...input(),
+      concepts: {
+        '@id': 'https://example.org/scheme',
+        '@type': 'http://www.w3.org/2004/02/skos/core#ConceptScheme',
+        'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': 'Other', '@language': 'en' }],
+        'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': 'Not a status.', '@language': 'en' }],
+        '@graph': {
+          '@id': 'https://schema.org/PotentialActionStatus',
+          'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': 'Potential', '@language': 'en' }],
+          'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': 'Open.', '@language': 'en' }],
+        },
+      },
+    })
+    expect(unlabeled).not.toContain('/**')
+    expect(ignored).not.toContain('/**')
+    expect(nested).not.toContain('/**')
+    expect(() => generateShapeModule({ ...input(), concepts: 'todo' })).toThrow('Concept scheme must be a JSON-LD object or array')
+  })
+
+  it('does not add a concept that the shape enumeration omits', () => {
+    const concepts = scheme()
+    concepts['@graph'].push({
+      '@id': 'https://schema.org/ActiveActionStatus',
+      '@type': ['http://www.w3.org/2004/02/skos/core#Concept'],
+      'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': 'Active', '@language': 'en' }],
+      'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': 'An in-progress action.', '@language': 'en' }],
+    })
+    const source = generateShapeModule({ ...input(), concepts })
+    expect(source).not.toContain('ActiveActionStatus')
+    expect(source).toContain('export type TodoActionStatus = "PotentialActionStatus" | "CompletedActionStatus"')
   })
 })
 

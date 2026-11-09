@@ -10,6 +10,11 @@ export interface TypegenInput {
   version: string
   /** Shape IRI, as published by ShapeHub, `<package IRI>/<version>#<Name>`. */
   iri: string
+  /**
+   * Optional SKOS concept scheme in expanded JSON-LD.
+   * `skos:prefLabel` and `skos:definition` become JSDoc. They are not part of the binding.
+   */
+  concepts?: unknown
 }
 
 type Json = Record<string, unknown>
@@ -35,6 +40,7 @@ export function generateShapeModule(input: TypegenInput): string {
   const members: string[] = []
   const bindings: string[] = []
   const enums: string[] = []
+  const concepts = input.concepts === undefined ? undefined : readConceptScheme(input.concepts)
   const fields = Object.entries(properties).filter(([property]) => !RESERVED.has(property))
   for (const [property, raw] of sortByOrder(name, fields)) {
     const path = `${name}.${property}`
@@ -53,7 +59,8 @@ export function generateShapeModule(input: TypegenInput): string {
     let tsType = described.tsType
     if (described.values) {
       const alias = `${name}${capitalize(property)}`
-      enums.push(`export type ${alias} = ${Object.keys(described.values).map(v => JSON.stringify(v)).join(' | ')}`)
+      const hint = concepts === undefined ? undefined : editorHint(described.values, concepts)
+      enums.push(`${hint === undefined ? '' : `${hint}\n`}export type ${alias} = ${Object.keys(described.values).map(v => JSON.stringify(v)).join(' | ')}`)
       tsType = alias
     }
     const mark = sensitive ? '  /** @sensitive */\n' : ''
@@ -184,6 +191,107 @@ function termIri(term: unknown, property: string, path: string): string {
     return (term as Json)['@id'] as string
   }
   return unsupported('context', path, `the context maps ${property} to no IRI`)
+}
+
+const SKOS = 'http://www.w3.org/2004/02/skos/core#'
+const PREF_LABEL = `${SKOS}prefLabel`
+const DEFINITION = `${SKOS}definition`
+const CONCEPT_SCHEME = `${SKOS}ConceptScheme`
+
+interface ConceptLabel {
+  prefLabel: string
+  definition: string
+}
+
+interface ConceptScheme {
+  iri?: string
+  prefLabel?: string
+  definition?: string
+  concepts: Map<string, ConceptLabel>
+}
+
+function readConceptScheme(document: unknown): ConceptScheme {
+  const concepts = new Map<string, ConceptLabel>()
+  let scheme: { iri?: string, prefLabel?: string, definition?: string } = {}
+  for (const node of graphNodes(document)) {
+    const iri = node['@id']
+    if (typeof iri !== 'string') {
+      continue
+    }
+    const prefLabel = preferredLiteral(node[PREF_LABEL])
+    const definition = preferredLiteral(node[DEFINITION])
+    if (prefLabel !== undefined && definition !== undefined) {
+      concepts.set(iri, { prefLabel, definition })
+    }
+    if (typesOf(node).includes(CONCEPT_SCHEME)) {
+      scheme = { iri, prefLabel, definition }
+    }
+  }
+  return { ...scheme, concepts }
+}
+
+function editorHint(values: Record<string, string>, scheme: ConceptScheme): string | undefined {
+  const rows = Object.entries(values).flatMap(([name, iri]) => {
+    const label = scheme.concepts.get(iri)
+    return label === undefined ? [] : [` * - \`${name}\` — ${oneLine(label.prefLabel)}. ${oneLine(label.definition)}`]
+  })
+  if (rows.length === 0) {
+    return undefined
+  }
+  const title = scheme.prefLabel === undefined ? 'Concept scheme' : oneLine(scheme.prefLabel)
+  const where = scheme.iri === undefined ? '' : ` (${scheme.iri})`
+  const lines = ['/**', ` * ${title}${where}.`]
+  if (scheme.definition !== undefined) {
+    lines.push(` * ${oneLine(scheme.definition)}`)
+  }
+  lines.push(' *', ...rows, ' */')
+  return lines.join('\n')
+}
+
+function graphNodes(document: unknown): Json[] {
+  if (Array.isArray(document)) {
+    return document.filter(isJson)
+  }
+  if (!isJson(document)) {
+    throw new Error('Concept scheme must be a JSON-LD object or array')
+  }
+  const graph = document['@graph']
+  if (Array.isArray(graph)) {
+    return graph.filter(isJson)
+  }
+  return typeof document['@id'] === 'string' ? [document] : []
+}
+
+function typesOf(node: Json): string[] {
+  const value = node['@type']
+  if (typeof value === 'string') {
+    return [value]
+  }
+  return Array.isArray(value) ? value.filter((item): item is string => typeof item === 'string') : []
+}
+
+function preferredLiteral(value: unknown): string | undefined {
+  const items = Array.isArray(value) ? value : [value]
+  const literals: { text: string, language?: string }[] = items.flatMap(item => {
+    if (typeof item === 'string') {
+      return [{ text: item }]
+    }
+    if (!isJson(item) || typeof item['@value'] !== 'string') {
+      return []
+    }
+    const language = item['@language']
+    return [{ text: item['@value'], language: typeof language === 'string' ? language : undefined }]
+  })
+  const english = literals.find(literal => literal.language === 'en' || literal.language?.startsWith('en-'))
+  return (english ?? literals[0])?.text
+}
+
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+function isJson(value: unknown): value is Json {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
 }
 
 function refuseKeywords(schema: Json, path: string, allowed: string[]): void {

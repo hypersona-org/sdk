@@ -6,7 +6,7 @@ A minimal TypeScript SDK core for Hypersona. It works from plain JavaScript (bui
 
 - `createClient({ base, persona, fetch? })` with `client.shape(binding, { container?, validate? })`, returning a typed collection: `list`, `read`, `create`, `update`, `remove`, `metadata`.
 - `Lws`: the LWS verbs extracted from the Todo demo (`src/lws.ts`). The demo now re-exports this file, so there is one copy.
-- `hypersona-typegen` (`src/typegen.ts`, `src/cli.ts`): derives a TypeScript interface and a runtime `ShapeBinding` from a ShapeHub JSON Schema plus JSON-LD context. `src/generated/todo.ts` is the checked-in output for `todo` 1.0.0, and CI fails if regenerating it changes the file.
+- `hypersona-typegen` (`src/typegen.ts`, `src/cli.ts`): derives a TypeScript interface and a runtime `ShapeBinding` from a ShapeHub JSON Schema plus JSON-LD context. An optional concept scheme (`--concepts`) adds `skos:prefLabel` and `skos:definition` as JSDoc on an enumeration. That JSDoc is an editor hint: the union and the `ShapeBinding` stay the enumeration from the schema and context. `src/generated/todo.ts` is the checked-in output for `todo` 1.0.0, and CI fails if regenerating it changes the file.
 - `@hypersona/sdk/validate`: optional ajv pre-check built from the shape's JSON Schema.
 
 ```js
@@ -96,7 +96,7 @@ Typegen reads the JSON Schema and JSON-LD context ShapeHub emits for a shape. Th
 ```bash
 npm ci
 npm test            # typecheck, build, vitest, plain-JS import test
-npm run generate    # rewrite src/generated/todo.ts from the fixtures
+npm run generate    # rewrite src/generated/todo.ts from the fixtures and the Todo status concept scheme
 npm run generate:support  # rewrite the SHACL feature table in this README from the typegen tests
 ```
 
