@@ -4,7 +4,7 @@ import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
-  OAuthError, OAuthSession, bearerFetch, buildAuthorizationRequest, createAuthorizationMaterial, createClient,
+  OAuthError, OAuthSession, bearerFetch, buildAuthorizationRequest, createAuthorizationMaterial, createClient, verifyOpenIdNonce,
   discover, exchangeCode, parseCallback, resourceMetadataFromChallenge,
 } from '../src/index.js'
 import { todoShape } from '../src/generated/todo.js'
@@ -136,6 +136,30 @@ describe('authorization request (code + PKCE)', () => {
     const first = await session(op).start()
     const second = await session(op).start()
     expect(first.state).not.toBe(second.state)
+  })
+
+  it('sends a nonce only when openid is requested', async () => {
+    const material = await createAuthorizationMaterial()
+    const input = { authorizationEndpoint: `${BASE}/authorize`, issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE }
+    const plain = buildAuthorizationRequest({ ...input, scope: 'storage' }, material)
+    expect(new URL(plain.href).searchParams.has('nonce')).toBe(false)
+    expect(new URL(plain.href).searchParams.get('scope')).toBe('storage')
+    const missing = (() => {
+      try {
+        buildAuthorizationRequest({ ...input, scope: 'openid' }, material)
+      } catch (e) {
+        return e as OAuthError
+      }
+      return undefined
+    })()
+    expect(missing?.code).toBe('invalid_request')
+    const openid = buildAuthorizationRequest({ ...input, scope: 'openid', nonce: 'n-1' }, material)
+    expect(new URL(openid.href).searchParams.get('nonce')).toBe('n-1')
+    const header = Buffer.from(JSON.stringify({ alg: 'none' })).toString('base64url')
+    const match = Buffer.from(JSON.stringify({ nonce: 'n-1' })).toString('base64url')
+    const wrong = Buffer.from(JSON.stringify({ nonce: 'other' })).toString('base64url')
+    verifyOpenIdNonce(`${header}.${match}.x`, 'n-1')
+    expect(() => verifyOpenIdNonce(`${header}.${wrong}.x`, 'n-1')).toThrow(OAuthError)
   })
 
   it('rejects malformed PKCE material', () => {

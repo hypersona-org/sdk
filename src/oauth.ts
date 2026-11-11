@@ -50,6 +50,8 @@ export interface AuthorizationRequest {
   state: string
   codeVerifier: string
   href: string
+  scope?: string
+  nonce?: string
 }
 
 export interface ProtectedResourceMetadata {
@@ -96,6 +98,8 @@ export interface ExchangeOptions {
   resource: string
   code: string
   codeVerifier: string
+  /** When set, the ID token's nonce must match. Send this only for a request that included openid. */
+  nonce?: string
   fetch?: typeof fetch
   now?: () => number
   /** Timeout in milliseconds. Default 10000. */
@@ -110,7 +114,17 @@ export async function createAuthorizationMaterial(): Promise<PkceMaterial> {
 }
 
 export function buildAuthorizationRequest(
-  input: { authorizationEndpoint: string, issuer: string, clientId: string, redirectUri: string, resource: string },
+  input: {
+    authorizationEndpoint: string
+    issuer: string
+    clientId: string
+    redirectUri: string
+    resource: string
+    /** Space-separated scope. A nonce is sent only when this contains `openid`. */
+    scope?: string
+    /** Required when `scope` contains `openid`. Ignored otherwise. */
+    nonce?: string
+  },
   material: PkceMaterial,
 ): AuthorizationRequest {
   if (!PKCE_PATTERN.test(material.codeVerifier) || !PKCE_PATTERN.test(material.codeChallenge) || material.state.trim() === '' || material.state.includes(' ')) {
@@ -125,6 +139,16 @@ export function buildAuthorizationRequest(
   url.searchParams.set('code_challenge_method', 'S256')
   url.searchParams.set('state', material.state)
   url.searchParams.set('resource', input.resource)
+  const openid = scopeHas(input.scope, 'openid')
+  if (openid) {
+    if (input.nonce === undefined || input.nonce.trim() === '') {
+      throw new OAuthError('invalid_request', 'openid requires a nonce')
+    }
+    url.searchParams.set('scope', input.scope ?? '')
+    url.searchParams.set('nonce', input.nonce)
+  } else if (input.scope !== undefined && input.scope.trim() !== '') {
+    url.searchParams.set('scope', input.scope)
+  }
   return {
     authorizationEndpoint: input.authorizationEndpoint,
     issuer: input.issuer,
@@ -137,6 +161,25 @@ export function buildAuthorizationRequest(
     state: material.state,
     codeVerifier: material.codeVerifier,
     href: url.toString(),
+    ...(openid ? { scope: input.scope, nonce: input.nonce } : {}),
+    ...(!openid && input.scope !== undefined && input.scope.trim() !== '' ? { scope: input.scope } : {}),
+  }
+}
+
+/** Checks the `nonce` claim of an ID token. Used only after this client requested `openid`. */
+export function verifyOpenIdNonce(idToken: string, nonce: string): void {
+  const parts = idToken.split('.')
+  if (parts.length < 2 || parts[1] === undefined || parts[1] === '') {
+    throw new OAuthError('invalid_token_response', 'The ID token has no nonce')
+  }
+  let payload: Record<string, unknown>
+  try {
+    payload = JSON.parse(decodeBase64Url(parts[1])) as Record<string, unknown>
+  } catch {
+    throw new OAuthError('invalid_token_response', 'The ID token has no nonce')
+  }
+  if (payload.nonce !== nonce) {
+    throw new OAuthError('invalid_token_response', 'The ID token nonce does not match')
   }
 }
 
@@ -207,6 +250,12 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
   const type = typeof payload?.token_type === 'string' ? payload.token_type : ''
   if (typeof payload?.access_token !== 'string' || payload.access_token === '' || type.toLowerCase() !== 'bearer') {
     throw new OAuthError('invalid_token_response', 'The token response has no Bearer access token')
+  }
+  if (options.nonce !== undefined) {
+    if (typeof payload.id_token !== 'string') {
+      throw new OAuthError('invalid_token_response', 'The token response has no ID token nonce to check')
+    }
+    verifyOpenIdNonce(payload.id_token, options.nonce)
   }
   const expiresIn = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : undefined
   return {
@@ -460,6 +509,18 @@ function requireUrl(value: string, what: string): URL {
     throw new OAuthError('invalid_request', `The ${what} must use https`)
   }
   return url
+}
+
+function scopeHas(value: string | undefined, name: string): boolean {
+  if (value === undefined) return false
+  return value.split(' ').includes(name)
+}
+
+function decodeBase64Url(value: string): string {
+  const padded = value.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - (value.length % 4)) % 4)
+  const binary = atob(padded)
+  const bytes = Uint8Array.from(binary, char => char.charCodeAt(0))
+  return new TextDecoder().decode(bytes)
 }
 
 function randomBytes(length: number): Uint8Array {
