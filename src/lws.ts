@@ -21,6 +21,7 @@ export class LwsError extends Error {
 
   constructor(problem: Problem) {
     super(problem.detail ?? problem.title ?? `HTTP ${problem.status}`)
+    this.name = 'LwsError'
     this.problem = problem
   }
 
@@ -65,8 +66,8 @@ export class Lws {
 
   async storage(base: string, persona: string): Promise<Storage> {
     const response = await this.request(`${base}/p/${encodeURIComponent(persona)}/storage`)
-    const description = await response.json() as { service?: { '@type': string, serviceEndpoint: string }[] }
-    const endpoint = (type: string) => description.service?.find(service => service['@type'] === type)?.serviceEndpoint
+    const description = await response.json() as { service?: { type?: unknown, '@type'?: unknown, serviceEndpoint?: unknown }[] }
+    const endpoint = (type: string) => serviceEndpoint(description.service?.find(service => serviceType(service) === type))
     const root = endpoint('StorageRoot')
     if (!root) {
       throw new LwsError({ status: response.status, detail: 'The storage description names no StorageRoot' })
@@ -154,6 +155,16 @@ export class Lws {
     }
     return response
   }
+}
+
+function serviceType(service: { type?: unknown, '@type'?: unknown } | undefined): string | undefined {
+  const named = service?.type ?? service?.['@type']
+  return typeof named === 'string' && named.length > 0 ? named : undefined
+}
+
+function serviceEndpoint(service: { serviceEndpoint?: unknown } | undefined): string | undefined {
+  const endpoint = service?.serviceEndpoint
+  return typeof endpoint === 'string' && endpoint.length > 0 ? endpoint : undefined
 }
 
 function searchInit(query: string): RequestInit & { headers: Record<string, string> } {
