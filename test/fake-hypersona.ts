@@ -100,7 +100,7 @@ export class FakeHypersona {
       return json(this.schema)
     }
     if (url === `${BASE}/p/${PERSONA}/storage`) {
-      return json({ service: [{ '@type': 'StorageRoot', serviceEndpoint: this.root }, ...(this.options.search ? [{ '@type': 'TypeSearchService', serviceEndpoint: SEARCH }] : [])] })
+      return json({ service: [{ type: 'StorageRoot', serviceEndpoint: this.root }, ...(this.options.search ? [{ type: 'TypeSearchService', serviceEndpoint: SEARCH }] : [])] })
     }
     if (url.split('?')[0] === SEARCH) {
       return this.search(request)

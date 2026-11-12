@@ -37,4 +37,11 @@ describe('storage description', () => {
       search: 'http://storage.example/search',
     })
   })
+
+  it('rejects a description that names no StorageRoot', async () => {
+    const lws = new Lws(responding({ service: [] }))
+    const failed = lws.storage('http://storage.example', 'ada')
+    await expect(failed).rejects.toBeInstanceOf(LwsError)
+    await expect(failed).rejects.toThrow('The storage description names no StorageRoot')
+  })
 })
