@@ -22,7 +22,7 @@ console.log(first.data, first.raw.text) // typed data and the stored document, u
 ## What this does not give you
 
 - **Types are not validity.** A generated type describes JSON shape only. It does not guarantee that a document is valid RDF or satisfies the SHACL shape. The server decides and may answer `422`; the problem, including its `violations`, is kept on `LwsError.problem`. The optional `/validate` pre-check follows the JSON Schema, which differs from the SHACL validator in documented edge cases, so passing it proves nothing either.
-- **Shapes are not authorization.** Knowing a shape, or binding to it, grants no access. Reads and writes are allowed or refused by the server. Without `auth`, the SDK sends no `Authorization` header.
+- **Shapes are not authorization.** Knowing a shape, or binding to it, grants no access. Reads and writes are allowed or refused by the server. `shape()` finds or creates a container for that shape. The server allows the create when the grant includes create on the shape, and refuses create on `lws:Container` alone. Without `auth`, the SDK sends no `Authorization` header.
 - **No consent, no grants.** The SDK does not decide authorization or model consent; the server does. T2's OAuth client code (below) has only been exercised against a FAKE OP fixture. No test completes a real login or proves a real token, issuer or resource server.
 - **Fixtures are not a server.** `fixtures/` and `test/fake-hypersona.ts` are labelled fixtures (see `fixtures/README.md`). Passing tests are not evidence about authorization or about a deployed server.
 - Values are returned as stored. Native coercion applies: a numeric property written as `"007"` may read back as `7`.

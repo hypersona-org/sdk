@@ -43,6 +43,8 @@ export class FakeHypersona {
   schema: object = schema
   private firstBody: string | undefined
   refuse: ((request: Request) => object | undefined) | undefined
+  /** Status for a container POST. 201 stores the container. Any other status stores nothing. */
+  containerStatus = 201
   readonly unindexed = new Set<string>()
   holdIndex = false
   private next = 0
@@ -171,6 +173,9 @@ export class FakeHypersona {
   private create(request: Request, container: string): Response {
     const link = request.headers.get('Link') ?? ''
     if (link.includes('lws#Container')) {
+      if (this.containerStatus !== 201) {
+        return problem(this.containerStatus)
+      }
       const iri = this.add({ kind: 'container', parent: container, body: '', mediaType: '' })
       return new Response(null, { status: 201, headers: { Location: iri } })
     }

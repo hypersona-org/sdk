@@ -76,6 +76,25 @@ describe('typed Todo collection (fixture server)', () => {
     expect((await collection.list()).map(e => e.data)).toEqual([open])
   })
 
+  it('creates the container when the shape is opened, then writes the document into it', async () => {
+    const containerPosts = () => fake.requests.filter(request => request.method === 'POST' && (request.headers.get('Link') ?? '').includes('lws#Container'))
+    expect(containerPosts()).toHaveLength(1)
+    expect(containerPosts()[0]?.url).toBe(fake.root)
+    expect(fake.members(fake.root)).toEqual([todos.container])
+    await todos.create(open)
+    expect(containerPosts()).toHaveLength(1)
+    expect(fake.members(todos.container)).toHaveLength(1)
+  })
+
+  it('stores nothing when the server refuses the container', async () => {
+    const refused = new FakeHypersona()
+    refused.containerStatus = 403
+    await expect(createClient({ base: BASE, persona: PERSONA, fetch: refused.fetch }).shape(todoShape))
+      .rejects.toMatchObject({ name: 'LwsError', status: 403 })
+    expect([...refused.resources.values()].some(resource => resource.kind === 'data')).toBe(false)
+    expect(refused.members(refused.root)).toEqual([])
+  })
+
   it('reuses the titled container instead of creating another', async () => {
     const again = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos' })
     expect(again.container).toBe(todos.container)
