@@ -5,11 +5,11 @@ import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
   OAuthError, OAuthSession, bearerFetch, buildAuthorizationRequest, createAuthorizationMaterial, createClient, verifyOpenIdNonce,
-  discover, exchangeCode, parseCallback, resourceMetadataFromChallenge,
+  discover, exchangeCode, findStorage, parseCallback, resourceMetadataFromChallenge,
 } from '../src/index.js'
 import { todoShape } from '../src/generated/todo.js'
 import { BASE, PERSONA } from './fake-hypersona.js'
-import { ACCESS_TOKEN, CLIENT_ID, FakeOp, REDIRECT_URI, RESOURCE } from './fake-op.js'
+import { ACCESS_TOKEN, CLIENT_ID, FakeOp, REDIRECT_URI, RESOURCE, STORAGE, SUBJECT } from './fake-op.js'
 import type { FakeOpOptions } from './fake-op.js'
 
 // Every test here runs against test/fake-op.ts, a FAKE OP fixture. These tests prove how the SDK
@@ -275,6 +275,70 @@ describe('token exchange and callback (fake OP)', () => {
 
   it('needs start() before complete()', async () => {
     expect((await failure(session(new FakeOp()).complete(`${REDIRECT_URI}?code=c&state=s`))).code).toBe('no_pending_authorization')
+  })
+})
+
+describe('connecting without a resource (fake OP)', () => {
+  const blind = (op: FakeOp) => new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch })
+
+  it('asks for openid with a nonce and no resource, and reads the issuer metadata directly', async () => {
+    const op = new FakeOp()
+    const request = await blind(op).start()
+    const params = new URL(request.href).searchParams
+    expect(params.has('resource')).toBe(false)
+    expect(params.get('scope')).toBe('openid')
+    expect(params.get('nonce')).toBe(request.nonce)
+    expect(request.resource).toBeUndefined()
+    expect(op.requests.map(r => r.url)).toEqual([`${BASE}/.well-known/oauth-authorization-server`])
+  })
+
+  it('finds the persona and its storage from the ID token and the identifier document', async () => {
+    const op = new FakeOp()
+    const s = blind(op)
+    expect(s.connection()).toBeUndefined()
+    await connect(op, s)
+    expect(s.token()).toBe(ACCESS_TOKEN)
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+    const form = new URLSearchParams(op.requests.find(r => r.url === `${BASE}/token`)?.body)
+    expect(form.has('resource')).toBe(false)
+    expect(op.requests.find(r => r.url === SUBJECT)?.headers.has('Authorization')).toBe(false)
+    s.disconnect()
+    expect(s.connection()).toBeUndefined()
+  })
+
+  it('holds no token when the storage cannot be found', async () => {
+    for (const options of [
+      { subject: 'https://elsewhere.test/cid/1' },
+      { subject: 'urn:fixture:persona' },
+      { cid: { id: SUBJECT, service: [{ type: 'https://www.w3.org/ns/lws#Storage', serviceEndpoint: 'http://storage.example/root' }] } },
+      { cid: { id: `${BASE}/cid/another`, service: [] } },
+      { cid: { id: SUBJECT, service: [{ type: 'https://www.w3.org/ns/lws#OpenIdProvider', serviceEndpoint: BASE }] } },
+      { cid: { id: SUBJECT, service: [{ type: 'https://www.w3.org/ns/lws#Storage', serviceEndpoint: 'https://elsewhere.test/storage' }] } },
+      { cid: { id: SUBJECT, service: ['nonsense', { type: 'https://www.w3.org/ns/lws#Storage' }] } },
+    ] satisfies FakeOpOptions[]) {
+      const op = new FakeOp(options)
+      const s = blind(op)
+      expect((await failure(connect(op, s))).code).toBe('discovery_failed')
+      expect(s.token()).toBeUndefined()
+      expect(s.connection()).toBeUndefined()
+    }
+  })
+
+  it('accepts a service with several types and refuses an ID token without a subject', async () => {
+    const op = new FakeOp({ cid: { id: SUBJECT, service: [{ type: ['https://example.test/Other', 'https://www.w3.org/ns/lws#Storage'], serviceEndpoint: STORAGE }] } })
+    expect(await findStorage(SUBJECT, { issuer: BASE, fetch: op.fetch })).toEqual({ subject: SUBJECT, storage: STORAGE })
+    const empty = new FakeOp({ subject: '' })
+    expect((await failure(connect(empty, blind(empty)))).code).toBe('invalid_token_response')
+    for (const idClaims of [{ iss: 'https://elsewhere.test' }, { aud: 'another-client' }, { aud: ['another-client'] }]) {
+      const op = new FakeOp({ idClaims })
+      const s = blind(op)
+      expect((await failure(connect(op, s))).code).toBe('invalid_token_response')
+      expect(s.token()).toBeUndefined()
+    }
+    const several = new FakeOp({ idClaims: { aud: ['another-client', CLIENT_ID], iss: `${BASE}/` } })
+    const s = blind(several)
+    await connect(several, s)
+    expect(s.connection()?.storage).toBe(STORAGE)
   })
 })
 

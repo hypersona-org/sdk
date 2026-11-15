@@ -3,6 +3,8 @@ const AS_WELL_KNOWN = ['/.well-known/oauth-authorization-server', '/.well-known/
 const PRM_WELL_KNOWN = '/.well-known/oauth-protected-resource'
 const DEFAULT_TIMEOUT_MS = 10_000
 const OAUTH_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/u
+/** Type of the service in a persona's identifier document that names the persona's storage. */
+const STORAGE_SERVICE = 'https://www.w3.org/ns/lws#Storage'
 
 export type OAuthErrorCode =
   | 'discovery_failed'
@@ -43,7 +45,8 @@ export interface AuthorizationRequest {
   issuer: string
   clientId: string
   redirectUri: string
-  resource: string
+  /** Absent when the request names no resource: the person's choice of persona decides the storage. */
+  resource?: string
   responseType: 'code'
   codeChallenge: string
   codeChallengeMethod: 'S256'
@@ -89,17 +92,30 @@ export interface Token {
   tokenType: 'Bearer'
   /** Epoch milliseconds, absent when the server gave no `expires_in`. */
   expiresAt?: number
+  /** `sub` of the ID token, the address of the persona's identifier document. Present after an `openid` request. */
+  subject?: string
+}
+
+/** What a session that named no resource learns after sign-in. */
+export interface Connection {
+  /** The persona's identifier, the ID token's `sub`. */
+  subject: string
+  /** The persona's storage, from the `lws#Storage` service of the identifier document. */
+  storage: string
 }
 
 export interface ExchangeOptions {
   tokenEndpoint: string
   clientId: string
   redirectUri: string
-  resource: string
+  /** Leave out only when the authorization request named no resource. */
+  resource?: string
   code: string
   codeVerifier: string
   /** When set, the ID token's nonce must match. Send this only for a request that included openid. */
   nonce?: string
+  /** When set with `nonce`, the ID token's `iss` must be this issuer and its `aud` must hold `clientId`. */
+  issuer?: string
   fetch?: typeof fetch
   now?: () => number
   /** Timeout in milliseconds. Default 10000. */
@@ -119,7 +135,7 @@ export function buildAuthorizationRequest(
     issuer: string
     clientId: string
     redirectUri: string
-    resource: string
+    resource?: string
     /** Space-separated scope. A nonce is sent only when this contains `openid`. */
     scope?: string
     /** Required when `scope` contains `openid`. Ignored otherwise. */
@@ -138,7 +154,9 @@ export function buildAuthorizationRequest(
   url.searchParams.set('code_challenge', material.codeChallenge)
   url.searchParams.set('code_challenge_method', 'S256')
   url.searchParams.set('state', material.state)
-  url.searchParams.set('resource', input.resource)
+  if (input.resource !== undefined) {
+    url.searchParams.set('resource', input.resource)
+  }
   const openid = scopeHas(input.scope, 'openid')
   if (openid) {
     if (input.nonce === undefined || input.nonce.trim() === '') {
@@ -154,7 +172,7 @@ export function buildAuthorizationRequest(
     issuer: input.issuer,
     clientId: input.clientId,
     redirectUri: input.redirectUri,
-    resource: input.resource,
+    ...(input.resource === undefined ? {} : { resource: input.resource }),
     responseType: 'code',
     codeChallenge: material.codeChallenge,
     codeChallengeMethod: 'S256',
@@ -226,8 +244,10 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
     redirect_uri: options.redirectUri,
     client_id: options.clientId,
     code_verifier: options.codeVerifier,
-    resource: options.resource,
   })
+  if (options.resource !== undefined) {
+    body.set('resource', options.resource)
+  }
   let response: Response
   try {
     response = await doFetch(options.tokenEndpoint, {
@@ -251,18 +271,51 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
   if (typeof payload?.access_token !== 'string' || payload.access_token === '' || type.toLowerCase() !== 'bearer') {
     throw new OAuthError('invalid_token_response', 'The token response has no Bearer access token')
   }
+  let subject: string | undefined
   if (options.nonce !== undefined) {
     if (typeof payload.id_token !== 'string') {
       throw new OAuthError('invalid_token_response', 'The token response has no ID token nonce to check')
     }
     verifyOpenIdNonce(payload.id_token, options.nonce)
+    subject = idTokenSubject(payload.id_token, options.issuer, options.clientId)
   }
   const expiresIn = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : undefined
   return {
     accessToken: payload.access_token,
     tokenType: 'Bearer',
     expiresAt: expiresIn === undefined ? undefined : now() + expiresIn * 1000,
+    ...(subject === undefined ? {} : { subject }),
   }
+}
+
+/**
+ * Finds a persona's storage from its identifier (the ID token's `sub`): fetches the identifier
+ * document and takes the `serviceEndpoint` of its `lws#Storage` service. The identifier and the
+ * storage must both be on the issuer's origin, so a token is never pointed at another party. Sends
+ * no credentials. Any failure is a `discovery_failed` OAuthError.
+ */
+export async function findStorage(subject: string, options: { issuer: string, fetch?: typeof fetch, timeoutMs?: number }): Promise<Connection> {
+  const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+  const origin = requireUrl(options.issuer, 'issuer').origin
+  if (found(subject, 'persona identifier').origin !== origin) {
+    throw discoveryFailed('The persona identifier is not on the issuer')
+  }
+  const document = await getJson(doFetch, subject, 'persona identifier document', options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+  if (document.id !== subject) {
+    throw discoveryFailed('The persona identifier document describes another identifier')
+  }
+  const services = Array.isArray(document.service) ? document.service as unknown[] : []
+  for (const service of services) {
+    if (typeof service !== 'object' || service === null) continue
+    const { type, serviceEndpoint } = service as { type?: unknown, serviceEndpoint?: unknown }
+    const types = Array.isArray(type) ? type : [type]
+    if (!types.includes(STORAGE_SERVICE) || typeof serviceEndpoint !== 'string') continue
+    if (found(serviceEndpoint, 'storage').origin !== origin) {
+      throw discoveryFailed('The persona identifier document names a storage on another origin')
+    }
+    return { subject, storage: serviceEndpoint }
+  }
+  throw discoveryFailed('The persona identifier document names no storage')
 }
 
 export interface CallbackExpectations {
@@ -312,8 +365,12 @@ export interface SessionOptions {
   issuer: string
   clientId: string
   redirectUri: string
-  /** Resource being connected to, for example `{base}/p/{persona}`. */
-  resource: string
+  /**
+   * Resource being connected to, for example `{base}/p/{persona}/storage`. Leave it out when the
+   * app does not know the persona: the session then asks for `openid`, the person picks the persona
+   * on the consent screen, and `connection()` names that persona and its storage afterwards.
+   */
+  resource?: string
   fetch?: typeof fetch
   now?: () => number
   /** Timeout in milliseconds for each discovery and token request. Default 10000. */
@@ -327,9 +384,10 @@ export interface SessionOptions {
  */
 export class OAuthSession implements TokenSource {
   private readonly options: SessionOptions
-  private discovery?: Discovery
-  private pending?: { material: PkceMaterial }
+  private issuer?: IssuerMetadata
+  private pending?: { material: PkceMaterial, nonce?: string }
   private current?: Token
+  private found?: Connection
 
   constructor(options: SessionOptions) {
     this.options = options
@@ -337,37 +395,62 @@ export class OAuthSession implements TokenSource {
 
   async start(resourceMetadata?: string): Promise<AuthorizationRequest> {
     const { options } = this
-    this.discovery = await discover({ resource: options.resource, resourceMetadata, issuer: options.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
+    const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
+    const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+    requireUrl(options.issuer, 'issuer')
+    this.issuer = options.resource === undefined
+      ? await issuerMetadata(doFetch, options.issuer, timeoutMs)
+      : (await discover({ resource: options.resource, resourceMetadata, issuer: options.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })).issuer
     const material = await createAuthorizationMaterial()
-    this.pending = { material }
+    const nonce = options.resource === undefined ? base64Url(randomBytes(16)) : undefined
+    this.pending = { material, nonce }
     return buildAuthorizationRequest(
-      { authorizationEndpoint: this.discovery.issuer.authorizationEndpoint, issuer: this.discovery.issuer.issuer, clientId: options.clientId, redirectUri: options.redirectUri, resource: options.resource },
+      {
+        authorizationEndpoint: this.issuer.authorizationEndpoint,
+        issuer: this.issuer.issuer,
+        clientId: options.clientId,
+        redirectUri: options.redirectUri,
+        resource: options.resource,
+        ...(nonce === undefined ? {} : { scope: 'openid', nonce }),
+      },
       material,
     )
   }
 
   async complete(callbackUrl: string): Promise<void> {
-    const { pending, discovery, options } = this
-    if (pending === undefined || discovery === undefined) {
+    const { pending, issuer, options } = this
+    if (pending === undefined || issuer === undefined) {
       throw new OAuthError('no_pending_authorization', 'No authorization is in progress')
     }
     // A state is single use: it is spent once the callback proves it, whatever follows.
     const code = parseCallback(callbackUrl, pending.material.state, {
-      issuer: discovery.issuer.issuer,
-      issuerRequired: discovery.issuer.issParameterSupported,
+      issuer: issuer.issuer,
+      issuerRequired: issuer.issParameterSupported,
       onVerified: () => { this.pending = undefined },
     })
-    this.current = await exchangeCode({
-      tokenEndpoint: discovery.issuer.tokenEndpoint,
+    const token = await exchangeCode({
+      tokenEndpoint: issuer.tokenEndpoint,
       clientId: options.clientId,
       redirectUri: options.redirectUri,
       resource: options.resource,
       code,
       codeVerifier: pending.material.codeVerifier,
+      nonce: pending.nonce,
+      issuer: issuer.issuer,
       fetch: options.fetch,
       now: options.now,
       timeoutMs: options.timeoutMs,
     })
+    if (options.resource === undefined) {
+      // The token is held only once the storage it is for is known.
+      this.found = await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
+    }
+    this.current = token
+  }
+
+  /** The persona and storage the person connected, for a session that named no resource. */
+  connection(): Connection | undefined {
+    return this.token() === undefined ? undefined : this.found
   }
 
   token(): string | undefined {
@@ -383,6 +466,7 @@ export class OAuthSession implements TokenSource {
   disconnect(): void {
     this.current = undefined
     this.pending = undefined
+    this.found = undefined
   }
 }
 
@@ -521,6 +605,35 @@ function decodeBase64Url(value: string): string {
   const binary = atob(padded)
   const bytes = Uint8Array.from(binary, char => char.charCodeAt(0))
   return new TextDecoder().decode(bytes)
+}
+
+/** An address read from a server's answer: a bad one is a failed discovery, not a bad request by the app. */
+function found(value: string, what: string): URL {
+  try {
+    return requireUrl(value, what)
+  } catch {
+    throw discoveryFailed(`The ${what} is not an https address`)
+  }
+}
+
+/** `sub` of an ID token that, when `issuer` is given, must be from that issuer and for this client. */
+function idTokenSubject(idToken: string, issuer: string | undefined, clientId: string): string {
+  let payload: Record<string, unknown>
+  try {
+    payload = JSON.parse(decodeBase64Url(idToken.split('.')[1] ?? '')) as Record<string, unknown>
+  } catch {
+    throw new OAuthError('invalid_token_response', 'The ID token names no subject')
+  }
+  if (issuer !== undefined) {
+    const audience = Array.isArray(payload.aud) ? payload.aud : [payload.aud]
+    if (typeof payload.iss !== 'string' || trimSlash(payload.iss) !== trimSlash(issuer) || !audience.includes(clientId)) {
+      throw new OAuthError('invalid_token_response', 'The ID token is not from this issuer for this client')
+    }
+  }
+  if (typeof payload.sub !== 'string' || payload.sub === '') {
+    throw new OAuthError('invalid_token_response', 'The ID token names no subject')
+  }
+  return payload.sub
 }
 
 function randomBytes(length: number): Uint8Array {

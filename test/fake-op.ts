@@ -9,11 +9,14 @@ export const RESOURCE = `${BASE}/p/${PERSONA}`
 export const CLIENT_ID = 'fixture-client'
 export const REDIRECT_URI = 'http://localhost:5173/callback'
 export const ACCESS_TOKEN = 'fixture-access-token-not-a-real-credential'
+export const SUBJECT = `${BASE}/cid/${PERSONA}`
+export const STORAGE = `${BASE}/p/${PERSONA}/storage`
 
 interface IssuedCode {
   challenge: string
   redirectUri: string
   resource: string
+  nonce: string
   used: boolean
 }
 
@@ -30,6 +33,12 @@ export interface FakeOpOptions {
   issParameter?: boolean
   /** Seconds the issued token is valid. */
   expiresIn?: number
+  /** Replace claims of the ID token. */
+  idClaims?: Record<string, unknown>
+  /** Replace the `sub` of the ID token. */
+  subject?: string
+  /** Replace the identifier document served at the subject. */
+  cid?: unknown
 }
 
 export class FakeOp {
@@ -51,6 +60,7 @@ export class FakeOp {
       challenge: params.get('code_challenge') ?? '',
       redirectUri: params.get('redirect_uri') ?? '',
       resource: params.get('resource') ?? '',
+      nonce: params.get('nonce') ?? '',
       used: false,
     })
     const redirect = new URL(params.get('redirect_uri') ?? REDIRECT_URI)
@@ -77,6 +87,16 @@ export class FakeOp {
         code_challenge_methods_supported: this.options.withoutS256 ? ['plain'] : ['S256'],
       })
     }
+    if (url === SUBJECT) {
+      return json(this.options.cid ?? {
+        '@context': ['https://www.w3.org/ns/cid/v1', 'https://www.w3.org/ns/lws/v1'],
+        id: SUBJECT,
+        service: [
+          { type: 'https://www.w3.org/ns/lws#OpenIdProvider', serviceEndpoint: BASE },
+          { type: 'https://www.w3.org/ns/lws#Storage', serviceEndpoint: STORAGE },
+        ],
+      })
+    }
     if (url === `${BASE}/token`) {
       return this.token(new URLSearchParams(body))
     }
@@ -96,13 +116,20 @@ export class FakeOp {
     const issued = this.codes.get(form.get('code') ?? '')
     const challenge = createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url')
     const valid = issued !== undefined && !issued.used && issued.challenge === challenge
-      && issued.redirectUri === form.get('redirect_uri') && issued.resource === form.get('resource')
+      && issued.redirectUri === form.get('redirect_uri') && issued.resource === (form.get('resource') ?? '')
       && form.get('grant_type') === 'authorization_code' && form.get('client_id') === CLIENT_ID
     if (!valid) {
       return json({ error: 'invalid_grant' }, 400)
     }
     issued.used = true
-    return json({ access_token: ACCESS_TOKEN, token_type: 'Bearer', expires_in: this.options.expiresIn ?? 3600 })
+    // An unsigned fixture ID token: the SDK reads its claims, it does not verify a signature.
+    const claims = Buffer.from(JSON.stringify({ iss: BASE, aud: CLIENT_ID, sub: this.options.subject ?? SUBJECT, nonce: issued.nonce, ...this.options.idClaims })).toString('base64url')
+    return json({
+      access_token: ACCESS_TOKEN,
+      token_type: 'Bearer',
+      expires_in: this.options.expiresIn ?? 3600,
+      ...(issued.nonce === '' ? {} : { id_token: `fixture.${claims}.unsigned` }),
+    })
   }
 }
 
