@@ -9,6 +9,8 @@ export interface PropertyBinding {
    * A mark only: reads and writes still include the property, and it grants nothing.
    */
   readonly sensitive?: true
+  /** Plain strings only: the least number of characters the shape accepts. The client refuses a shorter value before it writes. */
+  readonly minLength?: number
   /** Enumerations only: short name to full IRI. The short name is what the typed API exposes. */
   readonly values?: Readonly<Record<string, string>>
 }

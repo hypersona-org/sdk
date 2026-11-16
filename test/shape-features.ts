@@ -71,6 +71,32 @@ export const supportedFeatures: SupportedFeature[] = [
       && !source.includes('"endTime":{"iri":"https://schema.org/endTime","kind":"dateTime","required":false,"sensitive"'),
   },
   {
+    feature: 'boolean',
+    detail: 'A property of `type: boolean` is emitted as `boolean`.',
+    mutate: (input) => {
+      input.schema.properties.starred = { type: 'boolean' }
+      input.context['@context'].Todo['@context'].starred = 'https://hypersona.org/ns/todo#starred'
+    },
+    shownBy: (source) => source.includes('  starred?: boolean')
+      && source.includes('"iri":"https://hypersona.org/ns/todo#starred","kind":"boolean","required":false'),
+  },
+  {
+    feature: 'IRI string',
+    detail: 'A string with `format: uri`, which ShapeHub emits for a property whose value is an IRI, is emitted as `string`. The context term gives the IRI of the property.',
+    mutate: (input) => {
+      input.schema.properties.stepOf = { type: 'string', format: 'uri' }
+      input.context['@context'].Todo['@context'].stepOf = { '@id': 'https://hypersona.org/ns/todo#stepOf', '@type': '@id' }
+    },
+    shownBy: (source) => source.includes('  stepOf?: string')
+      && source.includes('"iri":"https://hypersona.org/ns/todo#stepOf","kind":"string","required":false'),
+  },
+  {
+    feature: 'minLength on a plain string',
+    detail: '`minLength` is copied onto the binding. The client refuses a shorter value before it writes.',
+    mutate: (input) => { input.schema.properties.name = { type: 'string', minLength: 1 } },
+    shownBy: (source) => source.includes('"iri":"https://schema.org/name","kind":"string","required":true,"minLength":1'),
+  },
+  {
     feature: 'sensitive annotation on an enumeration',
     detail: '`sensitive: true` on an enumeration property is copied onto the interface and the binding.',
     mutate: (input) => {
@@ -131,10 +157,16 @@ export const refusedFeatures: RefusedFeature[] = [
     mutate: (input) => { delete input.context['@context'].Todo['@context'].name },
   },
   {
-    feature: 'minLength',
+    feature: 'minLength on a date-time',
     code: 'keyword',
-    detail: 'A string property with `minLength`.',
-    mutate: (input) => { input.schema.properties.name = { type: 'string', minLength: 1 } },
+    detail: 'A `minLength` on a string with a `format`. It is carried only on a plain string.',
+    mutate: (input) => { input.schema.properties.endTime = { ...input.schema.properties.endTime, minLength: 1 } },
+  },
+  {
+    feature: 'minLength that is not a whole number',
+    code: 'keyword',
+    detail: 'A string property with `minLength: 1.5`.',
+    mutate: (input) => { input.schema.properties.name = { type: 'string', minLength: 1.5 } },
   },
   {
     feature: 'maxLength',

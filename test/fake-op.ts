@@ -33,12 +33,18 @@ export interface FakeOpOptions {
   issParameter?: boolean
   /** Seconds the issued token is valid. */
   expiresIn?: number
+  /** The client the fixture knows, in place of `CLIENT_ID`. */
+  clientId?: string
   /** Replace claims of the ID token. */
   idClaims?: Record<string, unknown>
   /** Replace the `sub` of the ID token. */
   subject?: string
   /** Replace the identifier document served at the subject. */
   cid?: unknown
+  /** Name a pushed authorization request endpoint in the metadata, or this value in its place. */
+  par?: true | unknown
+  /** Make the pushed authorization request endpoint answer with this body and status. */
+  parAnswer?: { status: number, body: unknown }
 }
 
 export class FakeOp {
@@ -47,6 +53,8 @@ export class FakeOp {
   readonly requests: { url: string, method: string, headers: Headers, body?: string }[] = []
   private issued = 0
   private readonly options: FakeOpOptions
+  /** Pushed requests by `request_uri`: the form the client sent. */
+  readonly pushed = new Map<string, URLSearchParams>()
 
   constructor(options: FakeOpOptions = {}) {
     this.options = options
@@ -54,7 +62,9 @@ export class FakeOp {
 
   /** Stands in for the browser round trip: no sign-in, no consent, returns the redirect with a code. */
   authorize(href: string): string {
-    const params = new URL(href).searchParams
+    const sent = new URL(href).searchParams
+    // A pushed request stands for the parameters the client pushed, as on the real server.
+    const params = this.pushed.get(sent.get('request_uri') ?? '') ?? sent
     const code = `fixture-code-${++this.issued}`
     this.codes.set(code, {
       challenge: params.get('code_challenge') ?? '',
@@ -84,6 +94,7 @@ export class FakeOp {
         authorization_endpoint: `${BASE}/authorize`,
         token_endpoint: `${BASE}/token`,
         ...(this.options.issParameter ? { authorization_response_iss_parameter_supported: true } : {}),
+        ...(this.options.par === undefined ? {} : { pushed_authorization_request_endpoint: this.options.par === true ? `${BASE}/par` : this.options.par }),
         code_challenge_methods_supported: this.options.withoutS256 ? ['plain'] : ['S256'],
       })
     }
@@ -99,6 +110,14 @@ export class FakeOp {
     }
     if (url === `${BASE}/token`) {
       return this.token(new URLSearchParams(body))
+    }
+    if (url === `${BASE}/par`) {
+      if (this.options.parAnswer) {
+        return json(this.options.parAnswer.body, this.options.parAnswer.status)
+      }
+      const requestUri = `urn:ietf:params:oauth:request_uri:fixture-${this.pushed.size + 1}`
+      this.pushed.set(requestUri, new URLSearchParams(body))
+      return json({ request_uri: requestUri, expires_in: 90 }, 201)
     }
     if (url.startsWith(`${BASE}/p/`) && headers.get('Authorization') !== `Bearer ${ACCESS_TOKEN}`) {
       return new Response('', {
@@ -117,13 +136,13 @@ export class FakeOp {
     const challenge = createHash('sha256').update(form.get('code_verifier') ?? '').digest('base64url')
     const valid = issued !== undefined && !issued.used && issued.challenge === challenge
       && issued.redirectUri === form.get('redirect_uri') && issued.resource === (form.get('resource') ?? '')
-      && form.get('grant_type') === 'authorization_code' && form.get('client_id') === CLIENT_ID
+      && form.get('grant_type') === 'authorization_code' && form.get('client_id') === (this.options.clientId ?? CLIENT_ID)
     if (!valid) {
       return json({ error: 'invalid_grant' }, 400)
     }
     issued.used = true
     // An unsigned fixture ID token: the SDK reads its claims, it does not verify a signature.
-    const claims = Buffer.from(JSON.stringify({ iss: BASE, aud: CLIENT_ID, sub: this.options.subject ?? SUBJECT, nonce: issued.nonce, ...this.options.idClaims })).toString('base64url')
+    const claims = Buffer.from(JSON.stringify({ iss: BASE, aud: this.options.clientId ?? CLIENT_ID, sub: this.options.subject ?? SUBJECT, nonce: issued.nonce, ...this.options.idClaims })).toString('base64url')
     return json({
       access_token: ACCESS_TOKEN,
       token_type: 'Bearer',

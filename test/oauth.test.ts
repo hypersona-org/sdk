@@ -355,6 +355,148 @@ describe('connecting without a resource (fake OP)', () => {
   })
 })
 
+describe('asking for kinds of data at Connect (fake OP)', () => {
+  const TODO = 'https://hypersona.org/shapehub/todo/1.2.0#Todo'
+  const asking = (op: FakeOp) => new OAuthSession({
+    issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch,
+    access: { datatypes: [TODO], actions: ['read', 'create', 'modify', 'delete'], purpose: 'Keep your to-dos' },
+  })
+
+  it('pushes the request with what it asks for and sends the person on with the request_uri only', async () => {
+    const op = new FakeOp({ par: true })
+    const s = asking(op)
+    const request = await s.start()
+    const href = new URL(request.href)
+    expect([...href.searchParams.keys()]).toEqual(['client_id', 'request_uri'])
+    expect(href.origin + href.pathname).toBe(`${BASE}/authorize`)
+    const pushed = op.requests.find(r => r.url === `${BASE}/par`)
+    expect(pushed?.method).toBe('POST')
+    expect(pushed?.headers.has('Authorization')).toBe(false)
+    const form = new URLSearchParams(pushed?.body)
+    expect(JSON.parse(form.get('authorization_details') ?? '')).toEqual([{
+      type: 'https://hypersona.app/ns/rar#persona-data',
+      datatypes: [TODO],
+      actions: ['read', 'create', 'modify', 'delete'],
+      purpose: 'Keep your to-dos',
+    }])
+    expect(form.get('scope')).toBe('openid')
+    expect(form.get('code_challenge')).toBe(request.codeChallenge)
+    expect(form.get('state')).toBe(request.state)
+    expect(form.has('resource')).toBe(false)
+    await s.complete(op.authorize(request.href))
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+  })
+
+  it('starts nothing when the server names no endpoint, names one elsewhere, or refuses', async () => {
+    for (const [options, code] of [
+      [{}, 'discovery_failed'],
+      [{ par: 'https://elsewhere.test/par' }, 'discovery_failed'],
+      [{ par: 7 }, 'discovery_failed'],
+      [{ par: true, parAnswer: { status: 401, body: { error: 'invalid_client' } } }, 'invalid_client'],
+      [{ par: true, parAnswer: { status: 201, body: {} } }, 'server_error'],
+    ] satisfies [FakeOpOptions, string][]) {
+      const op = new FakeOp(options)
+      const s = asking(op)
+      expect((await failure(s.start())).code).toBe(code)
+      expect((await failure(s.complete(`${REDIRECT_URI}?code=c&state=s`))).code).toBe('no_pending_authorization')
+    }
+  })
+})
+
+describe('a session with a store (fake OP)', () => {
+  const memory = () => {
+    const items = new Map<string, string>()
+    return {
+      items,
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => { items.set(key, value) },
+      removeItem: (key: string) => { items.delete(key) },
+    }
+  }
+  const stored = (op: FakeOp, store: ReturnType<typeof memory>, now?: () => number) =>
+    new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store, now })
+
+  it('completes on a new page what another page started, and stays connected on the page after', async () => {
+    const op = new FakeOp({ idClaims: { name: 'Personal' } })
+    const store = memory()
+    const request = await stored(op, store).start()
+    const callback = op.authorize(request.href)
+
+    const returned = stored(op, store)
+    await returned.complete(callback)
+    expect(returned.connection()).toEqual({ subject: SUBJECT, storage: STORAGE, name: 'Personal' })
+
+    const reloaded = stored(op, store)
+    expect(reloaded.token()).toBe(ACCESS_TOKEN)
+    expect(reloaded.connection()).toEqual({ subject: SUBJECT, storage: STORAGE, name: 'Personal' })
+    // The state was spent: the same callback starts nothing a second time.
+    expect((await failure(stored(op, store).complete(callback))).code).toBe('no_pending_authorization')
+  })
+
+  it('keeps nothing after a disconnect or once the token expired', async () => {
+    const op = new FakeOp()
+    const store = memory()
+    let time = 1_000
+    const s = stored(op, store, () => time)
+    await connect(op, s)
+    expect(store.items.size).toBe(1)
+    time += 3_600_001
+    expect(s.token()).toBeUndefined()
+    expect(store.items.size).toBe(0)
+
+    const again = stored(op, store)
+    await connect(op, again)
+    again.disconnect()
+    expect(store.items.size).toBe(0)
+    expect(stored(op, store).token()).toBeUndefined()
+  })
+
+  it('keeps one record per issuer, client and resource', async () => {
+    const op = new FakeOp()
+    const store = memory()
+    await connect(op, stored(op, store))
+    const other = new OAuthSession({ issuer: BASE, clientId: 'https://other.example/client.json', redirectUri: REDIRECT_URI, fetch: op.fetch, store })
+    expect(other.token()).toBeUndefined()
+    const named = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: op.fetch, store })
+    expect(named.token()).toBeUndefined()
+  })
+
+  it('drops a pending request whose kept issuer is not the configured one or has its token endpoint elsewhere', async () => {
+    const op = new FakeOp()
+    for (const change of [{ tokenEndpoint: 'https://elsewhere.example/token' }, { issuer: 'https://elsewhere.example' }, { tokenEndpoint: 'not an address' }]) {
+      const store = memory()
+      const request = await stored(op, store).start()
+      const [key] = [...store.items.keys()]
+      const record = JSON.parse(store.items.get(key!)!) as { issuer: Record<string, unknown> }
+      store.items.set(key!, JSON.stringify({ ...record, issuer: { ...record.issuer, ...change } }))
+      const returned = stored(op, store)
+      expect((await failure(returned.complete(op.authorize(request.href)))).code).toBe('no_pending_authorization')
+      expect(returned.token()).toBeUndefined()
+    }
+  })
+
+  it('ignores a record that is not a session, and works when the store refuses', async () => {
+    const op = new FakeOp()
+    for (const raw of ['not json', '7', '{"current":{"accessToken":7,"tokenType":"Bearer"}}', '{"current":{"accessToken":"t","tokenType":"mac"}}', '{"pending":{"material":{"codeVerifier":"v","codeChallenge":"c","state":"s"}}}']) {
+      const store = memory()
+      const probe = stored(op, store)
+      probe.disconnect()
+      await probe.start()
+      const [key] = [...store.items.keys()]
+      store.items.set(key!, raw)
+      const s = stored(op, store)
+      expect(s.token()).toBeUndefined()
+      expect((await failure(s.complete(`${REDIRECT_URI}?code=c&state=s`))).code).toBe('no_pending_authorization')
+    }
+    const refusing = { getItem: () => { throw new Error('refused') }, setItem: () => { throw new Error('refused') }, removeItem: () => { throw new Error('refused') } }
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store: refusing })
+    await connect(op, s)
+    expect(s.token()).toBe(ACCESS_TOKEN)
+    s.disconnect()
+    expect(s.token()).toBeUndefined()
+  })
+})
+
 describe('bearer attach (fake OP)', () => {
   it('is refused with a 401 pointing at the metadata before connecting, and works after', async () => {
     const op = new FakeOp()

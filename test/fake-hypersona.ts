@@ -1,8 +1,10 @@
 import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
 
 // FIXTURE: an in-memory stand-in for a Hypersona server. It performs no authentication,
 // no OAuth and no consent checks, and it is not evidence about the real server.
-const fixture = (name: string) => readFileSync(new URL(`../fixtures/todo-1.0.0/${name}`, import.meta.url), 'utf8')
+// A path, not `new URL(..., import.meta.url)`: a bundler that runs these tests rewrites that form.
+const fixture = (name: string) => readFileSync(join(import.meta.dirname, '..', 'fixtures', 'todo-1.0.0', name), 'utf8')
 const context = fixture('Todo.context.jsonld')
 const schema = JSON.parse(fixture('Todo.schema.json')) as object
 

@@ -2,7 +2,7 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { generateShapeModule } from './typegen.js'
 
 const REQUIRED = ['schema', 'context', 'slug', 'version', 'iri', 'out'] as const
-const OPTIONAL = ['concepts'] as const
+const OPTIONAL = ['concepts', 'import'] as const
 const FLAGS = [...REQUIRED, ...OPTIONAL] as const
 type Args = Record<(typeof REQUIRED)[number], string> & Partial<Record<(typeof OPTIONAL)[number], string>>
 
@@ -38,6 +38,7 @@ export function run(argv: string[], report: (message: string) => void = console.
       version: args.version,
       iri: args.iri,
       ...(args.concepts === undefined ? {} : { concepts: JSON.parse(readFileSync(args.concepts, 'utf8')) as unknown }),
+      ...(args.import === undefined ? {} : { bindingModule: args.import }),
     }))
     return 0
   }

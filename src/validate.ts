@@ -1,5 +1,10 @@
-import Ajv2020 from 'ajv/dist/2020.js'
-import addFormats from 'ajv-formats'
+import { Ajv2020 } from 'ajv/dist/2020.js'
+import formats from 'ajv-formats'
+import type { FormatsPlugin } from 'ajv-formats'
+
+// ajv-formats is CommonJS. Node hands over its whole module, a bundler hands over its default
+// export: either way this is the plugin.
+const addFormats = (formats as unknown as { default?: FormatsPlugin }).default ?? (formats as unknown as FormatsPlugin)
 
 export interface Violation {
   path: string
@@ -11,8 +16,8 @@ export interface Violation {
  * validity: the server remains the authority and may still refuse the write.
  */
 export function compileValidator(schema: object): (document: Record<string, unknown>) => Violation[] {
-  const ajv = new Ajv2020.default({ allErrors: true, strict: false })
-  addFormats.default(ajv)
+  const ajv = new Ajv2020({ allErrors: true, strict: false })
+  addFormats(ajv)
   const validate = ajv.compile(schema)
   return document => validate(document)
     ? []

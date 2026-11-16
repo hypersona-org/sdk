@@ -24,6 +24,12 @@ describe('hypersona-typegen CLI (fixture inputs)', () => {
     expect(written).not.toContain('shapehub/todo/status')
   })
 
+  it('imports the binding type from the module an app names', () => {
+    const out = join(mkdtempSync(join(tmpdir(), 'typegen-')), 'todo.ts')
+    expect(run([...args(out), '--import', '@hypersona/sdk'])).toBe(0)
+    expect(readFileSync(out, 'utf8')).toContain("import type { ShapeBinding } from '@hypersona/sdk'")
+  })
+
   it('reports usage for an unknown option', () => {
     const messages: string[] = []
     expect(run(['--bogus', 'x'], m => messages.push(m))).toBe(1)

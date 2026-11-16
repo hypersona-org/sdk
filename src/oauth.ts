@@ -69,6 +69,20 @@ export interface IssuerMetadata {
   tokenEndpoint: string
   /** RFC 9207: the server says it adds `iss` to authorization responses. */
   issParameterSupported: boolean
+  /** RFC 9126: where a client pushes an authorization request, when the server names it. */
+  pushedAuthorizationRequestEndpoint?: string
+}
+
+/**
+ * What an app asks for at Connect: kinds of data and what it wants to do with them. The person
+ * sees this on the consent screen and decides. Asking grants nothing.
+ */
+export interface AccessRequest {
+  /** Shape or type IRIs, for example the IRI of a ShapeHub shape. */
+  datatypes: string[]
+  actions: ('read' | 'create' | 'modify' | 'delete' | 'discover')[]
+  /** Why the app asks, in words the person reads on the consent screen. */
+  purpose?: string
 }
 
 export interface Discovery {
@@ -382,12 +396,40 @@ export interface SessionOptions {
   now?: () => number
   /** Timeout in milliseconds for each discovery and token request. Default 10000. */
   timeoutMs?: number
+  /**
+   * What the app asks for. When set, `start` pushes the request to the server first (RFC 9126, with
+   * RFC 9396 authorization details) and the address it returns carries only the client id and the
+   * `request_uri`. The server must name a pushed authorization request endpoint.
+   */
+  access?: AccessRequest
+  /**
+   * Where the session keeps itself between page loads, for example `sessionStorage`. A browser app
+   * that sends the person to the authorization endpoint in the same tab needs one: the page that
+   * comes back is a new page, and `complete` there reads what `start` kept. The kept record holds
+   * the PKCE verifier until the callback, and then the access token, so anything that can read the
+   * store can use the connection. Leave it out to keep everything in memory only.
+   */
+  store?: SessionStore
+}
+
+/** The part of the Web Storage API a session uses. `sessionStorage` and `localStorage` fit. */
+export interface SessionStore {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem(key: string): void
+}
+
+interface Kept {
+  issuer?: IssuerMetadata
+  pending?: { material: PkceMaterial, nonce?: string }
+  current?: Token
+  found?: Connection
 }
 
 /**
  * One OAuth connection: discover, start (code + PKCE), complete (state check + token exchange),
- * hold the token in memory. Nothing is persisted or logged; the token is only reachable through
- * `token()`, which the bearer wrapper reads.
+ * hold the token in memory. Nothing is logged, and nothing is persisted unless the host passes a
+ * `store`; the token is only reachable through `token()`, which the bearer wrapper reads.
  */
 export class OAuthSession implements TokenSource {
   private readonly options: SessionOptions
@@ -398,6 +440,48 @@ export class OAuthSession implements TokenSource {
 
   constructor(options: SessionOptions) {
     this.options = options
+    this.restore()
+  }
+
+  /** One record per issuer, client and resource, so two apps or two servers never read each other's. */
+  private key(): string {
+    const { issuer, clientId, resource } = this.options
+    return `hypersona.oauth:${JSON.stringify([issuer, clientId, resource ?? ''])}`
+  }
+
+  private keep(): void {
+    const { store } = this.options
+    if (store === undefined) return
+    const kept: Kept = { issuer: this.issuer, pending: this.pending, current: this.current, found: this.found }
+    try {
+      if (kept.pending === undefined && kept.current === undefined) {
+        store.removeItem(this.key())
+      } else {
+        store.setItem(this.key(), JSON.stringify(kept))
+      }
+    } catch {
+      // A store that refuses (private mode, quota) leaves the session in memory only.
+    }
+  }
+
+  private restore(): void {
+    const { store } = this.options
+    if (store === undefined) return
+    let kept: Kept
+    try {
+      kept = keptRecord(JSON.parse(store.getItem(this.key()) ?? 'null'))
+    } catch {
+      return
+    }
+    if (kept.issuer !== undefined && !keptIssuerFits(kept.issuer, this.options.issuer)) {
+      // Discovery runs again on the next start, and a pending request made with this record is dropped.
+      delete kept.issuer
+      delete kept.pending
+    }
+    this.issuer = kept.issuer
+    this.pending = kept.pending
+    this.current = kept.current
+    this.found = kept.found
   }
 
   async start(resourceMetadata?: string): Promise<AuthorizationRequest> {
@@ -410,8 +494,7 @@ export class OAuthSession implements TokenSource {
       : (await discover({ resource: options.resource, resourceMetadata, issuer: options.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })).issuer
     const material = await createAuthorizationMaterial()
     const nonce = options.resource === undefined ? base64Url(randomBytes(16)) : undefined
-    this.pending = { material, nonce }
-    return buildAuthorizationRequest(
+    const request = buildAuthorizationRequest(
       {
         authorizationEndpoint: this.issuer.authorizationEndpoint,
         issuer: this.issuer.issuer,
@@ -422,6 +505,12 @@ export class OAuthSession implements TokenSource {
       },
       material,
     )
+    const href = options.access === undefined
+      ? request.href
+      : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs)
+    this.pending = { material, nonce }
+    this.keep()
+    return { ...request, href }
   }
 
   async complete(callbackUrl: string): Promise<void> {
@@ -433,7 +522,10 @@ export class OAuthSession implements TokenSource {
     const code = parseCallback(callbackUrl, pending.material.state, {
       issuer: issuer.issuer,
       issuerRequired: issuer.issParameterSupported,
-      onVerified: () => { this.pending = undefined },
+      onVerified: () => {
+        this.pending = undefined
+        this.keep()
+      },
     })
     const token = await exchangeCode({
       tokenEndpoint: issuer.tokenEndpoint,
@@ -454,6 +546,7 @@ export class OAuthSession implements TokenSource {
       this.found = token.name === undefined ? found : { ...found, name: token.name }
     }
     this.current = token
+    this.keep()
   }
 
   /** The persona and storage the person connected, for a session that named no resource. */
@@ -466,6 +559,7 @@ export class OAuthSession implements TokenSource {
     if (current === undefined) return undefined
     if (current.expiresAt !== undefined && current.expiresAt <= (this.options.now ?? Date.now)()) {
       this.current = undefined
+      this.keep()
       return undefined
     }
     return current.accessToken
@@ -475,6 +569,7 @@ export class OAuthSession implements TokenSource {
     this.current = undefined
     this.pending = undefined
     this.found = undefined
+    this.keep()
   }
 }
 
@@ -531,12 +626,70 @@ function checkIssuer(metadata: Record<string, unknown>, issuerUrl: string): Issu
   if (Array.isArray(methods) && !methods.includes('S256')) {
     throw discoveryFailed('The issuer does not support PKCE S256')
   }
+  const pushed = metadata.pushed_authorization_request_endpoint
+  if (pushed !== undefined) {
+    if (typeof pushed !== 'string') {
+      throw discoveryFailed('The issuer metadata names a pushed request endpoint that is not an address')
+    }
+    requireUrl(pushed, 'pushed authorization request endpoint')
+  }
   return {
     issuer: metadata.issuer,
     authorizationEndpoint: authorization,
     tokenEndpoint: token,
     issParameterSupported: metadata.authorization_response_iss_parameter_supported === true,
+    ...(typeof pushed === 'string' ? { pushedAuthorizationRequestEndpoint: pushed } : {}),
   }
+}
+
+const PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
+
+/**
+ * Pushes the request (RFC 9126) with what the app asks for, and returns the address to send the
+ * person to: the authorization endpoint with the client id and the `request_uri` only.
+ */
+async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest, timeoutMs: number): Promise<string> {
+  const endpoint = issuer.pushedAuthorizationRequestEndpoint
+  if (endpoint === undefined) {
+    throw discoveryFailed('The issuer names no pushed authorization request endpoint')
+  }
+  if (new URL(endpoint).origin !== new URL(issuer.issuer).origin) {
+    throw discoveryFailed('The pushed authorization request endpoint is not on the issuer')
+  }
+  const body = new URLSearchParams(new URL(request.href).search)
+  body.set('authorization_details', JSON.stringify([{
+    type: PERSONA_DATA,
+    datatypes: access.datatypes,
+    actions: access.actions,
+    ...(access.purpose === undefined ? {} : { purpose: access.purpose }),
+  }]))
+  let response: Response
+  try {
+    response = await doFetch(endpoint, {
+      method: 'POST',
+      cache: 'no-store',
+      redirect: 'error',
+      credentials: 'omit',
+      signal: AbortSignal.timeout(timeoutMs),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
+      body,
+    })
+  } catch {
+    throw new OAuthError('server_error', 'The pushed authorization request endpoint could not be reached')
+  }
+  const payload = await readJson(response)
+  if (!response.ok) {
+    const code = safeErrorCode(payload?.error)
+    throw new OAuthError(code, `The server refused the pushed authorization request (${code}, HTTP ${response.status})`, response.status)
+  }
+  const requestUri = payload?.request_uri
+  if (typeof requestUri !== 'string' || requestUri === '' || requestUri.length > 512) {
+    throw new OAuthError('server_error', 'The pushed authorization request answer names no request_uri')
+  }
+  const url = new URL(issuer.authorizationEndpoint)
+  url.searchParams.set('client_id', request.clientId)
+  url.searchParams.set('request_uri', requestUri)
+  return url.toString()
 }
 
 async function getJson(doFetch: typeof fetch, url: string, what: string, timeoutMs: number): Promise<Record<string, unknown>> {
@@ -646,6 +799,77 @@ function idTokenPersona(idToken: string, issuer: string | undefined, clientId: s
   }
   const name = typeof payload.name === 'string' ? payload.name.trim() : ''
   return { subject: payload.sub, ...(name === '' || name.length > MAX_NAME_LENGTH ? {} : { name }) }
+}
+
+/** Reads a kept session record, taking only fields of the expected type. Anything else is dropped. */
+function keptRecord(raw: unknown): Kept {
+  const record = object(raw)
+  const kept: Kept = {}
+  const issuer = keptIssuer(object(record.issuer))
+  if (issuer !== undefined) {
+    kept.issuer = issuer
+    const pending = keptPending(object(record.pending))
+    if (pending !== undefined) kept.pending = pending
+  }
+  const current = keptToken(object(record.current))
+  if (current !== undefined) {
+    kept.current = current
+    const found = object(record.found)
+    if (text(found.subject) && text(found.storage)) {
+      kept.found = { subject: found.subject, storage: found.storage, ...(text(found.name) ? { name: found.name } : {}) }
+    }
+  }
+  return kept
+}
+
+function text(value: unknown): value is string {
+  return typeof value === 'string' && value !== ''
+}
+
+function keptIssuer(issuer: Record<string, unknown>): IssuerMetadata | undefined {
+  if (!text(issuer.issuer) || !text(issuer.authorizationEndpoint) || !text(issuer.tokenEndpoint)) return undefined
+  return {
+    issuer: issuer.issuer,
+    authorizationEndpoint: issuer.authorizationEndpoint,
+    tokenEndpoint: issuer.tokenEndpoint,
+    issParameterSupported: issuer.issParameterSupported === true,
+  }
+}
+
+function keptPending(pending: Record<string, unknown>): Kept['pending'] {
+  const material = object(pending.material)
+  if (!text(material.codeVerifier) || !text(material.codeChallenge) || !text(material.state)) return undefined
+  return {
+    material: { codeVerifier: material.codeVerifier, codeChallenge: material.codeChallenge, state: material.state },
+    ...(text(pending.nonce) ? { nonce: pending.nonce } : {}),
+  }
+}
+
+function keptToken(current: Record<string, unknown>): Token | undefined {
+  if (!text(current.accessToken) || current.tokenType !== 'Bearer') return undefined
+  return {
+    accessToken: current.accessToken,
+    tokenType: 'Bearer',
+    ...(typeof current.expiresAt === 'number' ? { expiresAt: current.expiresAt } : {}),
+    ...(text(current.subject) ? { subject: current.subject } : {}),
+    ...(text(current.name) ? { name: current.name } : {}),
+  }
+}
+
+/**
+ * Whether a kept issuer record is the configured issuer with its token endpoint on the same origin.
+ * The verifier of a pending request goes to that endpoint, so a record that says otherwise is not used.
+ */
+function keptIssuerFits(kept: IssuerMetadata, configured: string): boolean {
+  try {
+    return trimSlash(kept.issuer) === trimSlash(configured) && new URL(kept.tokenEndpoint).origin === new URL(configured).origin
+  } catch {
+    return false
+  }
+}
+
+function object(value: unknown): Record<string, unknown> {
+  return typeof value === 'object' && value !== null ? value as Record<string, unknown> : {}
 }
 
 function randomBytes(length: number): Uint8Array {

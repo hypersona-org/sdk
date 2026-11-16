@@ -141,6 +141,36 @@ describe('typed Todo collection (fixture server)', () => {
   })
 })
 
+describe('several containers of one shape (fixture server)', () => {
+  it('lists titled containers, creates one, and keeps each collection to its own container', async () => {
+    const client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+    const groceries = await client.createContainer(todos.container, 'Groceries')
+    const home = await client.createContainer(todos.container, 'Home')
+    const untitled = await client.lws.createContainer(todos.container)
+    expect(await client.containers(todos.container)).toEqual([groceries, home, { container: untitled }])
+
+    const inGroceries = todos.in(groceries.container)
+    expect(inGroceries.container).toBe(groceries.container)
+    const milk = await inGroceries.create({ ...open, name: 'Oat milk' })
+    await todos.in(home.container).create({ ...open, name: 'Fix the tap' })
+    expect((await inGroceries.list()).map(entity => entity.data.name)).toEqual(['Oat milk'])
+    expect(milk.resource.startsWith(BASE)).toBe(true)
+  })
+})
+
+describe('a minimum length on the binding (fixture server)', () => {
+  it('refuses a shorter value before anything is sent, and counts characters, not code units', async () => {
+    const name = todoShape.properties.name!
+    const strict: ShapeBinding<Todo> = { ...todoShape, properties: { ...todoShape.properties, name: { ...name, minLength: 2 } } }
+    const collection = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(strict, { container: 'Todos' })
+    const before = fake.requests.length
+    await expect(collection.create({ ...open, name: '🌱' })).rejects.toBeInstanceOf(ClientViolationError)
+    expect(fake.requests).toHaveLength(before)
+    const created = await collection.create({ ...open, name: 'ok' })
+    await expect(collection.update(created, { ...open, name: '' })).rejects.toMatchObject({ violations: [{ path: 'name' }] })
+  })
+})
+
 describe('server refusals (fixture server)', () => {
   const violations = [{ path: 'name', kind: 'minCount', message: 'name is required' }]
 

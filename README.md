@@ -4,7 +4,7 @@ A minimal TypeScript SDK core for Hypersona. It works from plain JavaScript (bui
 
 ## What T1 contains
 
-- `createClient({ base, persona, fetch? })` with `client.shape(binding, { container?, validate? })`, returning a typed collection: `list`, `read`, `create`, `update`, `remove`, `metadata`.
+- `createClient({ base, persona, fetch? })` with `client.shape(binding, { container?, validate? })`, returning a typed collection: `list`, `read`, `create`, `update`, `remove`, `metadata`, and `in(container)` for the same shape in another container (its `list` reads that container only). `client.containers(parent)` and `client.createContainer(parent, title)` list and create titled containers, for an app that keeps one shape in several places.
 - `Lws`: the LWS verbs extracted from the Todo demo (`src/lws.ts`). The demo now re-exports this file, so there is one copy.
 - `hypersona-typegen` (`src/typegen.ts`, `src/cli.ts`): derives a TypeScript interface and a runtime `ShapeBinding` from a ShapeHub JSON Schema plus JSON-LD context. An optional concept scheme (`--concepts`) adds `skos:prefLabel` and `skos:definition` as JSDoc on an enumeration. That JSDoc is an editor hint: the union and the `ShapeBinding` stay the enumeration from the schema and context. `src/generated/todo.ts` is the checked-in output for `todo` 1.0.0, and CI fails if regenerating it changes the file.
 - `@hypersona/sdk/validate`: optional ajv pre-check built from the shape's JSON Schema.
@@ -42,7 +42,11 @@ const todos = await createClient({ base, persona, auth: session }).shape(todoSha
 
 Hardening: discovery and token requests use `redirect: 'error'` and `credentials: 'omit'` (a redirect fails instead of sending the code and verifier elsewhere) and a `timeoutMs` bound (default 10 s, settable on `OAuthSession`, `discover`, `exchangeCode`). The callback's `state` is compared in constant time and spent once verified. RFC 9207: an `iss` on the callback must equal the issuer, and is required when the metadata advertises `authorization_response_iss_parameter_supported`. Callback and token `error` values are restricted to a safe charset and length, else reported as `server_error`. `AuthorizationRequest.codeVerifier` is secret: hosts must not log it or keep it past the redirect. `exchangeCode` and `OAuthSession` do not require the token and authorization endpoints to share the issuer's origin.
 
-Limits: no refresh tokens, no token persistence (memory only; closing the page disconnects), no dynamic client registration, no automatic retry after a 401, no consent or grant handling. A caller-supplied `Authorization` header is always removed by `bearerFetch`, so another party's (for example Google's) token is never forwarded, and no credential goes to other origins. Errors carry the server's OAuth `error` code (`OAuthError.code`, for example `invalid_grant`) and never the code, verifier, state or token. `test/fake-op.ts` is a labelled fake: it signs in nobody, shows no consent and issues no real token.
+Pass `access: { datatypes, actions, purpose }` to say what the app asks for. `start` then pushes the request (RFC 9126) to the issuer's `pushed_authorization_request_endpoint` with RFC 9396 authorization details of type `https://hypersona.app/ns/rar#persona-data`, and returns an address that holds only `client_id` and `request_uri`. The endpoint must be on the issuer's origin. Fixture-tested only, like the rest.
+
+A browser app that redirects in the same tab passes `store: sessionStorage`: `start` keeps the PKCE material there, a session made on the page that comes back completes it, and the token is kept there afterwards so a reload stays connected. Each issuer, client and resource has its own record. Anything that can read the store can use the connection, so the default stays memory only.
+
+Limits: no refresh tokens, no token persistence without a `store` (memory only; closing the page disconnects), no dynamic client registration, no automatic retry after a 401, no consent or grant handling. A caller-supplied `Authorization` header is always removed by `bearerFetch`, so another party's (for example Google's) token is never forwarded, and no credential goes to other origins. Errors carry the server's OAuth `error` code (`OAuthError.code`, for example `invalid_grant`) and never the code, verifier, state or token. `test/fake-op.ts` is a labelled fake: it signs in nobody, shows no consent and issues no real token.
 
 ## Supported and refused SHACL features
 
@@ -57,6 +61,9 @@ Typegen reads the JSON Schema and JSON-LD context ShapeHub emits for a shape. Th
 | required property | supported |  | A property listed in `required` is emitted without `?`. |
 | optional property (0..1) | supported |  | A property absent from `required` is emitted as optional (`endTime?: string`). |
 | sensitive annotation | supported |  | `sensitive: true` is copied onto the interface as `/** @sensitive */` and onto the binding as `sensitive: true`. `sensitive: false` leaves the property unmarked. |
+| boolean | supported |  | A property of `type: boolean` is emitted as `boolean`. |
+| IRI string | supported |  | A string with `format: uri`, which ShapeHub emits for a property whose value is an IRI, is emitted as `string`. The context term gives the IRI of the property. |
+| minLength on a plain string | supported |  | `minLength` is copied onto the binding. The client refuses a shorter value before it writes. |
 | sensitive annotation on an enumeration | supported |  | `sensitive: true` on an enumeration property is copied onto the interface and the binding. |
 | unions | refused | `keyword` | A property set to `oneOf` string or integer. |
 | arrays, which have no verified mapping yet | refused | `type` | A property of `type: array`. Unbounded cardinality has no verified mapping. |
@@ -66,7 +73,8 @@ Typegen reads the JSON Schema and JSON-LD context ShapeHub emits for a shape. Th
 | enumeration members the context does not define | refused | `enum-context` | A string enum member with no IRI in the context. |
 | more than one context term | refused | `multiple-contexts` | A context document with a second top-level term. |
 | a property the context does not map | refused | `context` | A property removed from the shape context. |
-| minLength | refused | `keyword` | A string property with `minLength`. |
+| minLength on a date-time | refused | `keyword` | A `minLength` on a string with a `format`. It is carried only on a plain string. |
+| minLength that is not a whole number | refused | `keyword` | A string property with `minLength: 1.5`. |
 | maxLength | refused | `keyword` | A string property with `maxLength`. |
 | pattern on a plain string | refused | `keyword` | A `pattern` on a string that is not a date-time. |
 | minimum | refused | `keyword` | An integer property with `minimum`. |
@@ -81,7 +89,7 @@ Typegen reads the JSON Schema and JSON-LD context ShapeHub emits for a shape. Th
 | a sensitive annotation on an enumeration definition | refused | `keyword` | `sensitive` on the enumeration definition. |
 <!-- /generated:typegen-shape-features -->
 
-**Constraints are never silently lost.** Generation carries `type`, `format`, `enum`, a `$ref` to a local enumeration, `pattern` only beside `format: date-time`, a boolean `sensitive` annotation, and the property hints `sh:name`, `sh:description`, and `sh:order`. Any other keyword fails with `UnsupportedShapeError` (`code: 'keyword'`). The date-time pattern is not enforced by the type; use the optional `/validate` pre-check or the server. `boolean`, `integer`, and `number` are carried in `src/typegen.ts` and stay out of the table until a typegen test records them. `anyOf`, `allOf`, `not`, and conditionals fail as other keywords; the tests record `oneOf`.
+**Constraints are never silently lost.** Generation carries `type`, `format`, `enum`, a `$ref` to a local enumeration, `pattern` only beside `format: date-time`, `minLength` on a plain string, a boolean `sensitive` annotation, and the property hints `sh:name`, `sh:description`, and `sh:order`. Any other keyword fails with `UnsupportedShapeError` (`code: 'keyword'`). The date-time pattern is not enforced by the type; use the optional `/validate` pre-check or the server. A `minLength` is copied onto the binding, and `create` and `update` refuse a shorter value with a `ClientViolationError` before anything is sent. `integer` and `number` are carried in `src/typegen.ts` and stay out of the table until a typegen test records them. `anyOf`, `allOf`, `not`, and conditionals fail as other keywords; the tests record `oneOf`.
 
 `sensitive` on a property is an annotation, not a constraint. `true` is copied onto the generated interface as `/** @sensitive */` and onto the binding as `sensitive: true`. `false`, or no keyword, leaves the property unmarked. Any other value fails generation. The published `todo` 1.0.0 fixture has no sensitive properties, so its checked-in module is unchanged. The mark does not remove the property from reads, writes, or listings, and it is not a grant. Shape-based grant filtering stays unimplemented.
 

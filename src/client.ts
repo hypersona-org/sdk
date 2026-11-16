@@ -62,6 +62,12 @@ export class ClientViolationError extends Error {
 export interface Collection<T> {
   readonly container: string
   /**
+   * The same shape in another container, for an app that keeps a shape in more than one place (a
+   * to-do app with several lists). `create` writes there, and `list` reads that container's members
+   * only, where the collection `shape()` returns reads the whole storage when the server can search.
+   */
+  in(container: string): Collection<T>
+  /**
    * Reads every member. Members that hold no node of this shape's class are skipped; a member that
    * is of this class but invalid (missing required value, status outside the enumeration) makes
    * the call reject with a ShapeMismatchError, so stored data is never silently dropped.
@@ -79,8 +85,21 @@ interface Listing {
   packages: { slug: string, version: string, shapes: { iri: string, name: string, targetClass: string, context: string, schema: string }[] }[]
 }
 
+/** A container and the title its metadata gives it, when it has one. */
+export interface TitledContainer {
+  container: string
+  title?: string
+}
+
 export interface Client {
   readonly lws: Lws
+  /** The containers directly inside `parent`, each with its `dcterms:title` when it has one. */
+  containers(parent: string): Promise<TitledContainer[]>
+  /**
+   * Creates a container inside `parent` and gives it a title. The server lets a client with a grant
+   * to create a shape do this; it lets that client title the container only while it is new and empty.
+   */
+  createContainer(parent: string, title: string): Promise<TitledContainer>
   shape<T>(binding: ShapeBinding<T>, options?: ShapeOptions<T>): Promise<Collection<T>>
 }
 
@@ -101,6 +120,16 @@ export function createClient(options: ClientOptions): Client {
 
   return {
     lws,
+    async containers(parent) {
+      const members = (await lws.list(parent)).flatMap(page => page.items.filter(item => item.type.includes('Container')))
+      return Promise.all(members.map(async (member): Promise<TitledContainer> => {
+        const title = await titleOf(lws, member.id, loadContext)
+        return title === undefined ? { container: member.id } : { container: member.id, title }
+      }))
+    },
+    async createContainer(parent, title) {
+      return { container: await createTitled(lws, parent, title), title }
+    },
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
       const listing = await json(`${base}/shapes`) as Listing
       const published = listing.packages
@@ -139,7 +168,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
 
   const write = (data: T, id: string): { text: string } => {
     const body = document(data, id)
-    const violations = wiring.validate?.(body) ?? []
+    const violations = [...tooShort(binding, body), ...(wiring.validate?.(body) ?? [])]
     if (violations.length > 0) {
       throw new ClientViolationError(violations)
     }
@@ -171,6 +200,9 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
 
   return {
     container: wiring.container,
+    in(container) {
+      return collection(lws, binding, { ...wiring, container, search: undefined })
+    },
     read,
     async list() {
       const pages: ListingPage[] = wiring.search
@@ -212,6 +244,16 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
   }
 }
 
+/** The `minLength` a binding carries is checked here, so the constraint is not lost between the shape and the write. */
+function tooShort<T>(binding: ShapeBinding<T>, body: Record<string, unknown>): Violation[] {
+  return Object.entries(binding.properties).flatMap(([name, property]) => {
+    const value = body[name]
+    return property.minLength !== undefined && typeof value === 'string' && [...value].length < property.minLength
+      ? [{ path: name, message: `must NOT have fewer than ${property.minLength} characters` }]
+      : []
+  })
+}
+
 function trimTrailingSlashes(value: string): string {
   let end = value.length
   while (end > 0 && value[end - 1] === '/') {
@@ -245,30 +287,34 @@ function decode(name: string, kind: string, values: Readonly<Record<string, stri
 export async function findOrCreateContainer(lws: Lws, root: string, title: string, loadContext: ContextLoader): Promise<string> {
   for (const page of await lws.list(root)) {
     for (const member of page.items.filter(item => item.type.includes('Container'))) {
-      if (await titled(lws, member.id, title, loadContext)) {
+      if (await titleOf(lws, member.id, loadContext) === title) {
         return member.id
       }
     }
   }
-  const container = await lws.createContainer(root)
+  return createTitled(lws, root, title)
+}
+
+async function createTitled(lws: Lws, parent: string, title: string): Promise<string> {
+  const container = await lws.createContainer(parent)
   const metadata = await lws.describedBy(container)
   const current = await lws.read(metadata)
   await lws.replace(metadata, `<${container}> <${DCTERMS_TITLE}> ${JSON.stringify(title)} .\n`, 'text/turtle', current.etag)
   return container
 }
 
-async function titled(lws: Lws, container: string, title: string, loadContext: ContextLoader): Promise<boolean> {
+async function titleOf(lws: Lws, container: string, loadContext: ContextLoader): Promise<string | undefined> {
   const metadata = await lws.describedBy(container)
   const fetched = await lws.read(metadata)
   if (fetched.text.trim() === '') {
-    return false
+    return undefined
   }
   try {
     const triples = await parseRdf(fetched.text, fetched.mediaType, metadata, loadContext)
-    return triples.some(t => t.subject.value === container && t.predicate === DCTERMS_TITLE && t.object.value === title)
+    return triples.find(t => t.subject.value === container && t.predicate === DCTERMS_TITLE)?.object.value
   }
   catch {
-    return false
+    return undefined
   }
 }
 
