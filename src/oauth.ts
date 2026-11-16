@@ -1,6 +1,7 @@
 const PKCE_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/u
 const AS_WELL_KNOWN = ['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration'] as const
 const PRM_WELL_KNOWN = '/.well-known/oauth-protected-resource'
+const MAX_NAME_LENGTH = 200
 const DEFAULT_TIMEOUT_MS = 10_000
 const OAUTH_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/u
 /** Type of the service in a persona's identifier document that names the persona's storage. */
@@ -94,6 +95,8 @@ export interface Token {
   expiresAt?: number
   /** `sub` of the ID token, the address of the persona's identifier document. Present after an `openid` request. */
   subject?: string
+  /** `name` of the ID token, the persona's name, when the server gave one. Text to show, not an identifier. */
+  name?: string
 }
 
 /** What a session that named no resource learns after sign-in. */
@@ -102,6 +105,8 @@ export interface Connection {
   subject: string
   /** The persona's storage, from the `lws#Storage` service of the identifier document. */
   storage: string
+  /** The persona's name, from the ID token's `name`, when the server gave one. Text to show, not an identifier. */
+  name?: string
 }
 
 export interface ExchangeOptions {
@@ -272,12 +277,13 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
     throw new OAuthError('invalid_token_response', 'The token response has no Bearer access token')
   }
   let subject: string | undefined
+  let name: string | undefined
   if (options.nonce !== undefined) {
     if (typeof payload.id_token !== 'string') {
       throw new OAuthError('invalid_token_response', 'The token response has no ID token nonce to check')
     }
     verifyOpenIdNonce(payload.id_token, options.nonce)
-    subject = idTokenSubject(payload.id_token, options.issuer, options.clientId)
+    ;({ subject, name } = idTokenPersona(payload.id_token, options.issuer, options.clientId))
   }
   const expiresIn = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : undefined
   return {
@@ -285,6 +291,7 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
     tokenType: 'Bearer',
     expiresAt: expiresIn === undefined ? undefined : now() + expiresIn * 1000,
     ...(subject === undefined ? {} : { subject }),
+    ...(name === undefined ? {} : { name }),
   }
 }
 
@@ -443,7 +450,8 @@ export class OAuthSession implements TokenSource {
     })
     if (options.resource === undefined) {
       // The token is held only once the storage it is for is known.
-      this.found = await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
+      const found = await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
+      this.found = token.name === undefined ? found : { ...found, name: token.name }
     }
     this.current = token
   }
@@ -616,8 +624,11 @@ function found(value: string, what: string): URL {
   }
 }
 
-/** `sub` of an ID token that, when `issuer` is given, must be from that issuer and for this client. */
-function idTokenSubject(idToken: string, issuer: string | undefined, clientId: string): string {
+/**
+ * `sub` and `name` of an ID token that, when `issuer` is given, must be from that issuer and for
+ * this client. A `name` that is not a short non-empty string is left out.
+ */
+function idTokenPersona(idToken: string, issuer: string | undefined, clientId: string): { subject: string, name?: string } {
   let payload: Record<string, unknown>
   try {
     payload = JSON.parse(decodeBase64Url(idToken.split('.')[1] ?? '')) as Record<string, unknown>
@@ -633,7 +644,8 @@ function idTokenSubject(idToken: string, issuer: string | undefined, clientId: s
   if (typeof payload.sub !== 'string' || payload.sub === '') {
     throw new OAuthError('invalid_token_response', 'The ID token names no subject')
   }
-  return payload.sub
+  const name = typeof payload.name === 'string' ? payload.name.trim() : ''
+  return { subject: payload.sub, ...(name === '' || name.length > MAX_NAME_LENGTH ? {} : { name }) }
 }
 
 function randomBytes(length: number): Uint8Array {

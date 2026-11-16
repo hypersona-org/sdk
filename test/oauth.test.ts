@@ -340,6 +340,19 @@ describe('connecting without a resource (fake OP)', () => {
     await connect(several, s)
     expect(s.connection()?.storage).toBe(STORAGE)
   })
+
+  it('carries the persona name of the ID token, and leaves out a name that is not short text', async () => {
+    const named = new FakeOp({ idClaims: { name: ' Personal ' } })
+    const s = blind(named)
+    await connect(named, s)
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE, name: 'Personal' })
+    for (const name of [7, '', '   ', 'x'.repeat(201), { text: 'Personal' }]) {
+      const op = new FakeOp({ idClaims: { name } })
+      const unnamed = blind(op)
+      await connect(op, unnamed)
+      expect(unnamed.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+    }
+  })
 })
 
 describe('bearer attach (fake OP)', () => {
