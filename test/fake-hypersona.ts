@@ -149,7 +149,7 @@ export class FakeHypersona {
   }
 
   private search(request: Request): Response {
-    if (request.method !== 'QUERY') {
+    if (request.method !== 'POST') {
       return problem(405)
     }
     const filter = JSON.parse(request.body ?? '{}') as Record<string, string[]>

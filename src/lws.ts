@@ -167,8 +167,9 @@ function serviceEndpoint(service: { serviceEndpoint?: unknown } | undefined): st
   return typeof endpoint === 'string' && endpoint.length > 0 ? endpoint : undefined
 }
 
+/** A search goes as POST: some hosting front ends refuse the QUERY method, and the server answers both alike. */
 function searchInit(query: string): RequestInit & { headers: Record<string, string> } {
-  return { method: 'QUERY', headers: { 'Accept': 'application/lws+json', 'Content-Type': QUERY_TYPE }, body: query }
+  return { method: 'POST', headers: { 'Accept': 'application/lws+json', 'Content-Type': QUERY_TYPE }, body: query }
 }
 
 async function problem(response: Response): Promise<Problem> {
