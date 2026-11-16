@@ -87,7 +87,11 @@ export class Lws {
     return pages
   }
 
-  async search(endpoint: string, filter: Record<string, string[]>): Promise<ListingPage[]> {
+  /**
+   * Runs a type search and follows its pages. The groups under a key are ANDed; a group given as an array matches a
+   * resource that has any of its terms, so `{ conformsTo: [[a, b]] }` finds what conforms to `a` or to `b`.
+   */
+  async search(endpoint: string, filter: Record<string, (string | string[])[]>): Promise<ListingPage[]> {
     const query = JSON.stringify(filter)
     const pages: ListingPage[] = []
     let url: string | undefined = endpoint

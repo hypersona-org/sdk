@@ -152,7 +152,8 @@ export class FakeHypersona {
     if (request.method !== 'POST') {
       return problem(405)
     }
-    const filter = JSON.parse(request.body ?? '{}') as Record<string, string[]>
+    // As on the server: the groups of a key are ANDed, and an inner array is a group whose terms are ORed.
+    const filter = JSON.parse(request.body ?? '{}') as Record<string, (string | string[])[]>
     const wanted = filter[CONFORMS_TO] ?? []
     const after = Number(new URL(request.url).searchParams.get('after') ?? 0)
     if (after > 0 && request.body !== this.firstBody) {
@@ -161,7 +162,7 @@ export class FakeHypersona {
     if (after === 0) {
       this.firstBody = request.body
     }
-    const matches = this.indexed().filter(iri => wanted.every(shape => this.resources.get(iri)!.conformsTo.includes(shape)))
+    const matches = this.indexed().filter(iri => wanted.every(group => [group].flat().some(shape => this.resources.get(iri)!.conformsTo.includes(shape))))
     const page = matches.slice(after, after + this.options.pageSize)
     const body = JSON.stringify({ type: 'ContainerPage', totalItems: matches.length, items: page.map(iri => this.item(iri)) })
     const etag = `"search-${after}-${page.map(iri => `${iri}@${this.resources.get(iri)!.version}`).join('|')}"`

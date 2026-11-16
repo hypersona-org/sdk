@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { createClient, ClientViolationError, LwsError, ShapeMismatchError } from '../src/index.js'
+import { createClient, ClientViolationError, inParallel, LwsError, ShapeMismatchError } from '../src/index.js'
 import type { Collection } from '../src/client.js'
 import type { ShapeBinding } from '../src/shape.js'
 import type { Todo } from '../src/generated/todo.js'
@@ -196,6 +196,63 @@ describe('server refusals (fixture server)', () => {
     const before = fake.requests.length
     await expect(checked.create({ ...open, dateCreated: 'yesterday' })).rejects.toBeInstanceOf(ClientViolationError)
     expect(fake.requests).toHaveLength(before)
+  })
+})
+
+describe('round trips (fixture server)', () => {
+  it('gives the collection the type search service and finds its container again', async () => {
+    expect(todos.search).toBe(`${BASE}/p/${PERSONA}/types/search`)
+    expect(todos.in(todos.container).search).toBeUndefined()
+    const again = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos' })
+    expect(again.container).toBe(todos.container)
+  })
+
+  it('reads a container\'s containers and other members from one listing', async () => {
+    const client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+    const list = await client.createContainer(todos.container, 'Groceries')
+    const created = await todos.create(open)
+    const before = fake.requests.filter(r => r.method === 'GET' && r.url === todos.container).length
+    const { containers, members } = await client.contents(todos.container)
+    expect(containers).toEqual([list])
+    expect(members.map(member => member.id)).toEqual([created.resource])
+    expect(fake.requests.filter(r => r.method === 'GET' && r.url === todos.container)).toHaveLength(before + 1)
+  })
+
+  it('maps in parallel, at most six at a time, and keeps the order', async () => {
+    let running = 0
+    let most = 0
+    const doubled = await inParallel(Array.from({ length: 20 }, (_, i) => i), async (i) => {
+      running++
+      most = Math.max(most, running)
+      await new Promise(resolve => setTimeout(resolve, 20 - i))
+      running--
+      return i * 2
+    })
+    expect(doubled).toEqual(Array.from({ length: 20 }, (_, i) => i * 2))
+    expect(most).toBe(6)
+  })
+
+  it('reads the members of a list at the same time', async () => {
+    for (const name of ['One', 'Two', 'Three']) {
+      await todos.create({ ...open, name })
+    }
+    let inFlight = 0
+    let most = 0
+    const slow: typeof fetch = async (input, init) => {
+      inFlight++
+      most = Math.max(most, inFlight)
+      await new Promise(resolve => setTimeout(resolve, 10))
+      try {
+        return await fake.fetch(input, init)
+      }
+      finally {
+        inFlight--
+      }
+    }
+    const collection = await createClient({ base: BASE, persona: PERSONA, fetch: slow }).shape(todoShape, { container: 'Todos' })
+    most = 0
+    expect((await collection.list()).map(todo => todo.data.name).sort()).toEqual(['One', 'Three', 'Two'])
+    expect(most).toBeGreaterThan(1)
   })
 })
 

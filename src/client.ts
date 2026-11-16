@@ -62,6 +62,11 @@ export class ClientViolationError extends Error {
 export interface Collection<T> {
   readonly container: string
   /**
+   * The persona's type search service, when the storage description names one. A collection made with `in` has none,
+   * since a search is not limited to one container.
+   */
+  readonly search?: string
+  /**
    * The same shape in another container, for an app that keeps a shape in more than one place (a
    * to-do app with several lists). `create` writes there, and `list` reads that container's members
    * only, where the collection `shape()` returns reads the whole storage when the server can search.
@@ -91,10 +96,18 @@ export interface TitledContainer {
   title?: string
 }
 
+/** What a container holds, read with one listing: its containers with their titles, and its other members. */
+export interface Contents {
+  containers: TitledContainer[]
+  members: Member[]
+}
+
 export interface Client {
   readonly lws: Lws
   /** The containers directly inside `parent`, each with its `dcterms:title` when it has one. */
   containers(parent: string): Promise<TitledContainer[]>
+  /** The containers inside `parent` with their titles, and its other members, from one listing. */
+  contents(parent: string): Promise<Contents>
   /**
    * Creates a container inside `parent` and gives it a title. The server lets a client with a grant
    * to create a shape do this; it lets that client title the container only while it is new and empty.
@@ -121,17 +134,17 @@ export function createClient(options: ClientOptions): Client {
   return {
     lws,
     async containers(parent) {
-      const members = (await lws.list(parent)).flatMap(page => page.items.filter(item => item.type.includes('Container')))
-      return Promise.all(members.map(async (member): Promise<TitledContainer> => {
-        const title = await titleOf(lws, member.id, loadContext)
-        return title === undefined ? { container: member.id } : { container: member.id, title }
-      }))
+      return (await contents(lws, parent, loadContext)).containers
+    },
+    contents(parent) {
+      return contents(lws, parent, loadContext)
     },
     async createContainer(parent, title) {
       return { container: await createTitled(lws, parent, title), title }
     },
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
-      const listing = await json(`${base}/shapes`) as Listing
+      // The catalog and the storage description do not depend on each other: ask for both at once.
+      const [listing, storage] = await Promise.all([json(`${base}/shapes`) as Promise<Listing>, lws.storage(base, persona)])
       const published = listing.packages
         .filter(pkg => pkg.slug === binding.package.slug && pkg.version === binding.package.version)
         .flatMap(pkg => pkg.shapes)
@@ -139,7 +152,6 @@ export function createClient(options: ClientOptions): Client {
       if (!published) {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
-      const storage = await lws.storage(base, persona)
       const container = await findOrCreateContainer(lws, storage.root, shapeOptions.container ?? `${binding.name}s`, loadContext)
       return collection(lws, binding, { context: published.context, container, search: storage.search, loadContext, validate: shapeOptions.validate })
     },
@@ -200,6 +212,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
 
   return {
     container: wiring.container,
+    ...(wiring.search === undefined ? {} : { search: wiring.search }),
     in(container) {
       return collection(lws, binding, { ...wiring, container, search: undefined })
     },
@@ -209,18 +222,18 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
         ? await lws.search(wiring.search, { [CONFORMS_TO]: [binding.iri] })
         : await lws.list(wiring.container)
       const members: Member[] = pages.flatMap(page => page.items).filter(item => !item.type.includes('Container'))
-      const found: Entity<T>[] = []
-      for (const member of members) {
+      const found = await inParallel(members, async (member): Promise<Entity<T> | undefined> => {
         try {
-          found.push(await read(member.id))
+          return await read(member.id)
         }
         catch (error) {
           if (!(error instanceof ShapeMismatchError) || error.code !== 'not-this-shape') {
             throw error
           }
+          return undefined
         }
-      }
-      return found
+      })
+      return found.filter((entity): entity is Entity<T> => entity !== undefined)
     },
     async create(data, createOptions = {}) {
       const id = createOptions.id ?? `urn:uuid:${crypto.randomUUID()}`
@@ -285,14 +298,38 @@ function decode(name: string, kind: string, values: Readonly<Record<string, stri
 }
 
 export async function findOrCreateContainer(lws: Lws, root: string, title: string, loadContext: ContextLoader): Promise<string> {
-  for (const page of await lws.list(root)) {
-    for (const member of page.items.filter(item => item.type.includes('Container'))) {
-      if (await titleOf(lws, member.id, loadContext) === title) {
-        return member.id
-      }
-    }
+  const found = (await contents(lws, root, loadContext)).containers.find(container => container.title === title)
+  return found?.container ?? createTitled(lws, root, title)
+}
+
+/** At most this many requests of one batch are in flight at once, so a long listing does not flood the server. */
+const PARALLEL = 6
+
+/**
+ * Maps every item with at most `PARALLEL` calls in flight, and keeps the order of `items`. Each request waits a full
+ * round trip, so reading a listing's members one after another makes a page wait for the sum of them.
+ */
+export async function inParallel<I, O>(items: readonly I[], map: (item: I) => Promise<O>): Promise<O[]> {
+  const results: O[] = Array.from({ length: items.length })
+  let next = 0
+  // Each worker takes the next item when its last one is done, until none are left.
+  const worker = async (): Promise<void> => {
+    if (next >= items.length) return
+    const index = next++
+    results[index] = await map(items[index]!)
+    return worker()
   }
-  return createTitled(lws, root, title)
+  await Promise.all(Array.from({ length: Math.min(PARALLEL, items.length) }, worker))
+  return results
+}
+
+async function contents(lws: Lws, parent: string, loadContext: ContextLoader): Promise<Contents> {
+  const items = (await lws.list(parent)).flatMap(page => page.items)
+  const containers = await inParallel(items.filter(item => item.type.includes('Container')), async (member): Promise<TitledContainer> => {
+    const title = await titleOf(lws, member.id, loadContext)
+    return title === undefined ? { container: member.id } : { container: member.id, title }
+  })
+  return { containers, members: items.filter(item => !item.type.includes('Container')) }
 }
 
 async function createTitled(lws: Lws, parent: string, title: string): Promise<string> {

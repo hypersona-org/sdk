@@ -1,5 +1,5 @@
-export { ClientViolationError, createClient, findOrCreateContainer } from './client.js'
-export type { Client, ClientOptions, Collection, Entity, ShapeOptions, TitledContainer } from './client.js'
+export { ClientViolationError, createClient, findOrCreateContainer, inParallel } from './client.js'
+export type { Client, ClientOptions, Collection, Contents, Entity, ShapeOptions, TitledContainer } from './client.js'
 export { Lws, LwsError, links } from './lws.js'
 export type { Fetched, ListingPage, Member, Problem, ServerViolation, Storage } from './lws.js'
 export { ShapeMismatchError, UnsupportedShapeError } from './shape.js'
