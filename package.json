@@ -25,7 +25,8 @@
     }
   },
   "bin": {
-    "hypersona-typegen": "./dist/bin.js"
+    "hypersona-typegen": "./dist/bin.js",
+    "hypersona": "./dist/hypersona-bin.js"
   },
   "files": [
     "dist"

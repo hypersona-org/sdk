@@ -1,0 +1,27 @@
+@prefix hsd:    <https://hypersona.org/sdk/domain#> .
+@prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
+@prefix schema: <https://schema.org/> .
+@prefix :       <http://localhost:8080/shapes/ruben/recipes/0.1.0#> .
+
+# The package. Its address is http://localhost:8080/shapes/ruben/recipes/0.1.0.
+# A published version never changes: to change something, raise hsd:packageVersion
+# and the version in the ":" prefix above, then publish again.
+<http://localhost:8080/shapes/ruben/recipes> a hsd:Package ;
+    hsd:slug "recipes" ;
+    hsd:packageVersion "0.1.0" ;
+    hsd:contains :Thing .
+
+# One kind of document. Rename Thing, and give it the class your documents have.
+:Thing a hsd:Shape ;
+    hsd:name "Thing" ;
+    rdfs:label "Thing" ;
+    hsd:targetClass schema:Thing ;
+    hsd:property :Thing-name .
+
+:Thing-name a hsd:Property ;
+    rdfs:label "name" ;
+    hsd:path schema:name ;
+    hsd:datatype xsd:string ;
+    hsd:minCount 1 ;
+    hsd:maxCount 1 .

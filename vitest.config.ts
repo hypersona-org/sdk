@@ -7,7 +7,7 @@ export default defineConfig({
     coverage: {
       provider: 'v8',
       include: ['src/**/*.ts'],
-      exclude: ['src/bin.ts', 'src/generated/**'],
+      exclude: ['src/bin.ts', 'src/hypersona-bin.ts', 'src/generated/**'],
       reporter: ['text-summary', 'lcov'],
     },
   },
