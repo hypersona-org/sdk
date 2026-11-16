@@ -1,0 +1,10 @@
+{
+  "client_id": "https://app.example/client.json",
+  "client_name": "Your app",
+  "client_uri": "https://app.example/",
+  "redirect_uris": ["https://app.example/"],
+  "grant_types": ["authorization_code"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "scope": "openid"
+}

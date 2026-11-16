@@ -1,0 +1,189 @@
+---
+name: hypersona
+description: Add Hypersona to an app or connect an agent to it. Use when a person wants their app's data kept in their own Hypersona store, wants a "Connect with Hypersona" button, wants to read or write typed data (shapes) with @hypersona/sdk, or wants Claude, Claude Code or ChatGPT connected to Hypersona over MCP.
+---
+
+# Add Hypersona to an app
+
+Hypersona is a store a person owns for their typed data. Your app does not own the data: it asks the person for access to some kinds of data, and the server enforces what they allowed on every request. Code against that. Never work around a refusal.
+
+Five terms, used exactly:
+
+- **Persona**: the identity the person connects as. It owns one storage. Its id is a UUID.
+- **Storage**: the persona's tree of containers and documents, at `{base}/p/{personaId}/`.
+- **Shape**: a kind of document from a ShapeHub package, for example the to-do. A write that declares a shape is checked against it.
+- **Client**: your app (it speaks LWS, Linked Web Storage) or an agent (it speaks MCP at `{base}/mcp`).
+- **Grant**: what one client may do with one persona's kinds of data. The person makes it on the consent screen.
+
+`{base}` is the address of the Hypersona service, for example `https://hypersona.example`. Ask the person for it if you do not have it. Never hard-code a persona id: the person picks the persona when they connect.
+
+## Rules
+
+- Use only `@hypersona/sdk` and the endpoints below. Do not scrape the consent screen or call `/api/admin/*` from an app.
+- Keep tokens out of logs, URLs you print, and source control. `OAuthSession` keeps the token in memory, or in the `store` you pass.
+- Ask for the fewest kinds of data and actions the app needs, and say why in `purpose`. The person sees it.
+- Use made-up data in examples and tests.
+- A type is not validity and a shape is not permission. The server decides; handle its answer.
+
+## 1. Install
+
+```shell
+npm install @hypersona/sdk
+```
+
+Node 22 or later, or any current browser. The package is ESM with TypeScript types.
+
+| Import | What it gives you |
+| --- | --- |
+| `@hypersona/sdk` | `createClient`, `OAuthSession`, `LwsError`, the LWS client. Needs a bundler in the browser (it depends on `jsonld` and `n3`). |
+| `@hypersona/sdk/oauth` | `OAuthSession` and discovery only, no dependencies. Works from a plain `<script type="module">`. |
+| `@hypersona/sdk/connect` | Defines the `<hypersona-connect>` button element. No dependencies. |
+| `@hypersona/sdk/connect-button.css`, `@hypersona/sdk/assets/connect-glyph-brand.svg`, `.../connect-glyph-surface.svg` | The same button as plain CSS and SVG, for a page with no JavaScript. |
+| `@hypersona/sdk/todo` | A ready binding for the `todo` 1.0.0 shape. |
+| `hypersona-typegen` (bin) | Generates a typed binding for any other shape. |
+
+## 2. Register the app
+
+A client is identified by the URL of its client metadata document, a JSON file your app serves. There is no client secret.
+
+```json
+{
+  "client_id": "https://app.example/client.json",
+  "client_name": "Your app",
+  "client_uri": "https://app.example/",
+  "redirect_uris": ["https://app.example/"],
+  "grant_types": ["authorization_code"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "scope": "openid"
+}
+```
+
+The person registers it in Hypersona's developer area, `{base}/developer`. Until Hypersona reviews the app, only the account that registered it can connect it. Other accounts get `invalid_client`. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
+
+## 3. Discover the server
+
+You need only `{base}`: `OAuthSession` reads `{base}/.well-known/oauth-authorization-server` itself. If you start from a resource address instead, a request with a rejected token gets HTTP 401 with `WWW-Authenticate: Bearer ... resource_metadata="..."`; `resourceMetadataFromChallenge` reads that address and `discover` follows it to the authorization server. Discovery needs no account and opens no document.
+
+## 4. Connect
+
+Put one **Connect with Hypersona** button where the person chooses to keep their data in Hypersona. Keep the label word for word. It is not "Sign in with Hypersona": it gives your app access to data, it does not sign the person in to your app.
+
+```html
+<hypersona-connect></hypersona-connect>
+<!-- variant="surface" on a coloured or busy header; full-width in a narrow column -->
+```
+
+```js
+import { OAuthSession } from '@hypersona/sdk/oauth'
+import '@hypersona/sdk/connect'
+
+const session = new OAuthSession({
+  issuer: BASE,                                  // {base}
+  clientId: `${location.origin}/client.json`,
+  redirectUri: `${location.origin}/`,
+  store: sessionStorage,                         // the person comes back to a new page
+  access: {
+    datatypes: ['https://hypersona.org/shapehub/todo/1.0.0#Todo'],
+    actions: ['read', 'create', 'modify', 'delete'],
+    purpose: 'Keep your to-dos in your persona',
+  },
+})
+
+const url = new URL(location.href)
+if (url.searchParams.has('state') && (url.searchParams.has('code') || url.searchParams.has('error'))) {
+  await session.complete(location.href)          // throws OAuthError; code 'access_denied' when the person said no
+  history.replaceState(null, '', url.pathname)   // the code and state must not stay in the address bar
+}
+
+document.querySelector('hypersona-connect').session = session
+```
+
+On press the element fires `hypersona-connect` (cancelable), shows its waiting state, calls `session.start()` and sends the person to Hypersona. If `start` fails it fires `hypersona-connect-error` with `detail.error` and can be pressed again. The person signs in, picks a persona and approves on the consent screen, then comes back to `redirectUri`.
+
+After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the persona's identifier, its storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier. The persona id is the path segment after `/p/` in `storage`:
+
+```js
+const { storage, name } = session.connection()
+const personaId = decodeURIComponent(new URL(storage).pathname.match(/\/p\/([^/]+)\/storage$/)[1])
+```
+
+`examples/connect.html` is a complete page.
+
+## 5. Read and write a shape
+
+```js
+import { createClient } from '@hypersona/sdk'
+import { todoShape } from '@hypersona/sdk/todo'
+
+const client = createClient({ base: BASE, persona: personaId, auth: session })
+const todos = await client.shape(todoShape)      // finds or creates the container for this shape
+
+const created = await todos.create({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
+for (const todo of await todos.list()) console.log(todo.data.name)
+const done = await todos.update(created, { ...created.data, actionStatus: 'CompletedActionStatus' })  // sends If-Match
+await todos.remove(done)
+```
+
+For another shape, generate a binding from its ShapeHub package (`{base}/shapes` lists them):
+
+```shell
+npx hypersona-typegen --schema Thing.schema.json --context Thing.context.jsonld --slug thing --version 1.0.0 --iri '{shape IRI}' --out src/thing.ts
+```
+
+Typegen refuses shape features it cannot map (unions, arrays, nested objects and some constraints) with `UnsupportedShapeError`; it never drops a constraint silently. `examples/todos.mjs` is a complete Node program.
+
+## 6. Handle every refusal
+
+Show the server's `error_description` to the person as it is: it is written for them. Never retry in a loop.
+
+| Code | Where you see it | What to do |
+| --- | --- | --- |
+| `consent_required` | HTTP 403, or HTTP 404 with the code in `WWW-Authenticate`; an MCP tool error | The kind of data is not on the grant, or the person turned it off. Ask the person to allow it in Hypersona. Over MCP the error carries an approval link: show it, then retry the same call after they approve. |
+| `insufficient_scope` | HTTP 403; an MCP tool error | The grant covers the kind for another action (for example read but not write). Ask the person to allow the action. |
+| `invalid_token` | HTTP 401 | The connection ended (expired, revoked, or for another place). Connect again. A 401 with no code means no credential was sent. |
+| `invalid_client` | OAuth error, HTTP 401 | Hypersona does not know or has not reviewed the app. The developer fixes this, not the person. |
+| `login_required` | OAuth error | Nobody is signed in at the authorization endpoint. Send the person to Connect again. |
+| `invalid_target` | OAuth error | `resource` is not this persona's storage or `{base}/mcp`. Fix the request. |
+| `access_denied` | OAuth error on the callback | The person said no, or their account is not approved yet. Say so and leave the button available. |
+
+A read the grant does not cover is a plain HTTP 404, the same as a document that does not exist. Do not tell the person the document is there.
+
+Other answers:
+
+- **422**: the document does not match its shape. Nothing was stored. `LwsError.problem.violations` lists each problem (`kind`, `property`, `message`). Fix the data.
+- **412**: `If-Match` failed; someone changed the document. Read it again, then retry.
+- **409**: a container that still has members, or a patch that does not apply.
+- **503** with `Retry-After`: too many writes are waiting on one document. Wait that long once.
+
+In the SDK: a non-OK storage answer is `LwsError` (`status`, `problem`); a failed pre-check before sending is `ClientViolationError`; a stored document that does not fit the binding is `ShapeMismatchError`; an OAuth failure is `OAuthError` (`code`). None of their messages contain a token, code or verifier.
+
+## 7. Connect an agent over MCP
+
+The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Claude, Claude Code and ChatGPT are the clients Hypersona accepts today. The person connects, signs in, picks a persona and approves on the consent screen.
+
+- **Claude** (claude.ai or the desktop app): Settings, Connectors, Add custom connector. Name `Hypersona`, URL `{base}/mcp`. Then Connect.
+- **Claude Code**:
+
+  ```shell
+  claude mcp add --transport http hypersona {base}/mcp
+  ```
+
+  Then run `/mcp` in Claude Code and choose Authenticate. The same as a project file, `.mcp.json`:
+
+  ```json
+  { "mcpServers": { "hypersona": { "type": "http", "url": "{base}/mcp" } } }
+  ```
+
+- **ChatGPT**: Settings, Apps and Connectors, Create (developer mode must be on). Name `Hypersona`, MCP server URL `{base}/mcp`, authentication OAuth.
+
+The agent usually starts with `whoami`, then `shapes` and `types` to learn what is there, then `find`, `browse` and `read`, and writes with `create_resource`, `replace_resource`, `update_facts` and `delete_resource`. A refused tool call carries the same codes as the table above, and an approval link to show the person.
+
+## Check your work
+
+- The Connect button reads "Connect with Hypersona", and a second press while waiting does nothing.
+- Coming back from Hypersona removes `code` and `state` from the address bar.
+- Saying no on the consent screen shows a message, not a crash.
+- A 403 or 404 with a denial code shows the server's sentence, and the app keeps working.
+- A 422 shows which field is wrong.
+- No token in the console, the address bar, or a commit.

@@ -1,0 +1,24 @@
+# Changelog
+
+All notable changes to `@hypersona/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
+
+## 0.1.0 (unreleased)
+
+The first version for developers outside the Hypersona team.
+
+### Added
+
+- `@hypersona/sdk/connect`: the Connect with Hypersona button as a `<hypersona-connect>` element for any web page, with no framework. It matches `HConnectButton` in the Hypersona design system: label, colours, size, states and glyph. Give it an `OAuthSession` and it starts the connection. `attachConnect` gives the same behaviour to a plain `<button>`.
+- `assets/connect-button.css` and the two glyph files, for a page with no JavaScript.
+- `@hypersona/sdk/oauth`: the OAuth client on its own, with no dependencies, for a page without a bundler.
+- `LwsError.code`: the denial code (`consent_required`, `insufficient_scope`, `invalid_token`, `invalid_client`, `login_required`, `invalid_target`) from the problem body or the `WWW-Authenticate` challenge, and the server's sentence for the person as the message.
+- `skill/SKILL.md` and `skill/examples/`: an agent skill that tells a coding agent how to add Hypersona to an app and how to connect Claude, Claude Code and ChatGPT over MCP.
+- Apache-2.0 licence, this changelog, a support contact (info@thundr.be), and the package metadata for npm. The package stays `private` until it is published.
+
+### Changed
+
+- **Breaking:** `Lws` sends `credentials: 'omit'`. The access token is an app's only credential; the browser's cookies for the Hypersona service are never sent.
+
+### Already in the package before 0.1.0
+
+`createClient` and typed shape collections, `Lws`, `OAuthSession` with PKCE and pushed authorization requests, `hypersona-typegen`, the `hypersona shapes` command, `@hypersona/sdk/validate` and the `todo` 1.0.0 binding.

@@ -1,11 +1,32 @@
 {
   "name": "@hypersona/sdk",
-  "description": "Minimal TypeScript SDK core for Hypersona. Local only: the name is provisional and the package is not published.",
+  "version": "0.1.0",
   "private": true,
-  "version": "0.0.0",
+  "description": "TypeScript SDK for Hypersona: connect an app to a person's Hypersona store and read and write typed data. Includes the Connect with Hypersona button and an agent skill.",
+  "license": "Apache-2.0",
+  "homepage": "https://thundr-be.github.io/hypersona-app/",
+  "bugs": {
+    "email": "info@thundr.be"
+  },
+  "keywords": [
+    "hypersona",
+    "personal-data",
+    "linked-web-storage",
+    "lws",
+    "solid",
+    "oauth",
+    "mcp",
+    "sdk"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
   "type": "module",
   "main": "./dist/index.js",
   "types": "./dist/index.d.ts",
+  "sideEffects": [
+    "./dist/connect.js"
+  ],
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
@@ -22,22 +43,41 @@
     "./todo": {
       "types": "./dist/generated/todo.d.ts",
       "default": "./dist/generated/todo.js"
-    }
+    },
+    "./oauth": {
+      "types": "./dist/oauth.d.ts",
+      "default": "./dist/oauth.js"
+    },
+    "./connect": {
+      "types": "./dist/connect.d.ts",
+      "default": "./dist/connect.js"
+    },
+    "./connect-button.css": "./assets/connect-button.css",
+    "./assets/*": "./assets/*",
+    "./package.json": "./package.json"
   },
   "bin": {
     "hypersona-typegen": "./dist/bin.js",
     "hypersona": "./dist/hypersona-bin.js"
   },
   "files": [
-    "dist"
+    "dist",
+    "assets",
+    "skill",
+    "CHANGELOG.md"
   ],
+  "publishConfig": {
+    "access": "public"
+  },
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
-    "generate": "npm run build && node dist/bin.js --schema fixtures/todo-1.0.0/Todo.schema.json --context fixtures/todo-1.0.0/Todo.context.jsonld --slug todo --version 1.0.0 --iri https://hypersona.org/shapehub/todo/1.0.0#Todo --concepts ../../src/main/resources/shapehub-documents/todo/status/1.0.0.jsonld --out src/generated/todo.ts",
+    "generate": "node scripts/connect-assets.mjs && npm run build && node dist/bin.js --schema fixtures/todo-1.0.0/Todo.schema.json --context fixtures/todo-1.0.0/Todo.context.jsonld --slug todo --version 1.0.0 --iri https://hypersona.org/shapehub/todo/1.0.0#Todo --concepts ../../src/main/resources/shapehub-documents/todo/status/1.0.0.jsonld --out src/generated/todo.ts",
     "generate:support": "GENERATE_SUPPORT=1 vitest run test/typegen.test.ts",
-    "test": "npm run typecheck && npm run build && vitest run --coverage && node test/plain-js.mjs",
-    "coverage": "vitest run --coverage"
+    "test": "npm run typecheck && npm run build && vitest run --coverage && node test/plain-js.mjs && node test/pack.mjs",
+    "coverage": "vitest run --coverage",
+    "prepack": "npm run build",
+    "prepublishOnly": "node scripts/prepublish-check.mjs && npm test"
   },
   "dependencies": {
     "ajv": "^8.17.1",
@@ -50,6 +90,7 @@
     "@types/n3": "^1.26.0",
     "@types/node": "^24.19.2",
     "@vitest/coverage-v8": "^5.1.0",
+    "happy-dom": "^21.0.4",
     "typescript": "~6.0.3",
     "vitest": "^5.1.0"
   },

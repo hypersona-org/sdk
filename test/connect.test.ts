@@ -1,0 +1,255 @@
+// @vitest-environment happy-dom
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import {
+  CONNECT_ELEMENT_TAG,
+  CONNECT_ERROR_EVENT,
+  CONNECT_EVENT,
+  CONNECT_LABEL,
+  attachConnect,
+  connectButtonCss,
+  connectGlyph,
+  defineConnectButton,
+  isConnectVariant,
+} from '../src/connect.js'
+import type { ConnectErrorDetail, ConnectStarter } from '../src/connect.js'
+
+type ConnectElement = HTMLElement & {
+  session?: ConnectStarter
+  navigate?: (href: string) => void
+  variant: 'brand' | 'surface'
+  disabled: boolean
+  loading: boolean
+}
+
+// Paths, not `new URL(..., import.meta.url)`: under a DOM environment Vite would treat those as asset imports.
+const here = import.meta.dirname
+const asset = (name: string): string => readFileSync(join(here, '..', 'assets', name), 'utf8')
+
+function mount(html = `<${CONNECT_ELEMENT_TAG}></${CONNECT_ELEMENT_TAG}>`): ConnectElement {
+  document.body.innerHTML = html
+  return document.querySelector(CONNECT_ELEMENT_TAG) as ConnectElement
+}
+
+function inner(element: ConnectElement): HTMLButtonElement {
+  const button = element.shadowRoot?.querySelector('button')
+  if (button === null || button === undefined) throw new Error('no button in the shadow root')
+  return button
+}
+
+/** A session whose start the test resolves or rejects by hand. */
+function pending(): { session: ConnectStarter, resolve: (href: string) => void, reject: (error: Error) => void, calls: () => number } {
+  let calls = 0
+  let settle: { resolve: (value: { href: string }) => void, reject: (error: Error) => void } | undefined
+  return {
+    session: {
+      start: () => {
+        calls += 1
+        return new Promise((resolve, reject) => { settle = { resolve, reject } })
+      },
+    },
+    resolve: href => settle?.resolve({ href }),
+    reject: error => settle?.reject(error),
+    calls: () => calls,
+  }
+}
+
+const flush = async (): Promise<void> => { await new Promise(resolve => setTimeout(resolve, 0)) }
+
+afterEach(() => {
+  document.body.innerHTML = ''
+})
+
+describe('the Connect element', () => {
+  it('is defined on import, and defining it again does nothing', () => {
+    expect(customElements.get(CONNECT_ELEMENT_TAG)).toBeDefined()
+    expect(() => defineConnectButton()).not.toThrow()
+  })
+
+  it('shows the label word for word, as the accessible name, with a decorative glyph', () => {
+    const button = inner(mount())
+    expect(button.type).toBe('button')
+    expect(button.textContent).toBe(CONNECT_LABEL)
+    expect(CONNECT_LABEL).toBe('Connect with Hypersona')
+    const glyph = button.querySelector('span')
+    expect(glyph?.getAttribute('aria-hidden')).toBe('true')
+    expect(glyph?.querySelector('svg')).not.toBeNull()
+    expect(glyph?.innerHTML).not.toContain('<title>')
+  })
+
+  it('carries the same styles as the plain CSS file', () => {
+    const style = mount().shadowRoot?.querySelector('style')?.textContent ?? ''
+    expect(style).toContain(asset('connect-button.css'))
+    expect(connectButtonCss).toBe(asset('connect-button.css'))
+  })
+
+  it('switches glyph and class for the surface variant, and falls back to brand', () => {
+    const element = mount(`<${CONNECT_ELEMENT_TAG} variant="surface"></${CONNECT_ELEMENT_TAG}>`)
+    expect(element.variant).toBe('surface')
+    expect(inner(element).classList.contains('surface')).toBe(true)
+    expect(inner(element).innerHTML).toContain('filter0_d_0_16')
+    element.setAttribute('variant', 'neon')
+    expect(element.variant).toBe('brand')
+    expect(inner(element).classList.contains('surface')).toBe(false)
+    expect(inner(element).innerHTML).toContain('filter0_d_0_31')
+    expect(inner(element).innerHTML).not.toContain('filter0_d_0_16')
+    element.variant = 'surface'
+    expect(element.getAttribute('variant')).toBe('surface')
+  })
+
+  it('is disabled with the disabled attribute and fires nothing', () => {
+    const element = mount(`<${CONNECT_ELEMENT_TAG} disabled></${CONNECT_ELEMENT_TAG}>`)
+    const { session, calls } = pending()
+    element.session = session
+    const fired = vi.fn()
+    element.addEventListener(CONNECT_EVENT, fired)
+    expect(inner(element).disabled).toBe(true)
+    inner(element).click()
+    expect(fired).not.toHaveBeenCalled()
+    expect(calls()).toBe(0)
+    element.disabled = false
+    expect(inner(element).disabled).toBe(false)
+  })
+
+  it('without a session only fires hypersona-connect', async () => {
+    const element = mount()
+    const fired = vi.fn()
+    element.addEventListener(CONNECT_EVENT, fired)
+    inner(element).click()
+    await flush()
+    expect(fired).toHaveBeenCalledOnce()
+    expect(element.loading).toBe(false)
+  })
+
+  it('waits disabled and busy, then sends the person to the address start returned', async () => {
+    const element = mount()
+    const { session, resolve, calls } = pending()
+    const navigate = vi.fn()
+    element.session = session
+    element.navigate = navigate
+    inner(element).click()
+    expect(element.loading).toBe(true)
+    expect(inner(element).disabled).toBe(true)
+    expect(inner(element).getAttribute('aria-busy')).toBe('true')
+    expect(inner(element).textContent).toBe(CONNECT_LABEL)
+    inner(element).click()
+    expect(calls()).toBe(1)
+    resolve('https://hypersona.test/oauth/authorize?request_uri=urn%3Aexample')
+    await flush()
+    expect(navigate).toHaveBeenCalledWith('https://hypersona.test/oauth/authorize?request_uri=urn%3Aexample')
+    // The page is leaving: a second press must not start a second request.
+    expect(element.loading).toBe(true)
+  })
+
+  it('does not start when the hypersona-connect event is cancelled', async () => {
+    const element = mount()
+    const { session, calls } = pending()
+    element.session = session
+    element.addEventListener(CONNECT_EVENT, event => event.preventDefault())
+    inner(element).click()
+    await flush()
+    expect(calls()).toBe(0)
+    expect(element.loading).toBe(false)
+  })
+
+  it('is usable again and reports the error when start fails', async () => {
+    const element = mount()
+    const { session, reject } = pending()
+    element.session = session
+    element.navigate = vi.fn()
+    const errors: unknown[] = []
+    document.addEventListener(CONNECT_ERROR_EVENT, event => errors.push((event as CustomEvent<ConnectErrorDetail>).detail.error))
+    inner(element).click()
+    reject(new Error('discovery failed'))
+    await flush()
+    expect(element.loading).toBe(false)
+    expect(inner(element).disabled).toBe(false)
+    expect(inner(element).hasAttribute('aria-busy')).toBe(false)
+    expect(errors).toEqual([new Error('discovery failed')])
+    expect(element.navigate).not.toHaveBeenCalled()
+  })
+
+  it('uses window.location.assign when no navigate is set', async () => {
+    const element = mount()
+    const assign = vi.spyOn(window.location, 'assign').mockImplementation(() => undefined)
+    element.session = { start: async () => ({ href: 'https://hypersona.test/oauth/authorize' }) }
+    inner(element).click()
+    await flush()
+    expect(assign).toHaveBeenCalledWith('https://hypersona.test/oauth/authorize')
+    assign.mockRestore()
+  })
+
+  it('can be defined under another tag', () => {
+    defineConnectButton('my-connect')
+    document.body.innerHTML = '<my-connect variant="surface"></my-connect>'
+    const element = document.querySelector('my-connect')
+    expect(element?.shadowRoot?.querySelector('button')?.textContent).toBe(CONNECT_LABEL)
+  })
+})
+
+describe('a plain button with attachConnect', () => {
+  function plain(): HTMLButtonElement {
+    document.body.innerHTML = `<button class="hs-connect" type="button"><img src="connect-glyph-brand.svg" alt=""> ${CONNECT_LABEL}</button>`
+    return document.querySelector('button') as HTMLButtonElement
+  }
+
+  it('waits, navigates, and can be detached', async () => {
+    const button = plain()
+    const { session, resolve, calls } = pending()
+    const navigate = vi.fn()
+    const detach = attachConnect(button, { session, navigate })
+    button.click()
+    expect(button.disabled).toBe(true)
+    expect(button.getAttribute('aria-busy')).toBe('true')
+    resolve('https://hypersona.test/oauth/authorize')
+    await flush()
+    expect(navigate).toHaveBeenCalledWith('https://hypersona.test/oauth/authorize')
+    detach()
+    button.disabled = false
+    button.removeAttribute('aria-busy')
+    button.click()
+    expect(calls()).toBe(1)
+  })
+
+  it('is enabled again after a failed start', async () => {
+    const button = plain()
+    const { session, reject } = pending()
+    const failed = vi.fn()
+    button.addEventListener(CONNECT_ERROR_EVENT, failed)
+    attachConnect(button, { session })
+    button.click()
+    reject(new Error('no'))
+    await flush()
+    expect(button.disabled).toBe(false)
+    expect(button.hasAttribute('aria-busy')).toBe(false)
+    expect(failed).toHaveBeenCalledOnce()
+  })
+
+  it('fires hypersona-connect without a session', () => {
+    const button = plain()
+    const fired = vi.fn()
+    button.addEventListener(CONNECT_EVENT, fired)
+    attachConnect(button)
+    button.click()
+    expect(fired).toHaveBeenCalledOnce()
+  })
+})
+
+describe('the shipped glyph files', () => {
+  it('are the docs site glyphs, so the button looks the same everywhere', () => {
+    for (const variant of ['brand', 'surface'] as const) {
+      const file = `connect-glyph-${variant}.svg`
+      expect(asset(file)).toBe(readFileSync(join(here, '..', '..', '..', 'docs', 'public', 'brand', file), 'utf8'))
+      expect(connectGlyph(variant)).toContain('viewBox="0 0 26 20"')
+    }
+  })
+
+  it('names the variants', () => {
+    expect(isConnectVariant('brand')).toBe(true)
+    expect(isConnectVariant('surface')).toBe(true)
+    expect(isConnectVariant('Brand')).toBe(false)
+    expect(isConnectVariant(undefined)).toBe(false)
+    expect(connectGlyph()).toBe(connectGlyph('brand'))
+  })
+})

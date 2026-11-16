@@ -1,0 +1,58 @@
+/* Connect with Hypersona: the plain-HTML button. Same look as HConnectButton in the Hypersona design system.
+   Markup: <button class="hs-connect" type="button"><img src="connect-glyph-brand.svg" alt="" width="26" height="20"> Connect with Hypersona</button>
+   Add the class "surface" (and connect-glyph-surface.svg) on a coloured or busy header. */
+.hs-connect {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  box-sizing: border-box;
+  min-height: 48px;
+  margin: 0;
+  padding: 0 24px;
+  border: 1px solid transparent;
+  border-radius: 10px;
+  font-family: 'IBM Plex Sans', sans-serif;
+  font-size: 16px;
+  font-weight: 600;
+  line-height: 1.5;
+  white-space: nowrap;
+  color: #fef9f6;
+  background: #7c5cbf;
+  cursor: pointer;
+  transition: background-color 200ms ease, box-shadow 200ms ease, transform 200ms ease;
+}
+.hs-connect > img,
+.hs-connect > svg {
+  flex-shrink: 0;
+  width: 26px;
+  height: 20px;
+}
+.hs-connect:hover:not(:disabled) {
+  background: #8d6dd0;
+  box-shadow: 0 0 24px rgba(124, 92, 191, 0.35);
+  transform: translateY(-1px);
+}
+.hs-connect:focus-visible {
+  outline: 2px solid #9e83c1;
+  outline-offset: 3px;
+}
+.hs-connect:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+  box-shadow: none;
+  transform: none;
+}
+.hs-connect.surface {
+  background: #13102a;
+  border-color: #2d1e4a;
+}
+.hs-connect.surface:hover:not(:disabled) {
+  background: #1a1330;
+  box-shadow: none;
+  transform: none;
+}
+@media (prefers-reduced-motion: reduce) {
+  .hs-connect { transition: none; }
+  .hs-connect:hover:not(:disabled) { transform: none; }
+}

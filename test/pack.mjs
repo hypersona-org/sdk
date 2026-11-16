@@ -1,0 +1,41 @@
+// What `npm pack` would put in the tarball an outside developer installs. No network, nothing published.
+import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
+import { readFileSync } from 'node:fs'
+
+const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
+const [packed] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { encoding: 'utf8' }))
+const files = new Set(packed.files.map(file => file.path))
+
+assert.equal(pkg.license, 'Apache-2.0')
+// `private` stays true until the publish pull request Laurens merges: npm itself then refuses a publish, even with
+// --ignore-scripts, which would skip the prepublish guard. That pull request flips this line with it.
+assert.equal(pkg.private, true, 'the package stays private until the publish pull request')
+for (const required of ['LICENSE', 'README.md', 'CHANGELOG.md', 'package.json', 'skill/SKILL.md', 'skill/examples/connect.html',
+  'skill/examples/todos.mjs', 'skill/examples/client.json', 'assets/connect-button.css', 'assets/connect-glyph-brand.svg',
+  'assets/connect-glyph-surface.svg', 'dist/index.js', 'dist/index.d.ts', 'dist/oauth.js', 'dist/connect.js', 'dist/connect.d.ts',
+  'dist/generated/connect-assets.js', 'dist/generated/todo.js']) {
+  assert.ok(files.has(required), `the tarball lacks ${required}`)
+}
+for (const file of files) {
+  assert.ok(!/^(src|test|fixtures|scripts|coverage|node_modules)\//u.test(file), `the tarball must not ship ${file}`)
+  assert.ok(!/\.env|\.pem$|\.key$/u.test(file), `the tarball must not ship ${file}`)
+}
+// Every export resolves to a packed file.
+for (const [entry, target] of Object.entries(pkg.exports)) {
+  for (const path of typeof target === 'string' ? [target] : Object.values(target)) {
+    if (path.includes('*')) continue
+    assert.ok(files.has(path.replace(/^\.\//u, '')), `export ${entry} points at ${path}, which is not packed`)
+  }
+}
+for (const bin of Object.values(pkg.bin)) assert.ok(files.has(bin.replace(/^\.\//u, '')), `bin ${bin} is not packed`)
+// The changelog names the version that installs.
+assert.ok(readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8').includes(`## ${pkg.version}`), 'CHANGELOG.md does not name this version')
+// The Connect and OAuth entries load with no dependency, for a page without a bundler.
+for (const entry of ['dist/oauth.js', 'dist/connect.js', 'dist/generated/connect-assets.js']) {
+  const source = readFileSync(new URL(`../${entry}`, import.meta.url), 'utf8')
+  for (const [, specifier] of source.matchAll(/^(?:import|export)\s[^'"]*from\s+['"]([^'"]+)['"]/gmu)) {
+    assert.ok(specifier.startsWith('./'), `${entry} imports ${specifier}, which a plain page cannot load`)
+  }
+}
+console.log(`pack test passed: ${files.size} files, ${packed.unpackedSize} bytes unpacked`)

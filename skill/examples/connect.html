@@ -1,0 +1,65 @@
+<!doctype html>
+<!--
+  A complete page with the Connect with Hypersona button and no framework or bundler.
+  Serve this folder over HTTP (for example `npx serve .`) with @hypersona/sdk installed beside it, and serve a
+  client metadata document at /client.json (see client.json). Set BASE to your Hypersona service.
+-->
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Connect example</title>
+  <script type="importmap">
+    { "imports": { "@hypersona/sdk/": "./node_modules/@hypersona/sdk/dist/" } }
+  </script>
+</head>
+<body>
+  <hypersona-connect></hypersona-connect>
+  <output id="status"></output>
+
+  <script type="module">
+    import { OAuthError, OAuthSession } from '@hypersona/sdk/oauth.js'
+    import '@hypersona/sdk/connect.js'
+
+    const BASE = 'https://hypersona.example' // the Hypersona service, {base}
+    const status = document.getElementById('status')
+    const button = document.querySelector('hypersona-connect')
+
+    const session = new OAuthSession({
+      issuer: BASE,
+      clientId: `${location.origin}/client.json`,
+      redirectUri: `${location.origin}/`,
+      store: sessionStorage,
+      access: {
+        datatypes: ['https://hypersona.org/shapehub/todo/1.0.0#Todo'],
+        actions: ['read', 'create'],
+        purpose: 'Keep your to-dos in your persona',
+      },
+    })
+
+    const url = new URL(location.href)
+    if (url.searchParams.has('state') && (url.searchParams.has('code') || url.searchParams.has('error'))) {
+      try {
+        await session.complete(location.href)
+      }
+      catch (error) {
+        status.textContent = error instanceof OAuthError && error.code === 'access_denied'
+          ? 'You did not connect Hypersona. You can try again.'
+          : 'Connecting to Hypersona did not work. Try again.'
+      }
+      history.replaceState(null, '', url.pathname) // keep the code and state out of the address bar
+    }
+
+    const connection = session.connection()
+    if (connection !== undefined) {
+      button.hidden = true
+      status.textContent = `Connected to ${connection.name ?? 'your persona'}.`
+    }
+
+    button.session = session
+    button.addEventListener('hypersona-connect-error', () => {
+      status.textContent = 'Hypersona could not be reached. Try again.'
+    })
+  </script>
+</body>
+</html>

@@ -9,10 +9,21 @@ export interface ServerViolation {
   value?: string
 }
 
+/**
+ * The refusals a client can act on, the same on storage, MCP and OAuth. `consent_required` and `insufficient_scope`
+ * mean the person has to allow something in Hypersona; `invalid_token` means connect again.
+ */
+export type DenialCode = 'consent_required' | 'insufficient_scope' | 'invalid_token' | 'invalid_client' | 'login_required' | 'invalid_target'
+
+const DENIAL_CODES: ReadonlySet<string> = new Set<DenialCode>(['consent_required', 'insufficient_scope', 'invalid_token', 'invalid_client', 'login_required', 'invalid_target'])
+
 export interface Problem {
   status: number
   title?: string
+  /** For a denial, the server's sentence for the person. Show it as it is. */
   detail?: string
+  /** The denial code, from the problem body or the `WWW-Authenticate` challenge. */
+  code?: DenialCode
   violations?: ServerViolation[]
 }
 
@@ -27,6 +38,14 @@ export class LwsError extends Error {
 
   get status(): number {
     return this.problem.status
+  }
+
+  /**
+   * The denial code, when the server named one. A cross-origin page cannot read `WWW-Authenticate`, so there a 404
+   * with a code reads as a plain 404: treat it as "not there, or not yours to see".
+   */
+  get code(): DenialCode | undefined {
+    return this.problem.code
   }
 }
 
@@ -153,7 +172,7 @@ export class Lws {
   }
 
   private async request(url: string, init: RequestInit = {}, accepted: number[] = []): Promise<Response> {
-    const response = await this.fetch(url, { cache: 'no-store', credentials: 'include', ...init })
+    const response = await this.fetch(url, { cache: 'no-store', credentials: 'omit', ...init })
     if (!response.ok && !accepted.includes(response.status)) {
       throw new LwsError(await problem(response))
     }
@@ -177,16 +196,35 @@ function searchInit(query: string): RequestInit & { headers: Record<string, stri
 }
 
 async function problem(response: Response): Promise<Problem> {
-  const fallback = { status: response.status, title: response.statusText }
+  const fallback: Problem = { status: response.status, title: response.statusText, ...challenged(response.headers.get('WWW-Authenticate')) }
   if (!(response.headers.get('Content-Type') ?? '').includes('json')) {
     return fallback
   }
   try {
-    return { ...fallback, ...await response.json() as Partial<Problem>, status: response.status }
+    const { code: named, ...body } = await response.json() as Omit<Partial<Problem>, 'code'> & { code?: unknown }
+    const code = denialCode(named) ?? fallback.code
+    return { ...fallback, ...body, status: response.status, ...(code === undefined ? {} : { code }) }
   }
   catch {
     return fallback
   }
+}
+
+function denialCode(value: unknown): DenialCode | undefined {
+  return typeof value === 'string' && DENIAL_CODES.has(value) ? value as DenialCode : undefined
+}
+
+/** `error` and `error_description` of a Bearer challenge (RFC 6750 section 3). Unknown codes are left out. */
+function challenged(header: string | null): Pick<Problem, 'code' | 'detail'> {
+  if (header === null) return {}
+  const param = (name: string): string | undefined => {
+    const match = new RegExp(String.raw`(?:^|[\s,])${name}="((?:[^"\\]|\\.)*)"`, 'u').exec(header)
+    return match?.[1]?.replace(/\\(.)/gu, '$1')
+  }
+  const code = denialCode(param('error'))
+  if (code === undefined) return {}
+  const detail = param('error_description')
+  return { code, ...(detail === undefined ? {} : { detail }) }
 }
 
 async function fetched(response: Response): Promise<Fetched> {

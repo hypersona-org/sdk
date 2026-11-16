@@ -1,34 +1,88 @@
-# @hypersona/sdk (slices T1, T2)
+# @hypersona/sdk
 
-A minimal TypeScript SDK core for Hypersona. It works from plain JavaScript (built ESM plus `.d.ts`). The package name is provisional, the package is `private`, and nothing is published.
+Connect an app to a person's [Hypersona](https://thundr-be.github.io/hypersona-app/) store, and read and write their typed data. Hypersona keeps the data with the person: your app asks for some kinds of data, the person approves on Hypersona's consent screen, and the server enforces that on every request.
 
-## What T1 contains
+```shell
+npm install @hypersona/sdk
+```
 
-- `createClient({ base, persona, fetch? })` with `client.shape(binding, { container?, validate? })`, returning a typed collection: `list`, `read`, `create`, `update`, `remove`, `metadata`, and `in(container)` for the same shape in another container (its `list` reads that container only). `client.containers(parent)` and `client.createContainer(parent, title)` list and create titled containers, for an app that keeps one shape in several places. `client.contents(parent)` gives both the titled containers and the other members from one listing, and `collection.search` is the persona's type search service. `list` and `contents` send up to six requests at a time.
-- `Lws`: the LWS verbs extracted from the Todo demo (`src/lws.ts`). The demo now re-exports this file, so there is one copy.
-- `hypersona shapes init|check|publish` (`src/shapes-cli.ts`): writes a starter shape package, checks one, and publishes one under the developer name of the publish credential in `HYPERSONA_PUBLISH_TOKEN`, against `HYPERSONA_BASE_URL`. See [Publish a shape package](../../docs/engineering/how-to/publish-a-shape-package.md).
-- `hypersona-typegen` (`src/typegen.ts`, `src/cli.ts`): derives a TypeScript interface and a runtime `ShapeBinding` from a ShapeHub JSON Schema plus JSON-LD context. An optional concept scheme (`--concepts`) adds `skos:prefLabel` and `skos:definition` as JSDoc on an enumeration. That JSDoc is an editor hint: the union and the `ShapeBinding` stay the enumeration from the schema and context. `src/generated/todo.ts` is the checked-in output for `todo` 1.0.0, and CI fails if regenerating it changes the file.
-- `@hypersona/sdk/validate`: optional ajv pre-check built from the shape's JSON Schema.
+Node 22 or later, or a current browser. ESM with TypeScript types. Licence: Apache-2.0. Changes: [CHANGELOG.md](./CHANGELOG.md). Support: info@thundr.be.
+
+| Import | What it gives you |
+| --- | --- |
+| `@hypersona/sdk` | `createClient` and typed shape collections, `OAuthSession`, `Lws`, `LwsError`. Uses a bundler in the browser (it depends on `jsonld` and `n3`). |
+| `@hypersona/sdk/oauth` | The OAuth client alone, with no dependencies. |
+| `@hypersona/sdk/connect` | The `<hypersona-connect>` button element, with no dependencies. |
+| `@hypersona/sdk/connect-button.css`, `@hypersona/sdk/assets/connect-glyph-{brand,surface}.svg` | The same button as plain CSS and SVG. |
+| `@hypersona/sdk/validate` | An optional JSON Schema pre-check. |
+| `@hypersona/sdk/todo` | A typed binding for the `todo` 1.0.0 shape. |
+| `hypersona-typegen`, `hypersona shapes` (bins) | Generate a binding for another shape; start, check and publish a shape package. |
+
+A coding agent can read [`skill/SKILL.md`](./skill/SKILL.md) in the installed package: it says how to add Hypersona to an app, how to handle each refusal, and how to connect Claude, Claude Code and ChatGPT over MCP. [`skill/examples/`](./skill/examples/) has a plain-HTML Connect page and a Node program.
+
+## Connect with Hypersona
+
+```html
+<hypersona-connect></hypersona-connect>
+<script type="module">
+  import { OAuthSession } from '@hypersona/sdk/oauth'
+  import '@hypersona/sdk/connect'
+
+  const session = new OAuthSession({
+    issuer: 'https://hypersona.example',          // the Hypersona service, {base}
+    clientId: `${location.origin}/client.json`,  // your client metadata document
+    redirectUri: `${location.origin}/`,
+    store: sessionStorage,
+    access: { datatypes: ['https://hypersona.org/shapehub/todo/1.0.0#Todo'], actions: ['read', 'create'], purpose: 'Keep your to-dos in your persona' },
+  })
+  if (new URL(location.href).searchParams.has('state')) {
+    await session.complete(location.href)
+    history.replaceState(null, '', location.pathname)
+  }
+  document.querySelector('hypersona-connect').session = session
+</script>
+```
+
+The element looks like `HConnectButton` in the Hypersona design system (load IBM Plex Sans on the page for the same type): the label "Connect with Hypersona", 48 pixels high, the brand purple or, with `variant="surface"`, the dark button for a coloured header. `full-width` fills a narrow column. `disabled` and `loading` are attributes and properties.
+
+On press it fires `hypersona-connect` (cancel it to start the connection yourself). With a `session` it then waits disabled and `aria-busy`, calls `session.start()` and sends the person to Hypersona. If `start` fails it fires `hypersona-connect-error` with `detail.error` and can be pressed again. The button starts a connection only: it decides nothing about access.
+
+For a page without modules, link `assets/connect-button.css` and use the markup in its header comment. `attachConnect(button, { session })` gives a plain `<button>` the same behaviour.
+
+## Read and write a shape
 
 ```js
 import { createClient } from '@hypersona/sdk'
 import { todoShape } from '@hypersona/sdk/todo'
 
-const todos = await createClient({ base, persona }).shape(todoShape)
+const todos = await createClient({ base, persona, auth: session }).shape(todoShape)
 const created = await todos.create({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 const [first] = await todos.list()
 console.log(first.data, first.raw.text) // typed data and the stored document, unchanged
 ```
 
+`createClient({ base, persona, auth?, fetch? })` with `client.shape(binding, { container?, validate? })` returns a typed collection: `list`, `read`, `create`, `update`, `remove`, `metadata`, and `in(container)` for the same shape in another container. `client.containers(parent)` and `client.createContainer(parent, title)` list and create titled containers. `client.contents(parent)` gives both the titled containers and the other members from one listing, and `collection.search` is the persona's type search service. `list` and `contents` send up to six requests at a time. The token from `auth` goes as `Authorization: Bearer` to `base` only. Requests never send the browser's cookies (`credentials: 'omit'`).
+
+## Refusals
+
+A non-OK storage answer is `LwsError`, with `status` and the server's `problem`. When the server names a denial, `error.code` is one of `consent_required`, `insufficient_scope`, `invalid_token`, `invalid_client`, `login_required` or `invalid_target`, and `error.message` is the server's sentence for the person: show it as it is. A 422 carries the shape `violations` on `error.problem.violations`. A read the grant does not cover is a plain 404, the same as a missing document. A page on another origin cannot read `WWW-Authenticate`, so there a 404 has no code.
+
+A failed pre-check before sending is `ClientViolationError`, a stored document that does not fit the binding is `ShapeMismatchError`, and an OAuth failure is `OAuthError` with its `code`. No message contains a token, code or verifier.
+
 ## What this does not give you
 
-- **Types are not validity.** A generated type describes JSON shape only. It does not guarantee that a document is valid RDF or satisfies the SHACL shape. The server decides and may answer `422`; the problem, including its `violations`, is kept on `LwsError.problem`. The optional `/validate` pre-check follows the JSON Schema, which differs from the SHACL validator in documented edge cases, so passing it proves nothing either.
-- **Shapes are not authorization.** Knowing a shape, or binding to it, grants no access. Reads and writes are allowed or refused by the server. `shape()` finds or creates a container for that shape. The server allows the create when the grant includes create on the shape, and refuses create on `lws:Container` alone. Without `auth`, the SDK sends no `Authorization` header.
-- **No consent, no grants.** The SDK does not decide authorization or model consent; the server does. T2's OAuth client code (below) has only been exercised against a FAKE OP fixture. No test completes a real login or proves a real token, issuer or resource server.
-- **Fixtures are not a server.** `fixtures/` and `test/fake-hypersona.ts` are labelled fixtures (see `fixtures/README.md`). Passing tests are not evidence about authorization or about a deployed server.
+- **Types are not validity.** A generated type describes JSON shape only. The server decides and may answer `422`. The optional `/validate` pre-check follows the JSON Schema, which differs from the server's validator in documented edge cases, so passing it proves nothing either.
+- **Shapes are not authorization.** Knowing a shape, or binding to it, grants no access. `shape()` finds or creates a container for that shape; the server allows the create when the grant includes create on the shape.
+- **No consent, no grants.** The SDK does not decide authorization or model consent; the server does.
 - Values are returned as stored. Native coercion applies: a numeric property written as `"007"` may read back as `7`.
 
-## OAuth client (slice T2, fixture-tested only)
+## Shape publishing
+
+`hypersona shapes init|check|publish` writes a starter shape package, checks one, and publishes one under the developer name of the publish credential in `HYPERSONA_PUBLISH_TOKEN`, against `HYPERSONA_BASE_URL`.
+
+`hypersona-typegen` derives a TypeScript interface and a runtime `ShapeBinding` from a ShapeHub JSON Schema plus JSON-LD context. An optional concept scheme (`--concepts`) adds `skos:prefLabel` and `skos:definition` as JSDoc on an enumeration.
+
+## OAuth client
 
 `OAuthSession`, `discover`, `createAuthorizationMaterial`, `buildAuthorizationRequest`, `exchangeCode`, `parseCallback`, `bearerFetch` (`src/oauth.ts`). Flow: `discover` reads RFC 9728 protected-resource metadata (or the `resource_metadata` URL from a 401, see `resourceMetadataFromChallenge`), then the issuer's `oauth-authorization-server` (falling back to `openid-configuration`) document; `session.start()` returns an authorization request (code + PKCE S256, fresh verifier and `state` each time, `resource` parameter) for the host to navigate to; `session.complete(callbackUrl)` checks `state`, exchanges the code and holds the token in memory; `createClient({ ..., auth: session })` attaches it as `Authorization: Bearer` to requests to `base` only. Without `resource`, the session reads the issuer metadata directly, asks for `openid` with a nonce and sends no `resource`; after `complete`, `session.connection()` gives the persona's identifier (the ID token's `sub`) and its storage, which `findStorage` reads from the `lws#Storage` service of the identifier document. Both must be on the issuer's origin. The ID token's signature is not verified: it comes straight from the token endpoint. Its `nonce` is checked, its `iss` must be the issuer and its `aud` must hold the client id, and `sub` is then read. `connection().name` is the ID token's `name`, the persona's name, when the server gave a short one. It is text to show, not an identifier.
 
@@ -39,15 +93,13 @@ await session.complete(window.location.href)      // on the redirect back
 const todos = await createClient({ base, persona, auth: session }).shape(todoShape)
 ```
 
-`AuthorizationRequest` and `PkceMaterial` use the field names of `HConnectAuthorizationRequest` and `HConnectPkceMaterial` in the design system's Connect button (design-system PR 79), so the button's `createAuthorizationMaterial` prop can be fed from `createAuthorizationMaterial`. That PR still contains its own local copy of the PKCE and URL logic; until it consumes this SDK there are two implementations of the same few lines.
-
 Hardening: discovery and token requests use `redirect: 'error'` and `credentials: 'omit'` (a redirect fails instead of sending the code and verifier elsewhere) and a `timeoutMs` bound (default 10 s, settable on `OAuthSession`, `discover`, `exchangeCode`). The callback's `state` is compared in constant time and spent once verified. RFC 9207: an `iss` on the callback must equal the issuer, and is required when the metadata advertises `authorization_response_iss_parameter_supported`. Callback and token `error` values are restricted to a safe charset and length, else reported as `server_error`. `AuthorizationRequest.codeVerifier` is secret: hosts must not log it or keep it past the redirect. `exchangeCode` and `OAuthSession` do not require the token and authorization endpoints to share the issuer's origin.
 
-Pass `access: { datatypes, actions, purpose }` to say what the app asks for. `start` then pushes the request (RFC 9126) to the issuer's `pushed_authorization_request_endpoint` with RFC 9396 authorization details of type `https://hypersona.app/ns/rar#persona-data`, and returns an address that holds only `client_id` and `request_uri`. The endpoint must be on the issuer's origin. Fixture-tested only, like the rest.
+Pass `access: { datatypes, actions, purpose }` to say what the app asks for. `start` then pushes the request (RFC 9126) to the issuer's `pushed_authorization_request_endpoint` with RFC 9396 authorization details of type `https://hypersona.app/ns/rar#persona-data`, and returns an address that holds only `client_id` and `request_uri`. The endpoint must be on the issuer's origin.
 
 A browser app that redirects in the same tab passes `store: sessionStorage`: `start` keeps the PKCE material there, a session made on the page that comes back completes it, and the token is kept there afterwards so a reload stays connected. Each issuer, client and resource has its own record. Anything that can read the store can use the connection, so the default stays memory only.
 
-Limits: no refresh tokens, no token persistence without a `store` (memory only; closing the page disconnects), no dynamic client registration, no automatic retry after a 401, no consent or grant handling. A caller-supplied `Authorization` header is always removed by `bearerFetch`, so another party's (for example Google's) token is never forwarded, and no credential goes to other origins. Errors carry the server's OAuth `error` code (`OAuthError.code`, for example `invalid_grant`) and never the code, verifier, state or token. `test/fake-op.ts` is a labelled fake: it signs in nobody, shows no consent and issues no real token.
+Limits: no refresh tokens, no token persistence without a `store` (memory only; closing the page disconnects), no dynamic client registration, no automatic retry after a 401, no consent or grant handling. A caller-supplied `Authorization` header is always removed by `bearerFetch`, so another party's (for example Google's) token is never forwarded, and no credential goes to other origins. Errors carry the server's OAuth `error` code (`OAuthError.code`, for example `invalid_grant`) and never the code, verifier, state or token.
 
 ## Supported and refused SHACL features
 
@@ -100,13 +152,18 @@ Typegen reads the JSON Schema and JSON-LD context ShapeHub emits for a shape. Th
 
 `hsd:nodeShape` and `hsd:extends` surface as these errors because they produce such schemas; this is not verified against a generated example.
 
-## Commands
+## Working on the SDK
+
+This section is for the Hypersona repository, not for the installed package.
 
 ```bash
 npm ci
-npm test            # typecheck, build, vitest, plain-JS import test
-npm run generate    # rewrite src/generated/todo.ts from the fixtures and the Todo status concept scheme
+npm test            # typecheck, build, vitest, plain-JS import test, pack contents
+npm run generate    # rewrite src/generated/ (the Connect assets and the todo binding)
 npm run generate:support  # rewrite the SHACL feature table in this README from the typegen tests
+npm pack            # the tarball an outside developer would install
 ```
 
-Known duplication: `src/rdf.ts` and `test/fake-hypersona.ts` are copies of the demo's files. Moving the demo onto them is follow-up work.
+`src/generated/todo.ts` and `src/generated/connect-assets.ts` are checked in, and CI fails if regenerating them changes them. `assets/connect-glyph-*.svg` are the same files as `docs/public/brand/` (a test checks it). `fixtures/` and `test/fake-*.ts` are labelled fixtures: passing tests are no evidence about a deployed server. `src/rdf.ts` and `test/fake-hypersona.ts` are copies of the demo's files.
+
+Publishing is an owner decision. `package.json` keeps `"private": true` until the publish pull request, so npm refuses any publish. That pull request removes it (`bugs` already names the support contact, info@thundr.be); `npm publish` then runs `scripts/prepublish-check.mjs`, which stops while `private` is set, `bugs` is missing, or the changelog does not name the version.
