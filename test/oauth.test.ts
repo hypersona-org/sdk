@@ -582,6 +582,20 @@ describe('choosing a persona (fake OP)', () => {
     expect(params(await s.start({ loginHint: WORK })).get('login_hint')).toBe(WORK)
   })
 
+  it('removes a remembered persona from the store once the session asks instead', async () => {
+    const op = new FakeOp()
+    const items = new Map<string, string>()
+    const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+    let time = 1_000
+    const s = blind(op, { store, now: () => time })
+    await connect(op, s)
+    time += 3_600_001
+    expect(s.token()).toBeUndefined()
+    expect(items.size).toBe(1)
+    blind(op, { store, persona: 'ask' })
+    expect(items.size).toBe(0)
+  })
+
   it('asks every time and remembers nothing with persona: ask', async () => {
     const op = new FakeOp()
     const s = blind(op, { persona: 'ask' })

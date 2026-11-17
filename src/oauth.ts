@@ -567,6 +567,8 @@ export class OAuthSession extends EventTarget implements TokenSource {
     this.current = kept.current
     this.found = kept.found
     this.remembered = this.remembers() ? kept.persona : undefined
+    // A persona kept under `remember` leaves the store once the session no longer remembers one.
+    if (kept.persona !== undefined && this.remembered === undefined) this.keep()
   }
 
   /**
