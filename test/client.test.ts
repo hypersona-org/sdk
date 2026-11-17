@@ -256,6 +256,95 @@ describe('round trips (fixture server)', () => {
   })
 })
 
+describe('remembering what shape() found (fixture server)', () => {
+  const memory = () => {
+    const kept = new Map<string, string>()
+    return {
+      kept,
+      getItem: (key: string) => kept.get(key) ?? null,
+      setItem: (key: string, value: string) => { kept.set(key, value) },
+      removeItem: (key: string) => { kept.delete(key) },
+    }
+  }
+
+  it('opens the same collection again without looking anything up', async () => {
+    const remember = memory()
+    const first = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+    const before = fake.requests.length
+    const again = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+    // Only the shape context, fetched ahead of the first read: no catalog, storage description or listing.
+    expect(fake.requests.slice(before).map(r => r.url)).toEqual([JSON.parse([...remember.kept.values()][0]!).context])
+    expect(again.container).toBe(first.container)
+    expect(again.search).toBe(first.search)
+    await again.create(open)
+    expect((await again.list()).map(todo => todo.data.name)).toEqual([open.name])
+  })
+
+  it('asks for the shape context when the collection opens, before any document is read', async () => {
+    const remember = memory()
+    const first = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+    await first.create(open)
+    const context = JSON.parse([...remember.kept.values()][0]!).context as string
+    fake.requests.length = 0
+    const again = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+    expect(fake.requests.map(r => r.url)).toEqual([context])
+    await again.list()
+    expect(fake.requests.filter(r => r.url === context)).toHaveLength(1)
+  })
+
+  it('keeps addresses only, one entry per persona and container title', async () => {
+    const remember = memory()
+    await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+    await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Errands', remember })
+    expect(remember.kept.size).toBe(2)
+    for (const value of remember.kept.values()) {
+      expect(Object.keys(JSON.parse(value)).sort()).toEqual(['container', 'context', 'search'])
+    }
+  })
+
+  it('looks it up again after forget()', async () => {
+    const remember = memory()
+    const first = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+    first.forget()
+    expect(remember.kept.size).toBe(0)
+    const before = fake.requests.length
+    await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+    expect(fake.requests.length).toBeGreaterThan(before)
+    expect(remember.kept.size).toBe(1)
+  })
+
+  it('ignores an entry it did not write, one pointing off the server, and a store that refuses', async () => {
+    const remember = memory()
+    await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+    const [key] = remember.kept.keys()
+    remember.kept.set(key!, '{"container": 42}')
+    const looked = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+    expect(looked.container).toBe(todos.container)
+    for (const elsewhere of [
+      { context: 'https://elsewhere.example/c.jsonld', container: todos.container },
+      { context: `${BASE}/shapes/c.jsonld`, container: 'https://elsewhere.example/r/1/' },
+      { context: `${BASE}/shapes/c.jsonld`, container: todos.container, search: 'https://elsewhere.example/search' },
+    ]) {
+      remember.kept.set(key!, JSON.stringify(elsewhere))
+      const relooked = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
+      expect(relooked.container).toBe(todos.container)
+      expect(relooked.search).toBe(todos.search)
+    }
+    const refusing = {
+      getItem: () => { throw new Error('blocked') },
+      setItem: () => { throw new Error('full') },
+      removeItem: () => { throw new Error('blocked') },
+    }
+    const opened = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember: refusing })
+    expect(opened.container).toBe(todos.container)
+    expect(() => opened.forget()).not.toThrow()
+  })
+
+  it('forget() does nothing on a collection opened without remember', () => {
+    expect(() => todos.forget()).not.toThrow()
+  })
+})
+
 describe('credential hygiene', () => {
   it('never puts a caller-supplied Authorization value into an error', async () => {
     const secret = 'Bearer FIXTURE-SECRET-NOT-A-REAL-TOKEN'

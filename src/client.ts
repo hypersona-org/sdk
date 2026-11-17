@@ -33,8 +33,22 @@ export interface ShapeOptions<T> {
   container?: string
   /** Optional client-side pre-check, for example from `@hypersona/sdk/validate`. Never replaces server validation. */
   validate?: (document: Record<string, unknown>) => Violation[]
+  /**
+   * Where to remember what `shape()` found, for example `localStorage`. With it, the next `shape()` for the same
+   * server, persona, shape and container title answers at once, without the catalog, the storage description and the
+   * container lookup. Only addresses are kept: the container, the type search service and the shape's context. When
+   * a remembered container is gone, call `forget()` on the collection and `shape()` again.
+   */
+  remember?: Remembered
   /** Phantom, keeps T inferable. */
   _type?: T
+}
+
+/** The part of the Web Storage API that `ShapeOptions.remember` uses. `localStorage` fits. */
+export interface Remembered {
+  getItem(key: string): string | null
+  setItem(key: string, value: string): void
+  removeItem(key: string): void
 }
 
 export interface Entity<T> {
@@ -84,6 +98,8 @@ export interface Collection<T> {
   remove(entity: Entity<T>): Promise<void>
   /** The resource's metadata document, as stored. */
   metadata(resource: string): Promise<{ iri: string, text: string, mediaType: string }>
+  /** Drops what `shape()` remembered for this collection, if anything, so the next `shape()` looks it up again. */
+  forget(): void
 }
 
 interface Listing {
@@ -143,6 +159,27 @@ export function createClient(options: ClientOptions): Client {
       return { container: await createTitled(lws, parent, title), title }
     },
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
+      const title = shapeOptions.container ?? `${binding.name}s`
+      const memory = shapeOptions.remember
+      const key = `hypersona.shape ${JSON.stringify([base, persona, binding.iri, title])}`
+      const forget = () => {
+        try {
+          memory?.removeItem(key)
+        }
+        catch {
+          // Nothing kept, or nothing reachable: either way the next shape() can look it up again.
+        }
+      }
+      const wire = (found: Found) => {
+        // Every document of this shape needs its context to be read. Fetch it now, beside the first listing, instead
+        // of after the first document arrives. A failure here is left to the first read that needs it.
+        loadContext(found.context).catch(() => undefined)
+        return collection(lws, binding, { ...found, loadContext, validate: shapeOptions.validate, forget })
+      }
+      const remembered = recall(memory, key, base)
+      if (remembered) {
+        return wire(remembered)
+      }
       // The catalog and the storage description do not depend on each other: ask for both at once.
       const [listing, storage] = await Promise.all([json(`${base}/shapes`) as Promise<Listing>, lws.storage(base, persona)])
       const published = listing.packages
@@ -152,18 +189,68 @@ export function createClient(options: ClientOptions): Client {
       if (!published) {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
-      const container = await findOrCreateContainer(lws, storage.root, shapeOptions.container ?? `${binding.name}s`, loadContext)
-      return collection(lws, binding, { context: published.context, container, search: storage.search, loadContext, validate: shapeOptions.validate })
+      const container = await findOrCreateContainer(lws, storage.root, title, loadContext)
+      const found: Found = { context: published.context, container, search: storage.search }
+      try {
+        memory?.setItem(key, JSON.stringify(found))
+      }
+      catch {
+        // A full or refused store only means the next shape() looks it up again.
+      }
+      return wire(found)
     },
   }
 }
 
-interface Wiring {
+/** What `shape()` looks up, and all that `remember` keeps: addresses, no data. */
+interface Found {
   context: string
   container: string
   search?: string
+}
+
+interface Wiring extends Found {
   loadContext: ContextLoader
   validate?: (document: Record<string, unknown>) => Violation[]
+  forget?: () => void
+}
+
+/** True for an address on the server's own origin and under its base path, so a remembered entry cannot send data elsewhere. */
+function under(base: string, address: string, originOnly = false): boolean {
+  let url: URL
+  let root: URL
+  try {
+    url = new URL(address)
+    root = new URL(base)
+  }
+  catch {
+    return false
+  }
+  return url.origin === root.origin && (originOnly || `${url.pathname}/`.startsWith(`${root.pathname.replace(/\/$/, '')}/`))
+}
+
+function recall(memory: Remembered | undefined, key: string, base: string): Found | undefined {
+  let text: string | null | undefined
+  try {
+    text = memory?.getItem(key)
+  }
+  catch {
+    return undefined
+  }
+  if (!text) return undefined
+  try {
+    const value = JSON.parse(text) as Partial<Found>
+    if (typeof value.context === 'string' && typeof value.container === 'string'
+      && (value.search === undefined || typeof value.search === 'string')
+      && under(base, value.context, true) && under(base, value.container)
+      && (value.search === undefined || under(base, value.search))) {
+      return { context: value.context, container: value.container, search: value.search }
+    }
+  }
+  catch {
+    // Not what shape() wrote: look it up again.
+  }
+  return undefined
 }
 
 function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Collection<T> {
@@ -253,6 +340,9 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
       const iri = await lws.describedBy(resource)
       const fetched = await lws.read(iri)
       return { iri, text: fetched.text, mediaType: fetched.mediaType }
+    },
+    forget() {
+      wiring.forget?.()
     },
   }
 }
