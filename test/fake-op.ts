@@ -98,6 +98,16 @@ export class FakeOp {
         code_challenge_methods_supported: this.options.withoutS256 ? ['plain'] : ['S256'],
       })
     }
+    const other = this.options.subject
+    if (other !== undefined && other !== SUBJECT && other.startsWith(`${BASE}/cid/`) && url === other) {
+      // Another persona of the fixture, for switching: its storage is beside the first one's.
+      const id = other.slice(`${BASE}/cid/`.length)
+      return json({
+        '@context': ['https://www.w3.org/ns/cid/v1', 'https://www.w3.org/ns/lws/v1'],
+        id: other,
+        service: [{ type: 'https://www.w3.org/ns/lws#Storage', serviceEndpoint: `${BASE}/p/${id}/storage` }],
+      })
+    }
     if (url === SUBJECT) {
       return json(this.options.cid ?? {
         '@context': ['https://www.w3.org/ns/cid/v1', 'https://www.w3.org/ns/lws/v1'],

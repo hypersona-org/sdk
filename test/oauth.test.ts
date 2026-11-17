@@ -4,13 +4,14 @@ import { createServer } from 'node:http'
 import type { Server } from 'node:http'
 import type { AddressInfo } from 'node:net'
 import {
-  OAuthError, OAuthSession, bearerFetch, buildAuthorizationRequest, createAuthorizationMaterial, createClient, verifyOpenIdNonce,
+  OAuthError, OAuthSession, PERSONA_CHANGED_EVENT, bearerFetch, buildAuthorizationRequest, createAuthorizationMaterial, createClient, verifyOpenIdNonce,
   discover, exchangeCode, findStorage, parseCallback, resourceMetadataFromChallenge,
 } from '../src/index.js'
 import { todoShape } from '../src/generated/todo.js'
 import { BASE, PERSONA } from './fake-hypersona.js'
 import { ACCESS_TOKEN, CLIENT_ID, FakeOp, REDIRECT_URI, RESOURCE, STORAGE, SUBJECT } from './fake-op.js'
 import type { FakeOpOptions } from './fake-op.js'
+import type { PersonaChangedDetail } from '../src/index.js'
 
 // Every test here runs against test/fake-op.ts, a FAKE OP fixture. These tests prove how the SDK
 // builds requests and handles responses. They are not evidence that real OAuth works.
@@ -433,7 +434,7 @@ describe('a session with a store (fake OP)', () => {
     expect((await failure(stored(op, store).complete(callback))).code).toBe('no_pending_authorization')
   })
 
-  it('keeps nothing after a disconnect or once the token expired', async () => {
+  it('keeps only the remembered persona once the token expired, and nothing after a disconnect', async () => {
     const op = new FakeOp()
     const store = memory()
     let time = 1_000
@@ -442,7 +443,16 @@ describe('a session with a store (fake OP)', () => {
     expect(store.items.size).toBe(1)
     time += 3_600_001
     expect(s.token()).toBeUndefined()
-    expect(store.items.size).toBe(0)
+    const [record] = [...store.items.values()]
+    expect(Object.keys(JSON.parse(record!) as object).filter(key => key !== 'issuer')).toEqual(['persona'])
+    expect(stored(op, store).connection()).toBeUndefined()
+
+    const shared = memory()
+    const asking = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store: shared, now: () => time, persona: 'ask' })
+    await connect(op, asking)
+    time += 3_600_001
+    expect(asking.token()).toBeUndefined()
+    expect(shared.items.size).toBe(0)
 
     const again = stored(op, store)
     await connect(op, again)
@@ -494,6 +504,134 @@ describe('a session with a store (fake OP)', () => {
     expect(s.token()).toBe(ACCESS_TOKEN)
     s.disconnect()
     expect(s.token()).toBeUndefined()
+  })
+})
+
+describe('choosing a persona (fake OP)', () => {
+  const WORK = `${BASE}/cid/0b6f2c1e-5a3d-4f7e-9c21-8d4e6a1b2c3f`
+  const blind = (op: FakeOp, extra: Partial<ConstructorParameters<typeof OAuthSession>[0]> = {}) =>
+    new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, ...extra })
+  const params = (request: { href: string }) => new URL(request.href).searchParams
+
+  it('adds login_hint and prompt to a built request, and refuses malformed ones', async () => {
+    const material = await createAuthorizationMaterial()
+    const base = { authorizationEndpoint: `${BASE}/authorize`, issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI }
+    const request = buildAuthorizationRequest({ ...base, loginHint: SUBJECT, prompt: ['select_account', 'consent', 'consent'] }, material)
+    expect(params(request).get('login_hint')).toBe(SUBJECT)
+    expect(params(request).get('prompt')).toBe('select_account consent')
+    expect(request.loginHint).toBe(SUBJECT)
+    expect(request.prompt).toEqual(['select_account', 'consent'])
+    const plain = buildAuthorizationRequest({ ...base, prompt: [] }, material)
+    expect(params(plain).has('prompt')).toBe(false)
+    expect(params(plain).has('login_hint')).toBe(false)
+    for (const loginHint of ['', 'two words', 'x'.repeat(601)]) {
+      expect(() => buildAuthorizationRequest({ ...base, loginHint }, material)).toThrow(OAuthError)
+    }
+    for (const prompt of [['login'], ['none', 'consent']] as never[]) {
+      expect(() => buildAuthorizationRequest({ ...base, prompt }, material)).toThrow(OAuthError)
+    }
+  })
+
+  it('remembers the persona and names it as the hint of the next start', async () => {
+    const op = new FakeOp()
+    const s = blind(op)
+    expect(params(await s.start()).has('login_hint')).toBe(false)
+    await connect(op, s)
+    const next = params(await s.start())
+    expect(next.get('login_hint')).toBe(SUBJECT)
+    expect(next.has('prompt')).toBe(false)
+    s.disconnect({ keepPersona: true })
+    expect(s.token()).toBeUndefined()
+    expect(params(await s.start()).get('login_hint')).toBe(SUBJECT)
+    s.disconnect()
+    expect(params(await s.start()).has('login_hint')).toBe(false)
+  })
+
+  it('keeps the remembered persona across pages and after the token expired', async () => {
+    const op = new FakeOp()
+    const items = new Map<string, string>()
+    const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+    let time = 1_000
+    await connect(op, blind(op, { store, now: () => time }))
+    time += 3_600_001
+    const later = blind(op, { store, now: () => time })
+    expect(later.token()).toBeUndefined()
+    expect(params(await later.start()).get('login_hint')).toBe(SUBJECT)
+  })
+
+  it('drops a kept persona that is not a hint', async () => {
+    const op = new FakeOp()
+    for (const persona of [7, '', 'two words', 'x'.repeat(601)]) {
+      const items = new Map<string, string>()
+      const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+      await blind(op, { store }).start()
+      const [key] = [...items.keys()]
+      items.set(key!, JSON.stringify({ persona }))
+      expect(params(await blind(op, { store }).start()).has('login_hint')).toBe(false)
+    }
+  })
+
+  it('asks which persona on a switch, marking the current one, and shows consent on a review', async () => {
+    const op = new FakeOp()
+    const s = blind(op)
+    await connect(op, s)
+    const sw = params(await s.start({ persona: 'ask' }))
+    expect(sw.get('prompt')).toBe('select_account')
+    expect(sw.get('login_hint')).toBe(SUBJECT)
+    expect(params(await s.start({ review: true })).get('prompt')).toBe('consent')
+    expect(params(await s.start({ loginHint: WORK })).get('login_hint')).toBe(WORK)
+  })
+
+  it('asks every time and remembers nothing with persona: ask', async () => {
+    const op = new FakeOp()
+    const s = blind(op, { persona: 'ask' })
+    await connect(op, s)
+    const next = params(await s.start())
+    expect(next.get('prompt')).toBe('select_account')
+    expect(next.has('login_hint')).toBe(false)
+  })
+
+  it('sends no remembered hint and no prompt for a session with a resource', async () => {
+    const op = new FakeOp()
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: op.fetch, persona: 'ask' })
+    await connect(op, s)
+    const next = params(await s.start())
+    expect(next.has('login_hint')).toBe(false)
+    expect(next.has('prompt')).toBe(false)
+    expect(params(await s.start({ persona: 'ask' })).get('prompt')).toBe('select_account')
+  })
+
+  it('pushes the hint and the prompt with a pushed request', async () => {
+    const op = new FakeOp({ par: true })
+    const s = blind(op, { access: { datatypes: ['https://hypersona.org/shapehub/todo/1.2.0#Todo'], actions: ['read'] } })
+    await connect(op, s)
+    const request = await s.start({ persona: 'ask' })
+    expect(params(request).has('login_hint')).toBe(false)
+    const pushed = op.pushed.get(params(request).get('request_uri') ?? '')
+    expect(pushed?.get('login_hint')).toBe(SUBJECT)
+    expect(pushed?.get('prompt')).toBe('select_account')
+  })
+
+  it('fires persona-changed when a connection completes for another persona, and not before', async () => {
+    const first = new FakeOp()
+    const items = new Map<string, string>()
+    const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+    const changes: PersonaChangedDetail[] = []
+    const watch = (s: OAuthSession) => {
+      s.addEventListener(PERSONA_CHANGED_EVENT, event => changes.push((event as CustomEvent<PersonaChangedDetail>).detail))
+      return s
+    }
+    await connect(first, watch(blind(first, { store })))
+    await connect(first, watch(blind(first, { store })))
+    expect(changes).toEqual([])
+
+    const work = new FakeOp({ subject: WORK, idClaims: { name: 'Work' } })
+    const s = watch(blind(work, { store }))
+    await s.complete(work.authorize((await s.start({ persona: 'ask' })).href))
+    const connection = { subject: WORK, storage: `${BASE}/p/0b6f2c1e-5a3d-4f7e-9c21-8d4e6a1b2c3f/storage`, name: 'Work' }
+    expect(changes).toEqual([{ previous: SUBJECT, connection }])
+    expect(s.connection()).toEqual(connection)
+    expect(params(await s.start()).get('login_hint')).toBe(WORK)
   })
 })
 

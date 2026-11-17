@@ -21,6 +21,7 @@ type ConnectElement = HTMLElement & {
   variant: 'brand' | 'surface'
   disabled: boolean
   loading: boolean
+  persona: 'ask' | undefined
 }
 
 // Paths, not `new URL(..., import.meta.url)`: under a DOM environment Vite would treat those as asset imports.
@@ -180,6 +181,26 @@ describe('the Connect element', () => {
     assign.mockRestore()
   })
 
+  it('asks which persona when persona="ask" is set, and starts plainly without it', async () => {
+    const element = mount(`<${CONNECT_ELEMENT_TAG} persona="ask"></${CONNECT_ELEMENT_TAG}>`)
+    const start = vi.fn(async (_options?: { persona?: 'ask' }) => ({ href: 'https://hypersona.test/oauth/authorize' }))
+    element.session = { start }
+    element.navigate = vi.fn()
+    expect(element.persona).toBe('ask')
+    inner(element).click()
+    await flush()
+    expect(start).toHaveBeenLastCalledWith({ persona: 'ask' })
+
+    element.persona = undefined
+    expect(element.hasAttribute('persona')).toBe(false)
+    element.loading = false
+    inner(element).click()
+    await flush()
+    expect(start).toHaveBeenLastCalledWith()
+    element.setAttribute('persona', 'always')
+    expect(element.persona).toBeUndefined()
+  })
+
   it('can be defined under another tag', () => {
     defineConnectButton('my-connect')
     document.body.innerHTML = '<my-connect variant="surface"></my-connect>'
@@ -224,6 +245,15 @@ describe('a plain button with attachConnect', () => {
     expect(button.disabled).toBe(false)
     expect(button.hasAttribute('aria-busy')).toBe(false)
     expect(failed).toHaveBeenCalledOnce()
+  })
+
+  it('passes persona: ask on to the session', async () => {
+    const button = plain()
+    const start = vi.fn(async (_options?: { persona?: 'ask' }) => ({ href: 'https://hypersona.test/oauth/authorize' }))
+    attachConnect(button, { session: { start }, navigate: vi.fn(), persona: 'ask' })
+    button.click()
+    await flush()
+    expect(start).toHaveBeenCalledWith({ persona: 'ask' })
   })
 
   it('fires hypersona-connect without a session', () => {

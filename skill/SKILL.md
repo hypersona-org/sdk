@@ -108,6 +108,14 @@ const { storage, name } = session.connection()
 const personaId = decodeURIComponent(new URL(storage).pathname.match(/\/p\/([^/]+)\/storage$/)[1])
 ```
 
+The session remembers that persona and names it (`login_hint`) the next time `start` runs, so a person whose token expired comes back to the same persona. For a switch persona button call `session.start({ persona: 'ask' })`, or put `persona="ask"` on a second `<hypersona-connect>`. When the person picks another persona, the session fires `persona-changed`; drop what you kept from the old storage there:
+
+```js
+session.addEventListener('persona-changed', () => { /* clear lists and caches of the old persona */ })
+```
+
+Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (shared devices). `start({ review: true })` lets the person change what the app may do. `disconnect()` forgets the persona too; after a lost connection use `disconnect({ keepPersona: true })` so the person comes back to the same persona.
+
 `examples/connect.html` is a complete page.
 
 ## 5. Read and write a shape

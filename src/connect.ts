@@ -21,12 +21,14 @@ export type ConnectVariant = 'brand' | 'surface'
 
 /** What the button needs to start a connection. `OAuthSession` is one. */
 export interface ConnectStarter {
-  start(): Promise<{ href: string }>
+  start(options?: { persona?: 'ask' }): Promise<{ href: string }>
 }
 
 export interface ConnectOptions {
   /** Starts the connection. Without it, pressing the button only fires `hypersona-connect`. */
   session?: ConnectStarter
+  /** `ask` makes the press ask which persona (`start({ persona: 'ask' })`), for a switch persona button. */
+  persona?: 'ask'
   /** Sends the person to the authorization address. Default: `window.location.assign(href)`. */
   navigate?: (href: string) => void
 }
@@ -84,7 +86,7 @@ async function press(target: EventTarget, button: HTMLButtonElement, options: Co
   }
   busy(true)
   try {
-    const { href } = await session.start()
+    const { href } = await (options.persona === 'ask' ? session.start({ persona: 'ask' }) : session.start())
     const navigate = options.navigate ?? ((address: string) => window.location.assign(address))
     // The page is about to leave, so the button stays busy: a second press would start a second request.
     navigate(href)
@@ -103,6 +105,7 @@ ${CONNECT_BUTTON_CSS}`
 
 type ConnectElementClass = new () => HTMLElement & ConnectOptions & {
   variant: ConnectVariant
+  persona: 'ask' | undefined
   disabled: boolean
   loading: boolean
 }
@@ -113,7 +116,7 @@ type ConnectElementClass = new () => HTMLElement & ConnectOptions & {
  */
 function makeElementClass(): ConnectElementClass {
   return class HypersonaConnectElement extends HTMLElement implements ConnectOptions {
-    static readonly observedAttributes = ['variant', 'disabled', 'loading']
+    static readonly observedAttributes = ['variant', 'disabled', 'loading', 'persona']
 
     session?: ConnectStarter
     navigate?: (href: string) => void
@@ -148,6 +151,16 @@ function makeElementClass(): ConnectElementClass {
 
     set variant(value: ConnectVariant) {
       this.setAttribute('variant', value)
+    }
+
+    /** `ask` when the `persona="ask"` attribute is set: the press asks which persona. */
+    get persona(): 'ask' | undefined {
+      return this.getAttribute('persona') === 'ask' ? 'ask' : undefined
+    }
+
+    set persona(value: 'ask' | undefined) {
+      if (value === 'ask') this.setAttribute('persona', 'ask')
+      else this.removeAttribute('persona')
     }
 
     get disabled(): boolean {

@@ -2,6 +2,8 @@ const PKCE_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/u
 const AS_WELL_KNOWN = ['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration'] as const
 const PRM_WELL_KNOWN = '/.well-known/oauth-protected-resource'
 const MAX_NAME_LENGTH = 200
+/** The server keeps a `login_hint` of at most this many characters. */
+const MAX_LOGIN_HINT_LENGTH = 600
 const DEFAULT_TIMEOUT_MS = 10_000
 const OAUTH_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/u
 /** Type of the service in a persona's identifier document that names the persona's storage. */
@@ -56,7 +58,18 @@ export interface AuthorizationRequest {
   href: string
   scope?: string
   nonce?: string
+  /** The persona the request names (OIDC `login_hint`), when it names one. */
+  loginHint?: string
+  /** The OIDC `prompt` values the request sends, when it sends any. */
+  prompt?: Prompt[]
 }
+
+/**
+ * What the request asks the server to show. `select_account` always asks which persona, for a switch persona button.
+ * `consent` always shows the consent screen, so the person can review what the app may do. `none` shows nothing:
+ * the answer is a code or `login_required`, `consent_required` or `account_selection_required`.
+ */
+export type Prompt = 'none' | 'consent' | 'select_account'
 
 export interface ProtectedResourceMetadata {
   resource: string
@@ -159,6 +172,9 @@ export function buildAuthorizationRequest(
     scope?: string
     /** Required when `scope` contains `openid`. Ignored otherwise. */
     nonce?: string
+    /** A persona the app wants, as the `sub` of an earlier ID token. The server uses it only for the signed-in person's own persona. */
+    loginHint?: string
+    prompt?: Prompt[]
   },
   material: PkceMaterial,
 ): AuthorizationRequest {
@@ -186,6 +202,10 @@ export function buildAuthorizationRequest(
   } else if (input.scope !== undefined && input.scope.trim() !== '') {
     url.searchParams.set('scope', input.scope)
   }
+  const loginHint = checkedLoginHint(input.loginHint)
+  if (loginHint !== undefined) url.searchParams.set('login_hint', loginHint)
+  const prompt = checkedPrompt(input.prompt)
+  if (prompt !== undefined) url.searchParams.set('prompt', prompt.join(' '))
   return {
     authorizationEndpoint: input.authorizationEndpoint,
     issuer: input.issuer,
@@ -200,7 +220,29 @@ export function buildAuthorizationRequest(
     href: url.toString(),
     ...(openid ? { scope: input.scope, nonce: input.nonce } : {}),
     ...(!openid && input.scope !== undefined && input.scope.trim() !== '' ? { scope: input.scope } : {}),
+    ...(loginHint === undefined ? {} : { loginHint }),
+    ...(prompt === undefined ? {} : { prompt }),
   }
+}
+
+function checkedLoginHint(value: string | undefined): string | undefined {
+  if (value === undefined) return undefined
+  if (value === '' || value.length > MAX_LOGIN_HINT_LENGTH || /\s/u.test(value)) {
+    throw new OAuthError('invalid_request', 'The login hint is malformed')
+  }
+  return value
+}
+
+function checkedPrompt(values: Prompt[] | undefined): Prompt[] | undefined {
+  if (values === undefined || values.length === 0) return undefined
+  const unique = [...new Set(values)]
+  if (unique.some(value => value !== 'none' && value !== 'consent' && value !== 'select_account')) {
+    throw new OAuthError('invalid_request', 'The prompt value is not supported')
+  }
+  if (unique.includes('none') && unique.length > 1) {
+    throw new OAuthError('invalid_request', 'prompt=none cannot be combined with another value')
+  }
+  return unique
 }
 
 /** Checks the `nonce` claim of an ID token. Used only after this client requested `openid`. */
@@ -410,6 +452,39 @@ export interface SessionOptions {
    * store can use the connection. Leave it out to keep everything in memory only.
    */
   store?: SessionStore
+  /**
+   * Which persona a new connection starts with, for a session that names no resource. `remember` (the default) keeps
+   * the persona of the last connection with the session record and names it as the `login_hint` of the next `start`:
+   * after a token expires the person comes back to the same persona, with no question when it still allows the app.
+   * `ask` keeps no persona and makes every `start` ask which one, for shared devices or apps where people switch often.
+   */
+  persona?: PersonaMode
+}
+
+/** See `SessionOptions.persona`. */
+export type PersonaMode = 'remember' | 'ask'
+
+/** What one `start` asks for, on top of the session's options. */
+export interface StartOptions {
+  /** Metadata URL from a 401 challenge (`resource_metadata`), for a session with a resource. */
+  resourceMetadata?: string
+  /** `ask` asks which persona this time (`prompt=select_account`): a switch persona button. The persona now in use is marked, not preselected. */
+  persona?: 'ask'
+  /** A persona the app knows, as the `sub` of an earlier ID token. It replaces the remembered one for this start. */
+  loginHint?: string
+  /** True shows the consent screen even when the app is already allowed (`prompt=consent`), so the person can change what it may do. */
+  review?: boolean
+}
+
+/** Fired on an `OAuthSession` when a connection completes for another persona than the one before. */
+export const PERSONA_CHANGED_EVENT = 'persona-changed'
+
+/** `detail` of `persona-changed`. The app clears what it kept from the previous persona's storage. */
+export interface PersonaChangedDetail {
+  /** The `sub` of the persona before. */
+  previous: string
+  /** The persona now in use. */
+  connection: Connection
 }
 
 /** The part of the Web Storage API a session uses. `sessionStorage` and `localStorage` fit. */
@@ -424,23 +499,32 @@ interface Kept {
   pending?: { material: PkceMaterial, nonce?: string }
   current?: Token
   found?: Connection
+  /** The `sub` of the last connection's persona, under `persona: 'remember'`. */
+  persona?: string
 }
 
 /**
  * One OAuth connection: discover, start (code + PKCE), complete (state check + token exchange),
  * hold the token in memory. Nothing is logged, and nothing is persisted unless the host passes a
  * `store`; the token is only reachable through `token()`, which the bearer wrapper reads.
+ * It fires `persona-changed` when a connection completes for another persona than the one before.
  */
-export class OAuthSession implements TokenSource {
+export class OAuthSession extends EventTarget implements TokenSource {
   private readonly options: SessionOptions
   private issuer?: IssuerMetadata
   private pending?: { material: PkceMaterial, nonce?: string }
   private current?: Token
   private found?: Connection
+  private remembered?: string
 
   constructor(options: SessionOptions) {
+    super()
     this.options = options
     this.restore()
+  }
+
+  private remembers(): boolean {
+    return this.options.resource === undefined && this.options.persona !== 'ask'
   }
 
   /** One record per issuer, client and resource, so two apps or two servers never read each other's. */
@@ -452,9 +536,9 @@ export class OAuthSession implements TokenSource {
   private keep(): void {
     const { store } = this.options
     if (store === undefined) return
-    const kept: Kept = { issuer: this.issuer, pending: this.pending, current: this.current, found: this.found }
+    const kept: Kept = { issuer: this.issuer, pending: this.pending, current: this.current, found: this.current === undefined ? undefined : this.found, persona: this.remembered }
     try {
-      if (kept.pending === undefined && kept.current === undefined) {
+      if (kept.pending === undefined && kept.current === undefined && kept.persona === undefined) {
         store.removeItem(this.key())
       } else {
         store.setItem(this.key(), JSON.stringify(kept))
@@ -482,9 +566,25 @@ export class OAuthSession implements TokenSource {
     this.pending = kept.pending
     this.current = kept.current
     this.found = kept.found
+    this.remembered = this.remembers() ? kept.persona : undefined
   }
 
-  async start(resourceMetadata?: string): Promise<AuthorizationRequest> {
+  /**
+   * Builds the authorization request to send the person to. A string argument is the `resource_metadata` URL, as
+   * before. Without a resource the request names the remembered persona as `login_hint`, unless `options.loginHint`
+   * names another or the session asks every time.
+   */
+  async start(options: StartOptions | string = {}): Promise<AuthorizationRequest> {
+    const asked = typeof options === 'string' ? { resourceMetadata: options } : options
+    const { resourceMetadata } = asked
+    const loginHint = asked.loginHint ?? this.remembered
+    const prompt: Prompt[] = []
+    if (asked.persona === 'ask' || (this.options.resource === undefined && this.options.persona === 'ask')) prompt.push('select_account')
+    if (asked.review === true) prompt.push('consent')
+    return this.begin(resourceMetadata, loginHint, prompt)
+  }
+
+  private async begin(resourceMetadata: string | undefined, loginHint: string | undefined, prompt: Prompt[]): Promise<AuthorizationRequest> {
     const { options } = this
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
@@ -502,6 +602,8 @@ export class OAuthSession implements TokenSource {
         redirectUri: options.redirectUri,
         resource: options.resource,
         ...(nonce === undefined ? {} : { scope: 'openid', nonce }),
+        ...(loginHint === undefined ? {} : { loginHint }),
+        ...(prompt.length === 0 ? {} : { prompt }),
       },
       material,
     )
@@ -518,6 +620,7 @@ export class OAuthSession implements TokenSource {
     if (pending === undefined || issuer === undefined) {
       throw new OAuthError('no_pending_authorization', 'No authorization is in progress')
     }
+    const previous = this.remembered ?? this.found?.subject
     // A state is single use: it is spent once the callback proves it, whatever follows.
     const code = parseCallback(callbackUrl, pending.material.state, {
       issuer: issuer.issuer,
@@ -546,7 +649,12 @@ export class OAuthSession implements TokenSource {
       this.found = token.name === undefined ? found : { ...found, name: token.name }
     }
     this.current = token
+    const now = this.found?.subject
+    if (this.remembers() && now !== undefined) this.remembered = now
     this.keep()
+    if (previous !== undefined && now !== undefined && previous !== now && this.found !== undefined) {
+      this.dispatchEvent(new CustomEvent<PersonaChangedDetail>(PERSONA_CHANGED_EVENT, { detail: { previous, connection: this.found } }))
+    }
   }
 
   /** The persona and storage the person connected, for a session that named no resource. */
@@ -565,10 +673,15 @@ export class OAuthSession implements TokenSource {
     return current.accessToken
   }
 
-  disconnect(): void {
+  /**
+   * Signs the app out: drops the token, a pending request and the remembered persona. With `keepPersona`, the
+   * remembered persona stays, for an app that lost its access and connects again to the same persona.
+   */
+  disconnect(options: { keepPersona?: boolean } = {}): void {
     this.current = undefined
     this.pending = undefined
     this.found = undefined
+    if (options.keepPersona !== true) this.remembered = undefined
     this.keep()
   }
 }
@@ -818,6 +931,9 @@ function keptRecord(raw: unknown): Kept {
     if (text(found.subject) && text(found.storage)) {
       kept.found = { subject: found.subject, storage: found.storage, ...(text(found.name) ? { name: found.name } : {}) }
     }
+  }
+  if (text(record.persona) && record.persona.length <= MAX_LOGIN_HINT_LENGTH && !/\s/u.test(record.persona)) {
+    kept.persona = record.persona
   }
   return kept
 }
