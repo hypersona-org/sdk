@@ -66,7 +66,37 @@ export interface ListingPage {
 export interface Storage {
   root: string
   search?: string
+  /** The notification service, when it offers `EventStreamSubscription`. */
+  notifications?: string
 }
+
+/** An `EventStreamSubscription`: its address, the topics it covers, and when the server removes it. */
+export interface Subscription {
+  url: string
+  topic: string[]
+  expires?: string
+}
+
+/** One event of a stream: an LWS notification. */
+export interface StorageNotification {
+  /** The activity id. The same event can come twice; this is the key to tell. */
+  id: string
+  /** `Create`, `Update` or `Delete`. */
+  type: string[]
+  /** The resource that was created, changed or deleted. */
+  object: string
+  /** The container a create went into, or a delete left. */
+  container?: string
+  published?: string
+}
+
+export interface ListenOptions {
+  signal?: AbortSignal
+  /** Called once the server has accepted the stream, before any event. */
+  onOpen?: () => void
+}
+
+const EVENT_STREAM = 'EventStreamSubscription'
 
 export interface Fetched {
   text: string
@@ -103,13 +133,73 @@ export class Lws {
 
   async storage(base: string, persona: string): Promise<Storage> {
     const response = await this.request(`${base}/p/${encodeURIComponent(persona)}/storage`)
-    const description = await response.json() as { service?: { type?: unknown, '@type'?: unknown, serviceEndpoint?: unknown }[] }
-    const endpoint = (type: string) => serviceEndpoint(description.service?.find(service => serviceType(service) === type))
-    const root = endpoint('StorageRoot')
+    const description = await response.json() as { service?: Service[] }
+    const service = (type: string) => description.service?.find(listed => serviceType(listed) === type)
+    const root = serviceEndpoint(service('StorageRoot'))
     if (!root) {
       throw new LwsError({ status: response.status, detail: 'The storage description names no StorageRoot' })
     }
-    return { root, search: endpoint('TypeSearchService') }
+    const notifying = service('NotificationService')
+    const streams = types(notifying?.subscriptionType).some(type => type === EVENT_STREAM || type.endsWith(`#${EVENT_STREAM}`))
+    const notifications = streams ? serviceEndpoint(notifying) : undefined
+    return { root, search: serviceEndpoint(service('TypeSearchService')), ...(notifications ? { notifications } : {}) }
+  }
+
+  /** Subscribes to what happens in `topic`: containers cover everything below them. Read the events with `listen`. */
+  async subscribe(endpoint: string, topic: string[], options: { expires?: string } = {}): Promise<Subscription> {
+    const response = await this.request(endpoint, {
+      method: 'POST',
+      headers: { 'Accept': 'application/lws+json', 'Content-Type': 'application/lws+json' },
+      body: JSON.stringify({ type: EVENT_STREAM, topic, ...(options.expires === undefined ? {} : { expires: options.expires }) }),
+    })
+    const body = await response.json().catch(() => ({})) as { subscription?: unknown, topic?: unknown, expires?: unknown }
+    const url = text(body.subscription) ?? location(response)
+    const expires = text(body.expires)
+    return { url, topic: types(body.topic ?? topic), ...(expires ? { expires } : {}) }
+  }
+
+  /** Removes a subscription and ends its open streams. */
+  async unsubscribe(subscription: string): Promise<void> {
+    await this.request(subscription, { method: 'DELETE' }, [404])
+  }
+
+  /**
+   * Reads a subscription's events as they happen. Resolves when the server ends the stream (it does after an hour) or
+   * `signal` aborts it, and rejects with `LwsError` when the server refuses it. Nothing missed while no stream was open
+   * is sent again: read what you hold again after opening.
+   */
+  async listen(subscription: string, onEvent: (event: StorageNotification) => void, options: ListenOptions = {}): Promise<void> {
+    let response: Response
+    try {
+      response = await this.request(subscription, { headers: { Accept: 'text/event-stream' }, ...(options.signal ? { signal: options.signal } : {}) })
+    }
+    catch (error) {
+      if (options.signal?.aborted) return
+      throw error
+    }
+    if (!response.body) return
+    options.onOpen?.()
+    const reader = response.body.pipeThrough(new TextDecoderStream()).getReader()
+    const events = new EventStreamParser(data => {
+      const event = notification(data)
+      if (event) onEvent(event)
+    })
+    const stop = () => void reader.cancel().catch(() => undefined)
+    options.signal?.addEventListener('abort', stop)
+    try {
+      for (;;) {
+        const { done, value } = await reader.read()
+        if (done) return
+        events.push(value)
+      }
+    }
+    catch (error) {
+      if (options.signal?.aborted) return
+      throw error
+    }
+    finally {
+      options.signal?.removeEventListener('abort', stop)
+    }
   }
 
   async list(container: string): Promise<ListingPage[]> {
@@ -207,6 +297,81 @@ export class Lws {
     }
     return response
   }
+}
+
+interface Service {
+  'type'?: unknown
+  '@type'?: unknown
+  'serviceEndpoint'?: unknown
+  'subscriptionType'?: unknown
+}
+
+/**
+ * The `text/event-stream` format of the HTML standard (section 9.2.6), cut to what a notification stream uses: `data`
+ * lines joined by line feeds and sent at a blank line. Comments, `id`, `event` and `retry` are read and dropped.
+ */
+class EventStreamParser {
+  private buffer = ''
+  private data: string[] = []
+  private afterCarriageReturn = false
+  private readonly dispatch: (data: string) => void
+
+  constructor(dispatch: (data: string) => void) {
+    this.dispatch = dispatch
+  }
+
+  push(chunk: string): void {
+    // A CRLF split over two chunks is one line end, not two.
+    const input = this.afterCarriageReturn && chunk.startsWith('\n') ? chunk.slice(1) : chunk
+    this.afterCarriageReturn = input.endsWith('\r')
+    const lines = (this.buffer + input).split(/\r\n|\r|\n/u)
+    // The last piece has no line end yet.
+    this.buffer = lines.pop() ?? ''
+    lines.forEach(line => this.line(line))
+  }
+
+  private line(line: string): void {
+    if (line === '') {
+      if (this.data.length > 0) this.dispatch(this.data.join('\n'))
+      this.data = []
+      return
+    }
+    if (line.startsWith(':')) return
+    const colon = line.indexOf(':')
+    if (colon < 0) {
+      // A field name alone has an empty value.
+      if (line === 'data') this.data.push('')
+      return
+    }
+    if (line.slice(0, colon) !== 'data') return
+    const value = line.slice(colon + 1)
+    this.data.push(value.startsWith(' ') ? value.slice(1) : value)
+  }
+}
+
+function notification(data: string): StorageNotification | undefined {
+  let body: { activity?: { id?: unknown, type?: unknown, object?: unknown, target?: unknown, origin?: unknown, published?: unknown } }
+  try {
+    body = JSON.parse(data) as typeof body
+  }
+  catch {
+    return undefined
+  }
+  const activity = body?.activity
+  const id = text(activity?.id)
+  const object = reference(activity?.object)
+  if (!id || !object) return undefined
+  const container = reference(activity?.target) ?? reference(activity?.origin)
+  const published = text(activity?.published)
+  return { id, type: types(activity?.type), object, ...(container ? { container } : {}), ...(published ? { published } : {}) }
+}
+
+/** An IRI given as a string or as a node with `id`. */
+function reference(value: unknown): string | undefined {
+  if (typeof value === 'string') return text(value)
+  if (value === null || typeof value !== 'object') return undefined
+  const node = value as { 'id'?: unknown, '@id'?: unknown }
+  return text(node.id ?? node['@id'])
 }
 
 function serviceType(service: { type?: unknown, '@type'?: unknown } | undefined): string | undefined {

@@ -6,7 +6,7 @@ import { openSync } from '../src/sync.js'
 import type { DeviceStore, Synced, SyncOptions } from '../src/sync.js'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
-import { BASE, FakeHypersona, PERSONA } from './fake-hypersona.js'
+import { BASE, FakeHypersona, NOTIFICATIONS, PERSONA } from './fake-hypersona.js'
 
 // Every test here runs against test/fake-hypersona.ts: a fixture with no authentication, OAuth, tokens or consent.
 // Nothing below is evidence about real authorization.
@@ -517,5 +517,177 @@ describe('offline-first sync (fixture server)', () => {
     await new Promise(resolve => setTimeout(resolve, 100))
     expect(reopened.pending()).toBe(0)
     expect(stored().some(([, r]) => r.body.includes('Call the vet'))).toBe(false)
+  })
+})
+
+describe('live updates over the event stream (fixture server)', () => {
+  beforeEach(() => {
+    fake = new FakeHypersona({ notifications: true })
+    client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+  })
+
+  const subscribes = () => fake.requests.filter(request => request.method === 'POST' && request.url === NOTIFICATIONS)
+
+  async function storedHere(synced: Synced<Todo>): Promise<string> {
+    const row = synced.insert(milk)
+    await synced.flush()
+    // Let the reads the write set off finish, so only the stream can tell of what happens next.
+    await until(() => names(synced).includes('Buy milk'), 'the row read back')
+    await new Promise(resolve => setTimeout(resolve, 150))
+    return synced.rows.get(row.key)!.resource!
+  }
+
+  it('shows a change made elsewhere when the stream tells of it, without polling', async () => {
+    const synced = sync()
+    await synced.ready
+    await until(() => synced.live, 'the stream to open')
+    const resource = await storedHere(synced)
+    expect(subscribes()).toHaveLength(1)
+    // The storage description read to find the home names the notification service too.
+    expect(fake.requests.filter(request => request.url.endsWith('/storage'))).toHaveLength(1)
+    // The type search finds rows anywhere in the storage, so the whole storage is heard.
+    expect(JSON.parse(subscribes()[0]!.body!)).toEqual({ type: 'EventStreamSubscription', topic: [fake.root] })
+
+    const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+    fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
+    fake.emit('Update', resource)
+    await until(() => names(synced).includes('Buy oat milk'), 'the change made elsewhere')
+  })
+
+  it('opens the stream again when it ends, and reads what changed while it was closed', async () => {
+    const synced = sync()
+    await synced.ready
+    await until(() => synced.live, 'the stream to open')
+    const resource = await storedHere(synced)
+
+    fake.endStreams()
+    await until(() => !synced.live, 'the stream to end')
+    const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+    fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
+    await until(() => synced.live && names(synced).includes('Buy oat milk'), 'the stream to open again and read')
+    expect(subscribes()).toHaveLength(1)
+  })
+
+  it('opens the subscription it made before, and makes one anew when the server has forgotten it', async () => {
+    const first = sync()
+    await first.ready
+    await until(() => first.live, 'the first stream')
+    first.close()
+
+    const second = sync()
+    await second.ready
+    await until(() => second.live, 'the second stream')
+    expect(subscribes()).toHaveLength(1)
+    second.close()
+
+    fake.subscriptions.clear()
+    const third = sync()
+    await third.ready
+    await until(() => third.live, 'a stream on a new subscription')
+    expect(subscribes()).toHaveLength(2)
+  })
+
+  it('subscribes anew when the stream is refused as another subscriber\'s', async () => {
+    fake.streamStatus = 406
+    const synced = sync()
+    await synced.ready
+    await until(() => fake.requests.some(request => request.url.startsWith(`${NOTIFICATIONS}/`)), 'the first stream request')
+    fake.streamStatus = undefined
+    await until(() => synced.live, 'a stream on a new subscription')
+    expect(subscribes()).toHaveLength(2)
+  })
+
+  it('makes a new subscription when the one it holds ends soon', async () => {
+    fake.subscriptionLifetime = 60_000
+    const first = sync()
+    await first.ready
+    await until(() => first.live, 'the first stream')
+    first.close()
+
+    const second = sync()
+    await second.ready
+    await until(() => second.live, 'the second stream')
+    expect(subscribes()).toHaveLength(2)
+  })
+
+  it('checks every refreshEvery instead when the server refuses a subscription', async () => {
+    fake.subscribeStatus = 422
+    const synced = sync({ refreshEvery: 50 })
+    await synced.ready
+    await until(() => subscribes().length === 1, 'the subscription request')
+    const resource = await storedHere(synced)
+    const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+    fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
+    await until(() => names(synced).includes('Buy oat milk'), 'the next check')
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(synced.live).toBe(false)
+    expect(subscribes()).toHaveLength(1)
+  })
+
+  it('reads the storage description for a home remembered without its addresses', async () => {
+    const kept = new Map<string, string>()
+    const remember = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) }
+    const first = sync({ remember })
+    await first.ready
+    await until(() => first.live, 'the first stream')
+    first.close()
+    const [key, value] = [...kept.entries()][0]!
+    const { root: _root, notifications: _notifications, ...older } = JSON.parse(value) as Record<string, unknown>
+    kept.set(key, JSON.stringify(older))
+    await device.delete(`hypersona ${JSON.stringify([BASE, PERSONA, todoShape.iri, 'Todos'])} live`)
+    const before = fake.requests.filter(request => request.url.endsWith('/storage')).length
+
+    const second = sync({ remember })
+    await second.ready
+    await until(() => second.live, 'the second stream')
+    expect(fake.requests.filter(request => request.url.endsWith('/storage')).length - before).toBe(1)
+    expect(JSON.parse(subscribes()[1]!.body!)).toEqual({ type: 'EventStreamSubscription', topic: [fake.root] })
+  })
+
+  it('hears only the home container when there is no type search', async () => {
+    fake = new FakeHypersona({ notifications: true, search: false })
+    client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+    const synced = sync()
+    await synced.ready
+    await until(() => synced.live, 'the stream to open')
+    const home = [...fake.resources.entries()].find(([, r]) => r.kind === 'container' && r.parent === fake.root)![0]
+    expect(JSON.parse(subscribes()[0]!.body!)).toEqual({ type: 'EventStreamSubscription', topic: [home] })
+  })
+
+  it('does not ask for a stream on a server that offers none, or when live is off', async () => {
+    fake = new FakeHypersona()
+    client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+    const synced = sync()
+    await synced.ready
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(synced.live).toBe(false)
+    synced.close()
+
+    fake = new FakeHypersona({ notifications: true })
+    client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+    const quiet = sync({ live: false })
+    await quiet.ready
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(quiet.live).toBe(false)
+    expect(subscribes()).toHaveLength(0)
+  })
+
+  it('removes its subscription on disconnect', async () => {
+    const synced = sync()
+    await synced.ready
+    await until(() => synced.live, 'the stream to open')
+    await synced.disconnect()
+    expect(fake.subscriptions.size).toBe(0)
+    expect(fake.open).toBe(0)
+    expect(await device.get(`hypersona ${JSON.stringify([BASE, PERSONA, todoShape.iri, 'Todos'])} live`)).toBeNull()
+  })
+
+  it('stops the stream on close', async () => {
+    const synced = sync()
+    await synced.ready
+    await until(() => synced.live, 'the stream to open')
+    synced.close()
+    await until(() => fake.open === 0, 'the stream to close')
+    expect(fake.subscriptions.size).toBe(1)
   })
 })

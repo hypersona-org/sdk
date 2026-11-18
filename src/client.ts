@@ -80,6 +80,10 @@ export interface Collection<T> {
    * since a search is not limited to one container.
    */
   readonly search?: string
+  /** The persona's storage root, when `shape()` read or remembered it. */
+  readonly root?: string
+  /** The notification service that offers event streams, when the storage description names one. */
+  readonly notifications?: string
   /**
    * The same shape in another container, for an app that keeps a shape in more than one place (a
    * to-do app with several lists). `create` writes there, and `list` reads that container's members
@@ -202,7 +206,13 @@ export function createClient(options: ClientOptions): Client {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
       const container = await findOrCreateContainer(lws, storage.root, title, loadContext)
-      const found: Found = { context: published.context, container, search: storage.search }
+      const found: Found = {
+        context: published.context,
+        container,
+        root: storage.root,
+        ...(storage.search === undefined ? {} : { search: storage.search }),
+        ...(storage.notifications === undefined ? {} : { notifications: storage.notifications }),
+      }
       try {
         memory?.setItem(key, JSON.stringify(found))
       }
@@ -219,6 +229,9 @@ interface Found {
   context: string
   container: string
   search?: string
+  /** Kept since 0.1.0 with the two below; an entry kept before has neither. */
+  root?: string
+  notifications?: string
 }
 
 interface Wiring extends Found {
@@ -252,11 +265,17 @@ function recall(memory: Remembered | undefined, key: string, base: string): Foun
   if (!text) return undefined
   try {
     const value = JSON.parse(text) as Partial<Found>
+    const optional = (address: unknown) => address === undefined || (typeof address === 'string' && under(base, address))
     if (typeof value.context === 'string' && typeof value.container === 'string'
-      && (value.search === undefined || typeof value.search === 'string')
       && under(base, value.context, true) && under(base, value.container)
-      && (value.search === undefined || under(base, value.search))) {
-      return { context: value.context, container: value.container, search: value.search }
+      && optional(value.search) && optional(value.root) && optional(value.notifications)) {
+      return {
+        context: value.context,
+        container: value.container,
+        ...(value.search === undefined ? {} : { search: value.search }),
+        ...(value.root === undefined ? {} : { root: value.root }),
+        ...(value.notifications === undefined ? {} : { notifications: value.notifications }),
+      }
     }
   }
   catch {
@@ -312,6 +331,8 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
   return {
     container: wiring.container,
     ...(wiring.search === undefined ? {} : { search: wiring.search }),
+    ...(wiring.root === undefined ? {} : { root: wiring.root }),
+    ...(wiring.notifications === undefined ? {} : { notifications: wiring.notifications }),
     in(container) {
       return collection(lws, binding, { ...wiring, container, search: undefined })
     },

@@ -15,6 +15,7 @@ export const CONTEXT = `${BASE}/shapes/todo/1.0.0/Todo.context.jsonld`
 const SCHEMA = `${BASE}/shapes/todo/1.0.0/Todo.schema.json`
 const SEARCH = `${BASE}/p/${PERSONA}/types/search`
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
+export const NOTIFICATIONS = `${BASE}/p/${PERSONA}/notifications`
 
 interface Stored {
   kind: 'container' | 'data' | 'metadata'
@@ -29,6 +30,13 @@ interface Stored {
 export interface FakeOptions {
   search?: boolean
   pageSize?: number
+  /** Lists a notification service that offers EventStreamSubscription. */
+  notifications?: boolean
+}
+
+interface FakeSubscription {
+  topic: string[]
+  expires: string
 }
 
 export interface Request {
@@ -60,9 +68,19 @@ export class FakeHypersona {
   private next = 0
   private clock = 0
   private readonly options: Required<FakeOptions>
+  /** Subscription URL to the subscription. */
+  readonly subscriptions = new Map<string, FakeSubscription>()
+  /** Status for a subscription POST. 201 makes one. */
+  subscribeStatus = 201
+  /** Status for opening a stream, other than 200. */
+  streamStatus: number | undefined
+  /** How long a new subscription lasts. */
+  subscriptionLifetime = 24 * 60 * 60_000
+  private readonly streams = new Map<ReadableStreamDefaultController<Uint8Array>, string>()
+  private activities = 0
 
   constructor(options: FakeOptions = {}) {
-    this.options = { search: true, pageSize: 100, ...options }
+    this.options = { search: true, pageSize: 100, notifications: false, ...options }
     this.root = this.add({ kind: 'container', body: '', mediaType: '' })
   }
 
@@ -88,6 +106,28 @@ export class FakeHypersona {
     return [...this.resources.entries()]
       .filter(([iri, r]) => r.kind === 'data' && r.conformsTo.includes(SHAPE) && !this.unindexed.has(iri))
       .map(([iri]) => iri)
+  }
+
+  /** Open event streams. */
+  get open(): number {
+    return this.streams.size
+  }
+
+  /** Sends one activity to every open stream, as LWS notifications are, here split over two chunks. */
+  emit(type: 'Create' | 'Update' | 'Delete', object: string): void {
+    const data = JSON.stringify({ type: 'Notification', activity: { id: `urn:uuid:activity-${++this.activities}`, type: [type], object: { id: object, type: ['DataResource'] }, published: new Date().toISOString() } })
+    const frame = `: keep-alive\r\nid: ${this.activities}\r\ndata: ${data}\r\n\r\n`
+    const encoder = new TextEncoder()
+    for (const controller of this.streams.keys()) {
+      controller.enqueue(encoder.encode(frame.slice(0, 20)))
+      controller.enqueue(encoder.encode(frame.slice(20)))
+    }
+  }
+
+  /** Ends every open stream, as the server does after an hour. */
+  endStreams(): void {
+    for (const controller of this.streams.keys()) controller.close()
+    this.streams.clear()
   }
 
   members(container: string): string[] {
@@ -119,7 +159,17 @@ export class FakeHypersona {
       return json(this.schema)
     }
     if (url === `${BASE}/p/${PERSONA}/storage`) {
-      return json({ service: [{ type: 'StorageRoot', serviceEndpoint: this.root }, ...(this.options.search ? [{ type: 'TypeSearchService', serviceEndpoint: SEARCH }] : [])] })
+      return json({ service: [
+        { type: 'StorageRoot', serviceEndpoint: this.root },
+        ...(this.options.search ? [{ type: 'TypeSearchService', serviceEndpoint: SEARCH }] : []),
+        ...(this.options.notifications ? [{ type: 'NotificationService', serviceEndpoint: NOTIFICATIONS, subscriptionType: ['EventStreamSubscription', 'WebhookSubscription'] }] : []),
+      ] })
+    }
+    if (this.options.notifications && url === NOTIFICATIONS && method === 'POST') {
+      return this.subscribe(request)
+    }
+    if (this.options.notifications && url.startsWith(`${NOTIFICATIONS}/`)) {
+      return this.subscription(request)
     }
     if (url.split('?')[0] === SEARCH) {
       return this.search(request)
@@ -161,6 +211,54 @@ export class FakeHypersona {
       default:
         return problem(405)
     }
+  }
+
+  private subscribe(request: Request): Response {
+    if (this.subscribeStatus !== 201) {
+      return problem(this.subscribeStatus)
+    }
+    const body = JSON.parse(request.body ?? '{}') as { type?: string, topic?: string[] }
+    if (body.type !== 'EventStreamSubscription' || !body.topic?.every(topic => this.resources.has(topic))) {
+      return problem(422)
+    }
+    const url = `${NOTIFICATIONS}/${this.subscriptions.size + 1}`
+    const expires = new Date(Date.now() + this.subscriptionLifetime).toISOString()
+    this.subscriptions.set(url, { topic: body.topic, expires })
+    return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: url, topic: body.topic, expires }), { status: 201, headers: { 'Content-Type': 'application/lws+json', 'Location': url } })
+  }
+
+  private subscription(request: Request): Response {
+    const { method, url, headers } = request
+    if (!this.subscriptions.has(url)) {
+      return problem(404)
+    }
+    if (method === 'DELETE') {
+      this.subscriptions.delete(url)
+      for (const [controller, of] of this.streams) {
+        if (of === url) {
+          controller.close()
+          this.streams.delete(controller)
+        }
+      }
+      return new Response(null, { status: 204 })
+    }
+    if (method !== 'GET' || headers.get('Accept') !== 'text/event-stream') {
+      return problem(405)
+    }
+    if (this.streamStatus !== undefined) {
+      return problem(this.streamStatus)
+    }
+    let opened: ReadableStreamDefaultController<Uint8Array> | undefined
+    const body = new ReadableStream<Uint8Array>({
+      start: (controller) => {
+        opened = controller
+        this.streams.set(controller, url)
+      },
+      cancel: () => {
+        if (opened) this.streams.delete(opened)
+      },
+    })
+    return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
   }
 
   private search(request: Request): Response {

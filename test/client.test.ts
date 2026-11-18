@@ -298,7 +298,7 @@ describe('remembering what shape() found (fixture server)', () => {
     await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Errands', remember })
     expect(remember.kept.size).toBe(2)
     for (const value of remember.kept.values()) {
-      expect(Object.keys(JSON.parse(value)).sort()).toEqual(['container', 'context', 'search'])
+      expect(Object.keys(JSON.parse(value)).sort()).toEqual(['container', 'context', 'root', 'search'])
     }
   })
 
@@ -324,6 +324,8 @@ describe('remembering what shape() found (fixture server)', () => {
       { context: 'https://elsewhere.example/c.jsonld', container: todos.container },
       { context: `${BASE}/shapes/c.jsonld`, container: 'https://elsewhere.example/r/1/' },
       { context: `${BASE}/shapes/c.jsonld`, container: todos.container, search: 'https://elsewhere.example/search' },
+      { context: `${BASE}/shapes/c.jsonld`, container: todos.container, root: 'https://elsewhere.example/r/' },
+      { context: `${BASE}/shapes/c.jsonld`, container: todos.container, notifications: 'https://elsewhere.example/n' },
     ]) {
       remember.kept.set(key!, JSON.stringify(elsewhere))
       const relooked = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })

@@ -112,3 +112,107 @@ describe('denial codes', () => {
     expect(error.message).toBe('Body sentence')
   })
 })
+
+describe('notifications', () => {
+  const encoder = new TextEncoder()
+
+  function streaming(chunks: string[], status = 200): { fetch: typeof fetch, requests: { url: string, init: RequestInit }[] } {
+    const requests: { url: string, init: RequestInit }[] = []
+    return {
+      requests,
+      fetch: async (input, init = {}) => {
+        requests.push({ url: String(input), init })
+        if (status !== 200) {
+          return new Response(JSON.stringify({ status, title: 'No' }), { status, headers: { 'Content-Type': 'application/problem+json' } })
+        }
+        const body = new ReadableStream<Uint8Array>({
+          start(controller) {
+            chunks.forEach(chunk => controller.enqueue(encoder.encode(chunk)))
+            controller.close()
+          },
+        })
+        return new Response(body, { headers: { 'Content-Type': 'text/event-stream' } })
+      },
+    }
+  }
+
+  const event = (id: string, object: unknown, extra: Record<string, unknown> = {}) =>
+    JSON.stringify({ type: 'Notification', activity: { id, type: ['Update'], object, ...extra } })
+
+  it('lists the notification service only when it offers event streams', async () => {
+    const offered = new Lws(responding({ service: [
+      { type: 'StorageRoot', serviceEndpoint: 'http://storage.example/root' },
+      { type: 'NotificationService', serviceEndpoint: 'http://storage.example/n', subscriptionType: ['EventStreamSubscription', 'WebhookSubscription'] },
+    ] }))
+    await expect(offered.storage('http://storage.example', 'ada')).resolves.toMatchObject({ notifications: 'http://storage.example/n' })
+
+    const webhooksOnly = new Lws(responding({ service: [
+      { type: 'StorageRoot', serviceEndpoint: 'http://storage.example/root' },
+      { type: 'NotificationService', serviceEndpoint: 'http://storage.example/n', subscriptionType: 'WebhookSubscription' },
+    ] }))
+    expect(await webhooksOnly.storage('http://storage.example', 'ada')).not.toHaveProperty('notifications')
+  })
+
+  it('subscribes with an EventStreamSubscription and reads the answer', async () => {
+    const requests: RequestInit[] = []
+    const lws = new Lws(async (_input, init = {}) => {
+      requests.push(init)
+      return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: 'http://s.example/n/1', topic: ['http://s.example/r/1'], expires: '2026-11-19T07:00:00Z' }), { status: 201, headers: { 'Content-Type': 'application/lws+json', 'Location': 'http://s.example/n/1' } })
+    })
+    await expect(lws.subscribe('http://s.example/n', ['http://s.example/r/1'])).resolves.toEqual({ url: 'http://s.example/n/1', topic: ['http://s.example/r/1'], expires: '2026-11-19T07:00:00Z' })
+    expect(requests[0]!.method).toBe('POST')
+    expect(new Headers(requests[0]!.headers).get('Content-Type')).toBe('application/lws+json')
+    expect(JSON.parse(requests[0]!.body as string)).toEqual({ type: 'EventStreamSubscription', topic: ['http://s.example/r/1'] })
+  })
+
+  it('treats a subscription already gone as removed', async () => {
+    const lws = new Lws(async () => new Response(null, { status: 404 }))
+    await expect(lws.unsubscribe('http://s.example/n/1')).resolves.toBeUndefined()
+  })
+
+  it('reads events split anywhere, with CRLF, comments and data over several lines, and skips what is not a notification', async () => {
+    const first = event('urn:a1', { id: 'http://s.example/r/1', type: ['DataResource'] }, { published: '2026-11-18T07:00:00Z' })
+    const second = event('urn:a2', 'http://s.example/r/2', { type: ['Create'], target: { id: 'http://s.example/r/' } })
+    const text = `: keep-alive\r\n\r\nid: 1\r\ndata: ${first}\r\n\r\n`
+      + 'data: not json\n\n'
+      + 'event: other\ndata: {"activity": {"id": "urn:a3"}}\n\n'
+      + `retry: 10\rdata:${second.slice(0, 30)}\rdata:${second.slice(30)}\r\r`
+    const chunks = [text.slice(0, 7), text.slice(7, 40), text.slice(40, text.indexOf('\r\n\r\nid') + 1), text.slice(text.indexOf('\r\n\r\nid') + 1)]
+    const { fetch: streamed, requests } = streaming(chunks)
+    const seen: unknown[] = []
+    let opened = false
+    await new Lws(streamed).listen('http://s.example/n/1', notification => seen.push(notification), { onOpen: () => opened = true })
+    expect(opened).toBe(true)
+    expect(new Headers(requests[0]!.init.headers).get('Accept')).toBe('text/event-stream')
+    expect(seen).toEqual([
+      { id: 'urn:a1', type: ['Update'], object: 'http://s.example/r/1', published: '2026-11-18T07:00:00Z' },
+    ])
+    // The second event's data spans two data lines joined by a line feed, so it is not JSON and is skipped too.
+    const whole = streaming([`data: ${second}\n\n`])
+    await new Lws(whole.fetch).listen('http://s.example/n/1', notification => seen.push(notification))
+    expect(seen[1]).toEqual({ id: 'urn:a2', type: ['Create'], object: 'http://s.example/r/2', container: 'http://s.example/r/' })
+  })
+
+  it('rejects a refused stream with LwsError, and ends quietly when aborted', async () => {
+    await expect(new Lws(streaming([], 406).fetch).listen('http://s.example/n/1', () => undefined)).rejects.toMatchObject({ status: 406 })
+
+    const stop = new AbortController()
+    const lws = new Lws(async (_input, init = {}) => new Response(new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(encoder.encode(': keep-alive\n\n'))
+        init.signal?.addEventListener('abort', () => controller.error(new DOMException('Aborted', 'AbortError')))
+      },
+    })))
+    const listening = lws.listen('http://s.example/n/1', () => undefined, { signal: stop.signal })
+    stop.abort()
+    await expect(listening).resolves.toBeUndefined()
+
+    const refusedFetch = new Lws(async (_input, init = {}) => {
+      if (init.signal?.aborted) throw new DOMException('Aborted', 'AbortError')
+      return new Response(null)
+    })
+    const stopped = new AbortController()
+    stopped.abort()
+    await expect(refusedFetch.listen('http://s.example/n/1', () => undefined, { signal: stopped.signal })).resolves.toBeUndefined()
+  })
+})

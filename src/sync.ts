@@ -14,13 +14,18 @@ import type { LeaderElection, OfflineExecutor, OnlineDetector, StorageAdapter } 
 import type { Client, Collection, Entity, Remembered, TitledContainer } from './client.js'
 import { ClientViolationError, inParallel } from './client.js'
 import { LwsError } from './lws.js'
-import type { Member } from './lws.js'
+import type { Member, Subscription } from './lws.js'
 import type { ShapeBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
 
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 const MUTATION = 'hypersona'
 const SNAPSHOT_VERSION = 1
+/** Waits before opening a stream again: the first, and the longest after failures in a row. */
+const LIVE_RETRY = 1_000
+const LIVE_RETRY_MAX = 60_000
+/** A subscription this close to its end is made anew rather than opened. */
+const LIVE_RENEW = 5 * 60_000
 
 /** One document of the shape, as the app reads it. */
 export interface Row<T> {
@@ -115,8 +120,17 @@ export interface SyncOptions<T> {
   onConflict?: (conflict: Conflict<T>) => 'mine' | 'theirs' | undefined
   /** The server no longer accepts the token. Writes wait in the outbox; connect again and call `retryNow()`. */
   onAuthRequired?: () => void
-  /** Milliseconds between freshness checks while the page is visible. 0 turns them off. Default 30 seconds. */
+  /**
+   * Milliseconds between freshness checks while the page is visible and no live stream is open. 0 turns them off.
+   * Default 30 seconds.
+   */
   refreshEvery?: number
+  /**
+   * Hears changes made elsewhere as they happen, over the storage's event stream (`EventStreamSubscription`), and reads
+   * them at once. While no stream is open, the checks of `refreshEvery` go on. Default true; a server that offers no
+   * event stream is checked every `refreshEvery`.
+   */
+  live?: boolean
   /** Tells other tabs of this app about changes. Default true where `BroadcastChannel` exists. */
   broadcast?: boolean
 }
@@ -130,6 +144,8 @@ export interface Synced<T> {
   readonly ready: Promise<void>
   /** True once the first read from the server finished in this tab. */
   readonly fresh: boolean
+  /** True while a live stream is open, so changes made elsewhere show within a moment. */
+  readonly live: boolean
   /** Adds a row and returns it at once. The server gets it in the background. */
   insert(data: T, options?: { folder?: string }): Row<T>
   /** Changes a row at once. A value of `undefined` takes the property out. */
@@ -170,6 +186,11 @@ interface Stored<T> {
   modified: string
   folder?: string
   data: T
+}
+
+/** A subscription as the device keeps it, with the home container it was made for. */
+interface KeptSubscription extends Subscription {
+  home: string
 }
 
 interface Snapshot<T> {
@@ -805,9 +826,98 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
 
   const every = options.refreshEvery ?? 30_000
   const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
+  let listening = false
   const timer = every > 0 ? setInterval(() => {
-    if (visible()) void refresh().catch(() => undefined)
+    if (visible() && !listening) void refresh().catch(() => undefined)
   }, every) : undefined
+
+  // ---- Live updates -----------------------------------------------------------------------------------------------
+
+  const liveKey = `${id} live`
+  const stopLive = new AbortController()
+  let liveTimer: ReturnType<typeof setTimeout> | undefined
+  let soon: ReturnType<typeof setTimeout> | undefined
+
+  /** Several events in a row are one read. */
+  const refreshSoon = () => {
+    if (closed || soon !== undefined) return
+    soon = setTimeout(() => {
+      soon = undefined
+      void refresh().catch(() => undefined)
+    }, 50)
+  }
+
+  const keptSubscription = async (): Promise<KeptSubscription | undefined> => {
+    try {
+      const kept = JSON.parse((await store.get(liveKey)) ?? 'null') as Partial<KeptSubscription> | null
+      return typeof kept?.url === 'string' && typeof kept.home === 'string' ? kept as KeptSubscription : undefined
+    }
+    catch {
+      return undefined
+    }
+  }
+
+  /** The subscription this device made before, while it was made for this home container and has a while to go. */
+  const rememberedSubscription = async (container: string): Promise<KeptSubscription | undefined> => {
+    const kept = await keptSubscription()
+    const ends = kept?.expires === undefined ? Number.NaN : Date.parse(kept.expires)
+    return kept?.home === container && ends - Date.now() > LIVE_RENEW ? kept : undefined
+  }
+
+  /**
+   * Hears the home container, and the whole storage when the type search also finds rows elsewhere. The server only
+   * sends what the grant may read.
+   */
+  const subscription = async (found: Collection<T>): Promise<Subscription | undefined> => {
+    const kept = await rememberedSubscription(found.container)
+    if (kept) return kept
+    // A home looked up or remembered with this SDK knows both addresses; one remembered by an earlier one does not.
+    const storage = found.root === undefined ? await client.lws.storage(client.base, client.persona) : found
+    if (storage.notifications === undefined || storage.root === undefined) return undefined
+    const made = await client.lws.subscribe(storage.notifications, [found.search === undefined ? found.container : storage.root])
+    const remembered: KeptSubscription = { ...made, home: found.container }
+    await store.set(liveKey, JSON.stringify(remembered)).catch(() => undefined)
+    return remembered
+  }
+
+  /** How long to wait after `waited` when the last attempt failed or ended at once: twice as long, within bounds. */
+  const longer = (waited: number) => Math.min(Math.max(waited * 2, LIVE_RETRY), LIVE_RETRY_MAX)
+
+  /** Opens the stream; when it ends, opens it again, after a longer wait each time it failed in a row. */
+  const listen = async (waited: number): Promise<void> => {
+    if (closed) return
+    let next = longer(waited)
+    try {
+      const found = await subscription(await collection())
+      if (found === undefined || closed) return
+      const opened = Date.now()
+      await client.lws.listen(found.url, refreshSoon, {
+        signal: stopLive.signal,
+        onOpen: () => {
+          listening = true
+          // Nothing is sent again for the time no stream was open.
+          refreshSoon()
+        },
+      })
+      // A stream that held for a while ended as streams do; one that ended at once may have been cut short.
+      if (Date.now() - opened > LIVE_RETRY_MAX) next = LIVE_RETRY
+    }
+    catch (error) {
+      if (error instanceof LwsError) {
+        // Gone, or made for another grant or app: subscribe anew.
+        if (error.status === 404 || error.status === 406) await store.delete(liveKey).catch(() => undefined)
+        else if (error.status === 429) next = Math.max(next, LIVE_RETRY_MAX / 2)
+        // The server will not take a subscription (too many, a topic it refuses, another media type): poll instead.
+        else if (error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408) return
+      }
+    }
+    finally {
+      listening = false
+    }
+    if (closed) return
+    liveTimer = setTimeout(() => void listen(next), next)
+  }
+  if (options.live ?? true) liveTimer = setTimeout(() => void listen(0), 0)
   const onVisible = () => {
     if (visible()) void refresh().catch(() => undefined)
   }
@@ -829,6 +939,9 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     if (closed) return
     closed = true
     if (timer !== undefined) clearInterval(timer)
+    if (liveTimer !== undefined) clearTimeout(liveTimer)
+    if (soon !== undefined) clearTimeout(soon)
+    stopLive.abort()
     if (saving !== undefined) clearTimeout(saving)
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
     if (typeof window !== 'undefined') window.removeEventListener('online', onVisible)
@@ -844,6 +957,9 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     ready,
     get fresh() {
       return fresh
+    },
+    get live() {
+      return listening
     },
     insert,
     update,
@@ -906,7 +1022,9 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
       // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
       await executor.clearOutbox().catch(() => undefined)
       close()
-      await store.delete(id).catch(() => undefined)
+      const kept = await keptSubscription()
+      if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
+      await Promise.all([store.delete(id), store.delete(liveKey)]).catch(() => undefined)
       stored.clear()
     },
     close,
