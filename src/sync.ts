@@ -152,6 +152,12 @@ export interface Synced<T> {
   update(key: string, patch: Partial<Record<keyof T & string, unknown>>): void
   /** Deletes a row at once. */
   remove(key: string): void
+  /**
+   * Makes the inserts, updates and removes inside `change` one write: they show at once and are stored in order, and
+   * a write refused for good stops the ones after it. Use it for a move: the copies first, then the removes, so the
+   * original is never deleted while its copy is not stored.
+   */
+  batch(change: () => void): void
   /** Adds a folder and returns it at once. Rows can go in it before the server has it. */
   addFolder(title: string): Folder
   status(key: string): SyncStatus
@@ -598,11 +604,17 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     running++
     try {
       // One after the other: a folder is made before the rows that go in it.
+      let reached = 0
       await sequentially(mutations, (mutation, index) => {
+        reached = index
         const key = `${idempotencyKey}.${index}`
         return (mutation.collection as unknown) === folders
           ? persistFolder(mutation as unknown as PendingMutation<Folder>, key)
           : persistRow(mutation as unknown as PendingMutation<Row<T>>, key)
+      }).catch((error: unknown) => {
+        // A write refused for good stops the ones after it, and TanStack DB undoes them on screen: they are as stored.
+        if (error instanceof NonRetriableError) setStatus(mutations.slice(reached + 1).map(mutation => String(mutation.key)), 'synced')
+        throw error
       })
     }
     finally {
@@ -788,14 +800,39 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
 
   const entityOf = (entry: Stored<T>): Entity<T> => ({ resource: entry.resource, id: entry.key, etag: entry.etag, data: entry.data, raw: { text: '', mediaType: '' } })
 
+  /** The keys of a `batch` under way: its writes join its one transaction. */
+  let batched: string[] | undefined
+
   const transact = (keys: string[], change: () => void) => {
     if (closed) throw new Error('This sync is closed')
+    if (batched !== undefined) {
+      batched.push(...keys)
+      change()
+      return
+    }
     const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false })
     transaction.mutate(change)
     setStatus(keys, 'saving')
     keys.forEach(key => failures.delete(key))
     void transaction.commit().catch(() => {
       // The failure is on the row's status; the optimistic change is rolled back by TanStack DB.
+    })
+  }
+
+  const batch = (change: () => void) => {
+    if (batched !== undefined) {
+      change()
+      return
+    }
+    const keys: string[] = []
+    transact(keys, () => {
+      batched = keys
+      try {
+        change()
+      }
+      finally {
+        batched = undefined
+      }
     })
   }
 
@@ -1048,6 +1085,7 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     insert,
     update,
     remove,
+    batch,
     addFolder(folderTitle) {
       const folder: Folder = { key: `urn:uuid:${crypto.randomUUID()}`, title: folderTitle.trim() }
       folderRows.set(folder.key, folder)

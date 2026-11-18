@@ -352,6 +352,49 @@ describe('offline-first sync (fixture server)', () => {
     expect([...synced.folders.values()].map(f => f.key)).toEqual([folder.key])
   })
 
+  it('stores the writes of a batch in order, as one write', async () => {
+    const synced = sync({ folders: true })
+    await synced.ready
+    const folder = synced.addFolder('Groceries')
+    const original = synced.insert(milk)
+    await synced.flush()
+    await until(() => synced.status(original.key) === 'synced' && synced.status(folder.key) === 'synced', 'stored')
+
+    let copy = original
+    synced.batch(() => {
+      copy = synced.insert(milk, { folder: folder.key })
+      synced.remove(original.key)
+    })
+    expect(names(synced)).toEqual(['Buy milk'])
+    expect(synced.rows.get(copy.key)?.folder).toBe(folder.key)
+    await synced.flush()
+    await until(() => synced.status(copy.key) === 'synced', 'the copy stored')
+    expect(stored()).toHaveLength(1)
+    expect(fake.members(synced.folders.get(folder.key)!.container!)).toEqual([synced.rows.get(copy.key)!.resource])
+  })
+
+  it('keeps the original when the copy of a batch is refused for good', async () => {
+    const synced = sync({ folders: true })
+    await synced.ready
+    const folder = synced.addFolder('Groceries')
+    const original = synced.insert(milk)
+    await synced.flush()
+    await until(() => synced.status(original.key) === 'synced' && synced.status(folder.key) === 'synced', 'stored')
+    const address = synced.rows.get(original.key)!.resource!
+    fake.refuse = request => request.method === 'POST' ? { detail: 'Not allowed in this container' } : undefined
+
+    let copy = original
+    synced.batch(() => {
+      copy = synced.insert(milk, { folder: folder.key })
+      synced.remove(original.key)
+    })
+    await until(() => synced.status(copy.key) === 'failed', `the copy refused, now ${synced.status(copy.key)} ${synced.status(original.key)}`)
+    expect(synced.failure(copy.key)).toMatchObject({ kind: 'insert', status: 422 })
+    expect([...fake.resources.keys()]).toContain(address)
+    expect(synced.rows.get(original.key)?.resource).toBe(address)
+    expect(synced.status(original.key)).not.toBe('saving')
+  })
+
   it('reads what another writer stored, and drops what it deleted', async () => {
     const synced = sync()
     await synced.ready
