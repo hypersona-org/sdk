@@ -14,7 +14,7 @@ import type { LeaderElection, OfflineExecutor, OnlineDetector, StorageAdapter } 
 import type { Client, Collection, Entity, Remembered, TitledContainer } from './client.js'
 import { ClientViolationError, inParallel } from './client.js'
 import { LwsError } from './lws.js'
-import type { Member, Subscription } from './lws.js'
+import type { Member, StorageNotification, Subscription } from './lws.js'
 import type { ShapeBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
 
@@ -302,6 +302,8 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
   const unsubscribeRows = rows.subscribeChanges(() => undefined)
   const unsubscribeFolders = folders.subscribeChanges(() => undefined)
 
+  /** Set by the live updates below; leadership can change before they are wired. */
+  let leadershipChanged: (leader: boolean) => void = () => undefined
   const executor: OfflineExecutor = startOfflineExecutor({
     collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
     mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => persist(transaction.mutations as PendingMutation[], idempotencyKey) },
@@ -310,6 +312,7 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     ...(options.leaderElection === undefined ? {} : { leaderElection: options.leaderElection }),
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
+    onLeadershipChange: leader => leadershipChanged(leader),
   })
 
   const forgetHome = () => {
@@ -838,13 +841,65 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
   let liveTimer: ReturnType<typeof setTimeout> | undefined
   let soon: ReturnType<typeof setTimeout> | undefined
 
+  /** Changes to rows this device holds, read one by one; anything else waits for a whole read. */
+  const heardChanges = new Set<string>()
+  let heardOther = false
+
+  const readHeard = async (): Promise<void> => {
+    const whole = heardOther || !fresh
+    const resources = [...heardChanges]
+    heardChanges.clear()
+    heardOther = false
+    if (whole) return refresh()
+    if (reading !== undefined) await reading.catch(() => undefined)
+    return readChanged(resources)
+  }
+
   /** Several events in a row are one read. */
-  const refreshSoon = () => {
+  const readSoon = () => {
     if (closed || soon !== undefined) return
     soon = setTimeout(() => {
       soon = undefined
-      void refresh().catch(() => undefined)
-    }, 50)
+      void readHeard().catch(() => undefined)
+    }, 100)
+  }
+
+  const heard = (event: StorageNotification) => {
+    const held = [...stored.values()].some(entry => entry.resource === event.object)
+    if (held && event.type.length === 1 && event.type[0] === 'Update') heardChanges.add(event.object)
+    else heardOther = true
+    readSoon()
+  }
+
+  /** Reads only the resources an event named, with `If-None-Match`. A row gone or no longer of this shape leaves. */
+  const readChanged = async (resources: string[]): Promise<void> => {
+    if (closed || resources.length === 0) return
+    const writes = writesDone
+    const home = await collection()
+    const byResource = new Map([...stored.values()].map(entry => [entry.resource, entry]))
+    const read = await inParallel(resources, async (resource): Promise<[string, Stored<T> | 'gone' | undefined]> => {
+      const known = byResource.get(resource)
+      if (known === undefined) return [resource, undefined]
+      try {
+        const entity = await home.readIfChanged(resource, known.etag)
+        // The listing's stamp is unknown here; the next whole read fills it in with a conditional read.
+        return [resource, entity === 'unchanged' ? undefined : { ...known, etag: entity.etag, modified: '', data: entity.data }]
+      }
+      catch (error) {
+        if (error instanceof ShapeMismatchError || (error instanceof LwsError && error.status === 404)) return [resource, 'gone']
+        throw error
+      }
+    })
+    const changed = new Map(read.filter(([, entry]) => entry !== undefined) as [string, Stored<T> | 'gone'][])
+    if (changed.size === 0 || closed) return
+    if (writes !== writesDone || running > 0) return refresh()
+    const rowsNow = [...stored.values()].flatMap(entry => {
+      const next = changed.get(entry.resource)
+      if (next === 'gone') return []
+      return [next ?? entry]
+    })
+    adopt({ version: SNAPSHOT_VERSION, rows: rowsNow, folders: [...folderRows.values()].filter(folder => folder.container !== undefined) })
+    saveSoon()
   }
 
   const keptSubscription = async (): Promise<KeptSubscription | undefined> => {
@@ -876,27 +931,44 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     if (storage.notifications === undefined || storage.root === undefined) return undefined
     const made = await client.lws.subscribe(storage.notifications, [found.search === undefined ? found.container : storage.root])
     const remembered: KeptSubscription = { ...made, home: found.container }
+    // The one it replaces, about to end or made for another home, would only lapse later.
+    const before = await keptSubscription()
     await store.set(liveKey, JSON.stringify(remembered)).catch(() => undefined)
+    if (before !== undefined && before.url !== made.url) await client.lws.unsubscribe(before.url).catch(() => undefined)
     return remembered
   }
 
   /** How long to wait after `waited` when the last attempt failed or ended at once: twice as long, within bounds. */
   const longer = (waited: number) => Math.min(Math.max(waited * 2, LIVE_RETRY), LIVE_RETRY_MAX)
 
+  /**
+   * One tab of a browser holds the stream: the one TanStack elects to send the outbox. It shares what it reads with the
+   * others through the device copy. Without a channel to share over, every tab listens.
+   */
+  let leading: boolean | undefined
+  let stream: AbortController | undefined
+  const follows = () => channel !== undefined && leading === false
+
   /** Opens the stream; when it ends, opens it again, after a longer wait each time it failed in a row. */
   const listen = async (waited: number): Promise<void> => {
-    if (closed) return
+    liveTimer = undefined
+    if (closed || follows()) return
     let next = longer(waited)
+    stream = new AbortController()
+    const stop = stream
+    const ended = () => stop.abort()
+    stopLive.signal.addEventListener('abort', ended)
     try {
       const found = await subscription(await collection())
       if (found === undefined || closed) return
       const opened = Date.now()
-      await client.lws.listen(found.url, refreshSoon, {
-        signal: stopLive.signal,
+      await client.lws.listen(found.url, heard, {
+        signal: stop.signal,
         onOpen: () => {
           listening = true
           // Nothing is sent again for the time no stream was open.
-          refreshSoon()
+          heardOther = true
+          readSoon()
         },
       })
       // A stream that held for a while ended as streams do; one that ended at once may have been cut short.
@@ -913,11 +985,23 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     }
     finally {
       listening = false
+      stream = undefined
+      stopLive.signal.removeEventListener('abort', ended)
     }
-    if (closed) return
+    if (closed || follows()) return
     liveTimer = setTimeout(() => void listen(next), next)
   }
-  if (options.live ?? true) liveTimer = setTimeout(() => void listen(0), 0)
+  const live = options.live ?? true
+  leadershipChanged = (leader) => {
+    leading = leader
+    if (!live || closed) return
+    if (!leader) {
+      stream?.abort()
+      return
+    }
+    if (stream === undefined && liveTimer === undefined) liveTimer = setTimeout(() => void listen(0), 0)
+  }
+  if (live) liveTimer = setTimeout(() => void listen(0), 0)
   const onVisible = () => {
     if (visible()) void refresh().catch(() => undefined)
   }

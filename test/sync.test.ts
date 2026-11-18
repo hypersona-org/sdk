@@ -554,6 +554,59 @@ describe('live updates over the event stream (fixture server)', () => {
     await until(() => names(synced).includes('Buy oat milk'), 'the change made elsewhere')
   })
 
+  it('reads only the row an update names, and the whole home for anything else', async () => {
+    const synced = sync()
+    await synced.ready
+    await until(() => synced.live, 'the stream to open')
+    const resource = await storedHere(synced)
+    const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+
+    const before = fake.requests.length
+    fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
+    fake.emit('Update', resource)
+    await until(() => names(synced).includes('Buy oat milk'), 'the change')
+    await new Promise(resolve => setTimeout(resolve, 150))
+    expect(fake.requests.slice(before).map(request => `${request.method} ${request.url}`)).toEqual([`GET ${resource}`])
+    // Asked with the version this device held.
+    expect(fake.requests.at(-1)!.headers.get('If-None-Match')).toBe('"1"')
+
+    // Deleted elsewhere: an update the row cannot be read for leaves the row.
+    fake.resources.delete(resource)
+    fake.emit('Update', resource)
+    await until(() => names(synced).length === 0, 'the row to leave')
+
+    // A create is not a row this device holds: the whole home is read.
+    const home = [...fake.resources.entries()].find(([, r]) => r.kind === 'container' && r.parent === fake.root)![0]
+    const listed = fake.requests.length
+    const added = fake.add({ kind: 'data', parent: home, body: JSON.stringify({ ...theirs, '@id': 'urn:uuid:elsewhere', 'name': 'Walk the dog' }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
+    fake.emit('Create', added)
+    await until(() => names(synced).includes('Walk the dog'), 'the new row')
+    expect(fake.requests.slice(listed).some(request => request.url === home)).toBe(true)
+  })
+
+  it('listens only in the leading tab when tabs share their copy, and takes over when it leads', async () => {
+    let tell: (leader: boolean) => void = () => undefined
+    const follower: LeaderElection = {
+      requestLeadership: async () => false,
+      releaseLeadership: () => undefined,
+      isLeader: () => false,
+      onLeadershipChange: (callback) => {
+        tell = callback
+        return () => undefined
+      },
+    }
+    const synced = sync({ leaderElection: follower, broadcast: true })
+    await synced.ready
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(synced.live).toBe(false)
+    expect(fake.requests.some(request => request.url.startsWith(`${NOTIFICATIONS}/`))).toBe(false)
+
+    tell(true)
+    await until(() => synced.live, 'the stream once it leads')
+    tell(false)
+    await until(() => !synced.live && fake.open === 0, 'the stream to stop when it no longer leads')
+  })
+
   it('opens the stream again when it ends, and reads what changed while it was closed', async () => {
     const synced = sync()
     await synced.ready
@@ -608,6 +661,8 @@ describe('live updates over the event stream (fixture server)', () => {
     await second.ready
     await until(() => second.live, 'the second stream')
     expect(subscribes()).toHaveLength(2)
+    // The one about to end is removed rather than left to lapse.
+    expect([...fake.subscriptions.keys()]).toEqual([`${NOTIFICATIONS}/2`])
   })
 
   it('checks every refreshEvery instead when the server refuses a subscription', async () => {

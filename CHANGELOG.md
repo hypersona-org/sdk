@@ -9,7 +9,7 @@ The first version for developers outside the Hypersona team.
 ### Added
 
 - `@hypersona/sdk/sync`: `openSync(client, binding, options)`, an offline-first copy of one shape on TanStack DB. Writes show at once and are stored in the background from an outbox, with `Idempotency-Key` on creates, `If-Match` on changes, a merge per property, and `conflict`, `failed` and `waiting` states the app can show. `@tanstack/db` and `@tanstack/offline-transactions` are optional peer dependencies.
-- Live updates in `openSync` over the storage's LWS event stream (`live`, default on), with the checks of `refreshEvery` while no stream is open.
+- Live updates in `openSync` over the storage's LWS event stream (`live`, default on), with the checks of `refreshEvery` while no stream is open. Only the leading tab listens; a change to a held row is read alone; a renewed subscription replaces the old one on the server.
 - `Lws.subscribe`, `Lws.listen` and `Lws.unsubscribe`: an `EventStreamSubscription` and its events, read with `fetch` so the access token goes along. `Storage.notifications`, and `collection.root` and `collection.notifications`, which `remember` keeps too.
 - `CreateOptions.idempotencyKey` on `Lws.create`, `Lws.createContainer`, `collection.create` and `client.createContainer`, sent as `Idempotency-Key`.
 - `collection.readIfChanged(resource, etag)` and `Lws.readIfChanged`: a conditional read with `If-None-Match`.
