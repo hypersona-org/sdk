@@ -187,6 +187,54 @@ The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Claude, Claude Code 
 
 The agent usually starts with `whoami`, then `shapes` and `types` to learn what is there, then `find`, `browse` and `read`, and writes with `create_resource`, `replace_resource`, `update_facts` and `delete_resource`. A refused tool call carries the same codes as the table above, and an approval link to show the person.
 
+## 8. Add a kind
+
+When the person needs data that no shape covers, an agent can publish a new kind for them. Reuse first: call `shapes` and pick a shape whose fields fit, even loosely. Data of a shared kind works with more apps. Draft a new kind only when none fits.
+
+1. The person needs a developer name. Without one, `check_package` answers with a link to the developer area; give it to them and wait.
+2. Draft the package. The package IRI is `{base}/shapes/{developer}/{slug}` and every shape IRI is `{base}/shapes/{developer}/{slug}/{version}#{Name}`.
+3. Call `check_package` with the Turtle until `ok` is true. Fix each error it names; hints are advice.
+4. Call `publish_package` with the same Turtle. The answer has `status` `approval_needed` and an `approvalUrl`. Give the person the link. They approve every publish.
+5. After they approved, call `publish_package` again with the same Turtle: `status` is `published`. Then `create_resource` with the new shape IRI. If the tool asks for access, show the person that link too.
+
+A published version never changes; publish a fix as a new version, and a change of class or parent as a new major version. Until Hypersona reviews the package, `shapes` and the catalog do not list it, and only the person's own storage can use it.
+
+A worked example, a reading log for developer name `noor`:
+
+```turtle
+@prefix hsd:    <https://hypersona.org/sdk/domain#> .
+@prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
+@prefix schema: <https://schema.org/> .
+@prefix log:    <{base}/shapes/noor/reading-log/1.0.0#> .
+
+<{base}/shapes/noor/reading-log> a hsd:Package ;
+    hsd:slug "reading-log" ;
+    hsd:packageVersion "1.0.0" ;
+    rdfs:label "Reading log" ;
+    hsd:contains log:Reading .
+
+log:Reading a hsd:Shape ;
+    rdfs:label "Reading" ;
+    hsd:targetClass schema:ReadAction ;
+    hsd:property log:Reading-title, log:Reading-finished .
+
+log:Reading-title a hsd:Property ;
+    rdfs:label "title" ;
+    hsd:path schema:name ;
+    hsd:datatype xsd:string ;
+    hsd:minCount 1 ;
+    hsd:maxCount 1 .
+
+log:Reading-finished a hsd:Property ;
+    rdfs:label "finished" ;
+    hsd:path schema:endTime ;
+    hsd:datatype xsd:date ;
+    hsd:maxCount 1 .
+```
+
+Then `create_resource` with `shape` `{base}/shapes/noor/reading-log/1.0.0#Reading`, `mediaType` `text/turtle` and content `<#it> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .`
+
 ## Check your work
 
 - The Connect button reads "Connect with Hypersona", and a second press while waiting does nothing.
