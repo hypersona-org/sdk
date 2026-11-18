@@ -1,4 +1,4 @@
-import type { Fetched, ListingPage, Member } from './lws.js'
+import type { CreateOptions, Fetched, ListingPage, Member } from './lws.js'
 import type { ContextLoader } from './rdf.js'
 import type { ShapeBinding } from './shape.js'
 import type { Violation } from './validate.js'
@@ -93,7 +93,13 @@ export interface Collection<T> {
    */
   list(): Promise<Entity<T>[]>
   read(resource: string): Promise<Entity<T>>
-  create(data: T, options?: { id?: string }): Promise<Entity<T>>
+  /** Reads the resource again only when it changed since `etag`. */
+  readIfChanged(resource: string, etag: string): Promise<Entity<T> | 'unchanged'>
+  /**
+   * Stores a new document. `id` is the document's `@id` (a new `urn:uuid:` by default). With `idempotencyKey`, sending
+   * the same create again after a lost answer gives the resource the first one stored, not a second one.
+   */
+  create(data: T, options?: { id?: string } & CreateOptions): Promise<Entity<T>>
   update(entity: Entity<T>, data: T): Promise<Entity<T>>
   remove(entity: Entity<T>): Promise<void>
   /** The resource's metadata document, as stored. */
@@ -119,6 +125,10 @@ export interface Contents {
 }
 
 export interface Client {
+  /** The server base URL, without a trailing slash. */
+  readonly base: string
+  /** The persona the storage lives under. */
+  readonly persona: string
   readonly lws: Lws
   /** The containers directly inside `parent`, each with its `dcterms:title` when it has one. */
   containers(parent: string): Promise<TitledContainer[]>
@@ -128,7 +138,7 @@ export interface Client {
    * Creates a container inside `parent` and gives it a title. The server lets a client with a grant
    * to create a shape do this; it lets that client title the container only while it is new and empty.
    */
-  createContainer(parent: string, title: string): Promise<TitledContainer>
+  createContainer(parent: string, title: string, options?: CreateOptions): Promise<TitledContainer>
   shape<T>(binding: ShapeBinding<T>, options?: ShapeOptions<T>): Promise<Collection<T>>
 }
 
@@ -148,6 +158,8 @@ export function createClient(options: ClientOptions): Client {
   const loadContext = cachingLoader(json)
 
   return {
+    base,
+    persona,
     lws,
     async containers(parent) {
       return (await contents(lws, parent, loadContext)).containers
@@ -155,8 +167,8 @@ export function createClient(options: ClientOptions): Client {
     contents(parent) {
       return contents(lws, parent, loadContext)
     },
-    async createContainer(parent, title) {
-      return { container: await createTitled(lws, parent, title), title }
+    async createContainer(parent, title, createOptions) {
+      return { container: await createTitled(lws, parent, title, createOptions), title }
     },
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
       const title = shapeOptions.container ?? `${binding.name}s`
@@ -304,6 +316,10 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
       return collection(lws, binding, { ...wiring, container, search: undefined })
     },
     read,
+    async readIfChanged(resource, etag) {
+      const fetched = await lws.readIfChanged(resource, etag)
+      return fetched === 'unchanged' ? fetched : parse(resource, fetched)
+    },
     async list() {
       const pages: ListingPage[] = wiring.search
         ? await lws.search(wiring.search, { [CONFORMS_TO]: [binding.iri] })
@@ -325,7 +341,8 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     async create(data, createOptions = {}) {
       const id = createOptions.id ?? `urn:uuid:${crypto.randomUUID()}`
       const { text } = write(data, id)
-      const created = await lws.create(wiring.container, text, JSON_LD, [binding.iri])
+      const created = await lws.create(wiring.container, text, JSON_LD, [binding.iri],
+        createOptions.idempotencyKey === undefined ? {} : { idempotencyKey: createOptions.idempotencyKey })
       return { resource: created.iri, id, etag: created.etag, data, raw: { text, mediaType: JSON_LD } }
     },
     async update(entity, data) {
@@ -422,8 +439,8 @@ async function contents(lws: Lws, parent: string, loadContext: ContextLoader): P
   return { containers, members: items.filter(item => !item.type.includes('Container')) }
 }
 
-async function createTitled(lws: Lws, parent: string, title: string): Promise<string> {
-  const container = await lws.createContainer(parent)
+async function createTitled(lws: Lws, parent: string, title: string, options: CreateOptions = {}): Promise<string> {
+  const container = await lws.createContainer(parent, options)
   const metadata = await lws.describedBy(container)
   const current = await lws.read(metadata)
   await lws.replace(metadata, `<${container}> <${DCTERMS_TITLE}> ${JSON.stringify(title)} .\n`, 'text/turtle', current.etag)

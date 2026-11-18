@@ -76,6 +76,24 @@ export interface Fetched {
 
 type Fetch = typeof fetch
 
+export interface CreateOptions {
+  /**
+   * Sent as `Idempotency-Key`, 1 to 255 visible ASCII characters, a new one for each resource meant. The server keeps
+   * it for a day.
+   */
+  idempotencyKey?: string
+}
+
+/** `Idempotency-Key` is a Structured Field string (IETF HTTPAPI draft), so the key goes in quotes. */
+function idempotent(headers: Headers, key: string | undefined): void {
+  if (key === undefined) return
+  if (!/^[\x21-\x7e]{1,255}$/u.test(key)) {
+    throw new RangeError('An idempotency key holds 1 to 255 visible ASCII characters')
+  }
+  const escaped = key.replace(/["\\]/gu, match => '\\' + match)
+  headers.set('Idempotency-Key', `"${escaped}"`)
+}
+
 export class Lws {
   private readonly fetch: Fetch
 
@@ -150,14 +168,25 @@ export class Lws {
     return metadata
   }
 
-  async createContainer(parent: string): Promise<string> {
-    const response = await this.request(parent, { method: 'POST', headers: { Link: `<${CONTAINER_TYPE}>; rel="type"` } })
+  /**
+   * Creates a container in `parent`. With `idempotencyKey`, sending the same create again (after a lost answer) gives
+   * the container the first one made, not a second one.
+   */
+  async createContainer(parent: string, options: CreateOptions = {}): Promise<string> {
+    const headers = new Headers({ Link: `<${CONTAINER_TYPE}>; rel="type"` })
+    idempotent(headers, options.idempotencyKey)
+    const response = await this.request(parent, { method: 'POST', headers })
     return location(response)
   }
 
-  async create(container: string, body: string, contentType: string, conformsTo: string[] = []): Promise<{ iri: string, etag: string }> {
+  /**
+   * Stores `body` in `container`. With `idempotencyKey`, sending the same create again (after a lost answer) gives the
+   * resource the first one stored, not a second one.
+   */
+  async create(container: string, body: string, contentType: string, conformsTo: string[] = [], options: CreateOptions = {}): Promise<{ iri: string, etag: string }> {
     const headers = new Headers({ 'Content-Type': contentType })
     conformsTo.forEach(shape => headers.append('Link', `<${shape}>; rel="${CONFORMS_TO}"`))
+    idempotent(headers, options.idempotencyKey)
     const response = await this.request(container, { method: 'POST', headers, body })
     return { iri: location(response), etag: response.headers.get('ETag') ?? '' }
   }

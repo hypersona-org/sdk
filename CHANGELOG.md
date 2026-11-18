@@ -8,6 +8,10 @@ The first version for developers outside the Hypersona team.
 
 ### Added
 
+- `@hypersona/sdk/sync`: `openSync(client, binding, options)`, an offline-first copy of one shape on TanStack DB. Writes show at once and are stored in the background from an outbox, with `Idempotency-Key` on creates, `If-Match` on changes, a merge per property, and `conflict`, `failed` and `waiting` states the app can show. `@tanstack/db` and `@tanstack/offline-transactions` are optional peer dependencies.
+- `CreateOptions.idempotencyKey` on `Lws.create`, `Lws.createContainer`, `collection.create` and `client.createContainer`, sent as `Idempotency-Key`.
+- `collection.readIfChanged(resource, etag)` and `Lws.readIfChanged`: a conditional read with `If-None-Match`.
+- `client.base` and `client.persona`.
 - `@hypersona/sdk/connect`: the Connect with Hypersona button as a `<hypersona-connect>` element for any web page, with no framework. It matches `HConnectButton` in the Hypersona design system: label, colours, size, states and glyph. Give it an `OAuthSession` and it starts the connection. `attachConnect` gives the same behaviour to a plain `<button>`.
 - `assets/connect-button.css` and the two glyph files, for a page with no JavaScript.
 - `@hypersona/sdk/oauth`: the OAuth client on its own, with no dependencies, for a page without a bundler.

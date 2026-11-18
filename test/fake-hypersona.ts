@@ -43,12 +43,20 @@ export class FakeHypersona {
   readonly requests: Request[] = []
   readonly root: string
   schema: object = schema
+  /** The shape's JSON-LD context as served. */
+  context = context
   private firstBody: string | undefined
   refuse: ((request: Request) => object | undefined) | undefined
   /** Status for a container POST. 201 stores the container. Any other status stores nothing. */
   containerStatus = 201
   readonly unindexed = new Set<string>()
   holdIndex = false
+  /** While true, every request fails as a network failure does: fetch rejects with a TypeError. */
+  offline = false
+  /** While true, a request reaches the fixture and is handled, but the answer is lost on the way back. */
+  loseAnswers = false
+  /** Idempotency-Key to the Location the first create with it answered. */
+  readonly keys = new Map<string, string>()
   private next = 0
   private clock = 0
   private readonly options: Required<FakeOptions>
@@ -88,8 +96,15 @@ export class FakeHypersona {
 
   readonly fetch: typeof fetch = async (input, init = {}) => {
     const request: Request = { method: init.method ?? 'GET', url: String(input), headers: new Headers(init.headers), body: init.body as string | undefined }
+    if (this.offline) {
+      throw new TypeError('Failed to fetch')
+    }
     this.requests.push(request)
-    return this.handle(request)
+    const response = this.handle(request)
+    if (this.loseAnswers) {
+      throw new TypeError('Failed to fetch')
+    }
+    return response
   }
 
   private handle(request: Request): Response {
@@ -98,7 +113,7 @@ export class FakeHypersona {
       return json({ packages: [{ slug: 'todo', version: '1.0.0', shapes: [{ iri: SHAPE, name: 'Todo', targetClass: 'https://schema.org/Action', context: CONTEXT, schema: SCHEMA }] }] })
     }
     if (url === CONTEXT) {
-      return new Response(context, { headers: { 'Content-Type': 'application/ld+json' } })
+      return new Response(this.context, { headers: { 'Content-Type': 'application/ld+json' } })
     }
     if (url === SCHEMA) {
       return json(this.schema)
@@ -134,7 +149,7 @@ export class FakeHypersona {
       case 'PUT': {
         const refusal = this.refuse?.(request)
         if (refusal) {
-          return json({ status: 422, ...refusal }, 422)
+          return json({ status: 422, ...refusal }, (refusal as { status?: number }).status ?? 422)
         }
         this.update(url, request.body ?? '', headers.get('Content-Type') ?? '')
         return new Response(null, { status: 204, headers: { ETag: `"${stored.version}"` } })
@@ -174,6 +189,19 @@ export class FakeHypersona {
   }
 
   private create(request: Request, container: string): Response {
+    const key = request.headers.get('Idempotency-Key')
+    const repeated = key === null ? undefined : this.keys.get(key)
+    if (repeated !== undefined) {
+      return new Response(null, { status: 201, headers: { Location: repeated, ETag: `"${this.resources.get(repeated)?.version ?? 1}"` } })
+    }
+    const response = this.store(request, container)
+    if (key !== null && response.status === 201) {
+      this.keys.set(key, response.headers.get('Location')!)
+    }
+    return response
+  }
+
+  private store(request: Request, container: string): Response {
     const link = request.headers.get('Link') ?? ''
     if (link.includes('lws#Container')) {
       if (this.containerStatus !== 201) {
@@ -184,7 +212,7 @@ export class FakeHypersona {
     }
     const refusal = this.refuse?.(request)
     if (refusal) {
-      return json({ status: 422, ...refusal }, 422)
+      return json({ status: 422, ...refusal }, (refusal as { status?: number }).status ?? 422)
     }
     const conformsTo = [...link.matchAll(new RegExp(`<([^>]+)>; rel="${CONFORMS_TO}"`, 'g'))].map(m => m[1]!)
     const iri = this.add({ kind: 'data', parent: container, body: request.body ?? '', mediaType: request.headers.get('Content-Type') ?? '', conformsTo })

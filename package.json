@@ -52,6 +52,10 @@
       "types": "./dist/connect.d.ts",
       "default": "./dist/connect.js"
     },
+    "./sync": {
+      "types": "./dist/sync.d.ts",
+      "default": "./dist/sync.js"
+    },
     "./connect-button.css": "./assets/connect-button.css",
     "./assets/*": "./assets/*",
     "./package.json": "./package.json"
@@ -85,7 +89,21 @@
     "jsonld": "^9.0.0",
     "n3": "^1.26.0"
   },
+  "peerDependencies": {
+    "@tanstack/db": "1.0.0-rc.1.5",
+    "@tanstack/offline-transactions": "^1.2.1"
+  },
+  "peerDependenciesMeta": {
+    "@tanstack/db": {
+      "optional": true
+    },
+    "@tanstack/offline-transactions": {
+      "optional": true
+    }
+  },
   "devDependencies": {
+    "@tanstack/db": "1.0.0-rc.1.5",
+    "@tanstack/offline-transactions": "1.2.1",
     "@types/jsonld": "^1.5.15",
     "@types/n3": "^1.26.0",
     "@types/node": "^24.19.2",

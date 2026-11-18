@@ -63,6 +63,30 @@ console.log(first.data, first.raw.text) // typed data and the stored document, u
 
 `createClient({ base, persona, auth?, fetch? })` with `client.shape(binding, { container?, validate? })` returns a typed collection: `list`, `read`, `create`, `update`, `remove`, `metadata`, and `in(container)` for the same shape in another container. `client.containers(parent)` and `client.createContainer(parent, title)` list and create titled containers. `client.contents(parent)` gives both the titled containers and the other members from one listing, and `collection.search` is the persona's type search service. `list` and `contents` send up to six requests at a time. The token from `auth` goes as `Authorization: Bearer` to `base` only. Requests never send the browser's cookies (`credentials: 'omit'`).
 
+## Work offline
+
+`@hypersona/sdk/sync` keeps a copy of one shape on the device, so an app shows and changes data at once and the SDK stores the writes in the background. It is built on [TanStack DB](https://tanstack.com/db) and its offline transactions, which the app installs next to the SDK (`@tanstack/db` 1.0.0-rc.1.5 and `@tanstack/offline-transactions` 1.2.1).
+
+```js
+import { createClient } from '@hypersona/sdk'
+import { openSync } from '@hypersona/sdk/sync'
+import { todoShape } from '@hypersona/sdk/todo'
+
+const todos = openSync(createClient({ base, persona, auth: session }), todoShape, { container: 'To-dos' })
+await todos.ready // the device copy, or else the first read
+const row = todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
+todos.update(row.key, { starred: true }) // shown at once, stored in the background
+```
+
+- `todos.rows` is a TanStack DB collection: read it with `useLiveQuery` or any other query. A row has a `key` that stays the same from the moment it is added, and the `resource` address once the server has it.
+- Writes wait in an outbox (IndexedDB, else localStorage) while the device is offline or the server is busy, and are retried with backoff. One tab sends them; the others follow. A create carries an `Idempotency-Key`, so a retry after a lost answer never stores a second document. A change carries `If-Match`.
+- When someone else changed the same document, the SDK merges per property. When both sides changed the same property, the stored value stays, the row is marked `conflict`, and `conflict(key)` gives this device's values next to the stored ones in the row. `useMine(key)` writes this device's value after all; `onConflict` can decide instead.
+- A write the server refuses for good is `failed`, with `failure(key)`: the server's `detail` and `status`, and the row as it was `wanted`. `retry(key)` sends it again; `dismiss(key)` forgets it.
+- `status(key)` is `synced`, `saving`, `waiting`, `failed` or `conflict`, and `onStatus` tells the app when one changes.
+- The copy is checked every 30 seconds while the page is visible (`refreshEvery`). A document whose listing did not change is not read again, and one that did is read with `If-None-Match`. `refresh()` reads now.
+- When the token is no longer accepted, `onAuthRequired` is called and the writes wait. Connect again and call `retryNow()`.
+- `disconnect()` removes the device copy, the outbox and the remembered addresses of this sync only: another persona or shape keeps its pending writes. The device copy holds the person's data, never a token.
+
 ## Refusals
 
 A non-OK storage answer is `LwsError`, with `status` and the server's `problem`. When the server names a denial, `error.code` is one of `consent_required`, `insufficient_scope`, `invalid_token`, `invalid_client`, `login_required` or `invalid_target`, and `error.message` is the server's sentence for the person: show it as it is. A 422 carries the shape `violations` on `error.problem.violations`. A read the grant does not cover is a plain 404, the same as a missing document. A page on another origin cannot read `WWW-Authenticate`, so there a 404 has no code.

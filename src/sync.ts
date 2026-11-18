@@ -1,0 +1,964 @@
+/**
+ * Offline-first sync for one shape: the app reads and writes a copy kept on the device, and the SDK stores the writes
+ * in the background. Built on TanStack DB (the collections the app reads) and its offline transactions (the outbox,
+ * the leading tab and retries). The SDK adds what is Hypersona's: LWS requests with `If-Match`, safe retries with
+ * `Idempotency-Key`, a merge per property on a conflict, and the device copy.
+ *
+ * The device copy is the person's own data in their browser. It is kept per server, persona and shape, and
+ * `disconnect()` removes it with the outbox. It never holds a token.
+ */
+import { createCollection } from '@tanstack/db'
+import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
+import { IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, startOfflineExecutor } from '@tanstack/offline-transactions'
+import type { LeaderElection, OfflineExecutor, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
+import type { Client, Collection, Entity, Remembered, TitledContainer } from './client.js'
+import { ClientViolationError, inParallel } from './client.js'
+import { LwsError } from './lws.js'
+import type { Member } from './lws.js'
+import type { ShapeBinding } from './shape.js'
+import { ShapeMismatchError } from './shape.js'
+
+const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
+const MUTATION = 'hypersona'
+const SNAPSHOT_VERSION = 1
+
+/** One document of the shape, as the app reads it. */
+export interface Row<T> {
+  /** Stable key: the document's `@id`. A new row gets a `urn:uuid:` that it keeps once stored. */
+  key: string
+  /** The stored resource, once the server has it. */
+  resource?: string
+  /** The key of the folder the row is in, or undefined for the home container. */
+  folder?: string
+  data: T
+}
+
+/** A titled container inside the home container, such as a list in a to-do app. */
+export interface Folder {
+  /** Stable key: the container's IRI, or a `urn:uuid:` until the server has made it. */
+  key: string
+  /** The container, once the server has made it. */
+  container?: string
+  title: string
+}
+
+/**
+ * Where a row or folder stands. `saving`: a write is under way. `waiting`: it could not be stored yet (offline, the
+ * server busy, the connection ended) and is retried. `failed`: the server refused it for good. `conflict`: someone else
+ * changed the same property, and the stored value is shown.
+ */
+export type SyncStatus = 'synced' | 'saving' | 'waiting' | 'failed' | 'conflict'
+
+/** What a write does to a row or folder. */
+export type WriteKind = 'insert' | 'update' | 'delete'
+
+/** Passed to `onConflict` when this device and another writer changed the same property to different values. */
+export interface Conflict<T> {
+  key: string
+  property: keyof T & string
+  /** The value both sides started from. */
+  base: unknown
+  mine: unknown
+  theirs: unknown
+}
+
+/** A conflict that kept the stored value. `useMine(key)` writes this device's values after all. */
+export interface KeptConflict<T> {
+  key: string
+  /** `update`: the stored values won over `mine`. `delete`: the row was deleted here but changed elsewhere. */
+  kind: 'update' | 'delete'
+  mine: Partial<Record<keyof T & string, unknown>>
+}
+
+/** A write the server refused for good. `retry(key)` sends it again, `dismiss(key)` drops it. */
+export interface FailedWrite<T = unknown> {
+  key: string
+  kind: WriteKind
+  /** The server's sentence, when it gave one. Show it as it is. */
+  detail?: string
+  status?: number
+  /**
+   * The row as this device wanted it, for an insert or an update. The rows show what is stored (a refused insert is
+   * not there), so an app that keeps showing the change until the person decides shows this.
+   */
+  wanted?: Row<T>
+}
+
+/** The device copy. `IndexedDBAdapter` and `LocalStorageAdapter` from `@tanstack/offline-transactions` fit. */
+export type DeviceStore = Pick<StorageAdapter, 'get' | 'set' | 'delete'>
+
+export interface SyncOptions<T> {
+  /** Title of the home container, as for `client.shape()`. */
+  container?: string
+  /** Passed to `client.shape()`, so a later open goes straight to the reads. */
+  remember?: Remembered
+  /** Earlier versions of the shape that this app reads too. Their documents are written back as the current version. */
+  alsoReads?: string[]
+  /** Reads the titled containers inside the home container as folders, and their members. */
+  folders?: boolean
+  /**
+   * Properties that hold the address of another row, such as a step's parent. The app sees and sets the row's key;
+   * the SDK stores the resource address, also for a row that was created offline.
+   */
+  references?: (keyof T & string)[]
+  /** The device copy. Defaults to IndexedDB, then localStorage, then memory. */
+  store?: DeviceStore
+  /** The outbox. Defaults to IndexedDB, then localStorage. Its keys are kept per server, persona and shape. */
+  outbox?: StorageAdapter
+  /** For tests and other platforms. */
+  leaderElection?: LeaderElection
+  onlineDetector?: OnlineDetector
+  /**
+   * Decides when both sides changed `property` to different values. Return `mine` or `theirs`; without an answer the
+   * stored value stays and the row is marked `conflict`.
+   */
+  onConflict?: (conflict: Conflict<T>) => 'mine' | 'theirs' | undefined
+  /** The server no longer accepts the token. Writes wait in the outbox; connect again and call `retryNow()`. */
+  onAuthRequired?: () => void
+  /** Milliseconds between freshness checks while the page is visible. 0 turns them off. Default 30 seconds. */
+  refreshEvery?: number
+  /** Tells other tabs of this app about changes. Default true where `BroadcastChannel` exists. */
+  broadcast?: boolean
+}
+
+export interface Synced<T> {
+  /** The rows, for `useLiveQuery` and other TanStack DB queries. */
+  readonly rows: DbCollection<Row<T>, string>
+  /** The folders, when `folders` is set. */
+  readonly folders: DbCollection<Folder, string>
+  /** Resolves when something can be shown: the device copy, or else the first read. */
+  readonly ready: Promise<void>
+  /** True once the first read from the server finished in this tab. */
+  readonly fresh: boolean
+  /** Adds a row and returns it at once. The server gets it in the background. */
+  insert(data: T, options?: { folder?: string }): Row<T>
+  /** Changes a row at once. A value of `undefined` takes the property out. */
+  update(key: string, patch: Partial<Record<keyof T & string, unknown>>): void
+  /** Deletes a row at once. */
+  remove(key: string): void
+  /** Adds a folder and returns it at once. Rows can go in it before the server has it. */
+  addFolder(title: string): Folder
+  status(key: string): SyncStatus
+  conflict(key: string): KeptConflict<T> | undefined
+  failure(key: string): FailedWrite<T> | undefined
+  /** Writes this device's values of a kept conflict after all. */
+  useMine(key: string): void
+  /** Sends a failed write again. */
+  retry(key: string): void
+  /** Forgets a failed write or a kept conflict. */
+  dismiss(key: string): void
+  /** Called whenever a status, conflict or failure changes. Returns a function that stops it. */
+  onStatus(listener: () => void): () => void
+  /** Writes not yet stored. */
+  pending(): number
+  /** Reads what changed on the server now. */
+  refresh(): Promise<void>
+  /** Retries waiting writes now, for example after connecting again. */
+  retryNow(): void
+  /** Waits until every write so far is stored, failed or in conflict. */
+  flush(): Promise<void>
+  /** Removes the device copy, the outbox and the remembered addresses of this persona, and stops. */
+  disconnect(): Promise<void>
+  /** Stops timers and listeners. The device copy stays. */
+  close(): void
+}
+
+interface Stored<T> {
+  key: string
+  resource: string
+  etag: string
+  modified: string
+  folder?: string
+  data: T
+}
+
+interface Snapshot<T> {
+  version: number
+  rows: Stored<T>[]
+  folders: Folder[]
+}
+
+type Handles = {
+  begin: () => void
+  write: (message: { type: WriteKind, value: never }) => void
+  commit: () => void
+}
+
+class RetryableError extends Error {
+  readonly status?: number
+
+  constructor(message: string, status?: number) {
+    super(message)
+    this.name = 'RetryableError'
+    this.status = status
+  }
+}
+
+/**
+ * Opens the offline-first copy of one shape. Returns at once: the rows come from the device copy when there is one,
+ * and the server is read in the background.
+ */
+export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: SyncOptions<T> = {}): Synced<T> {
+  const title = options.container ?? `${binding.name}s`
+  const id = `hypersona ${JSON.stringify([client.base, client.persona, binding.iri, title])}`
+  const store = options.store ?? defaultStore()
+  const references = new Set<string>(options.references ?? [])
+  const shapes = [binding.iri, ...(options.alsoReads ?? [])]
+
+  /** What the server holds, as last read or written. The merge base. */
+  const stored = new Map<string, Stored<T>>()
+  const folderRows = new Map<string, Folder>()
+  const statuses = new Map<string, SyncStatus>()
+  const conflicts = new Map<string, KeptConflict<T>>()
+  const failures = new Map<string, FailedWrite<T> & { attempt: () => void }>()
+  const listeners = new Set<() => void>()
+  let rowHandles: Handles | undefined
+  let folderHandles: Handles | undefined
+  let home: Promise<Collection<T>> | undefined
+  let writesDone = 0
+  let running = 0
+  let closed = false
+  let fresh = false
+  let reading: Promise<void> | undefined
+
+  const notify = () => listeners.forEach(listener => {
+    try {
+      listener()
+    }
+    catch {
+      // A listener's failure is the app's; the sync goes on.
+    }
+  })
+
+  const setStatus = (keys: string[], status: SyncStatus | undefined) => {
+    for (const key of keys) {
+      if (status === undefined || status === 'synced') statuses.delete(key)
+      else statuses.set(key, status)
+    }
+    notify()
+  }
+
+  let markRowsReady: () => void = () => undefined
+  let markFoldersReady: () => void = () => undefined
+  const rowsReady = new Promise<void>(resolve => markRowsReady = resolve)
+
+  const rows = createCollection<Row<T>, string>({
+    id: `${id} rows`,
+    getKey: row => row.key,
+    startSync: true,
+    gcTime: Number.POSITIVE_INFINITY,
+    sync: {
+      rowUpdateMode: 'full',
+      sync: ({ begin, write, commit, markReady }) => {
+        rowHandles = { begin, write: write as Handles['write'], commit }
+        markRowsReady = () => {
+          markReady()
+        }
+        return () => {
+          rowHandles = undefined
+        }
+      },
+    },
+  })
+
+  const folders = createCollection<Folder, string>({
+    id: `${id} folders`,
+    getKey: folder => folder.key,
+    startSync: true,
+    gcTime: Number.POSITIVE_INFINITY,
+    sync: {
+      rowUpdateMode: 'full',
+      sync: ({ begin, write, commit, markReady }) => {
+        folderHandles = { begin, write: write as Handles['write'], commit }
+        markFoldersReady = () => markReady()
+        return () => {
+          folderHandles = undefined
+        }
+      },
+    },
+  })
+  // Keep both collections syncing while this object is open, whether or not a query watches them.
+  const unsubscribeRows = rows.subscribeChanges(() => undefined)
+  const unsubscribeFolders = folders.subscribeChanges(() => undefined)
+
+  const executor: OfflineExecutor = startOfflineExecutor({
+    collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
+    mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => persist(transaction.mutations as PendingMutation[], idempotencyKey) },
+    // The outbox is scoped to this sync, so disconnecting one persona or shape leaves the others' writes alone.
+    ...withOutbox(options.outbox ?? defaultOutbox(), id),
+    ...(options.leaderElection === undefined ? {} : { leaderElection: options.leaderElection }),
+    ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
+    shouldRetry: error => error instanceof RetryableError ? true : undefined,
+  })
+
+  const forgetHome = () => {
+    home = undefined
+  }
+
+  const collection = (): Promise<Collection<T>> => {
+    home ??= client.shape(binding, { container: title, ...(options.remember === undefined ? {} : { remember: options.remember }) })
+      .catch(error => {
+        home = undefined
+        throw error
+      })
+    return home
+  }
+
+  // ---- The synced state -------------------------------------------------------------------------------------------
+
+  const rowOf = (entry: Stored<T>): Row<T> => ({
+    key: entry.key,
+    resource: entry.resource,
+    ...(entry.folder === undefined ? {} : { folder: entry.folder }),
+    data: toKeys(entry.data),
+  })
+
+  /** Reference values as the app sees them: the key of the row a stored address names. */
+  const toKeys = (data: T): T => {
+    if (references.size === 0) return data
+    const byResource = new Map([...stored.values()].map(entry => [entry.resource, entry.key]))
+    const out = { ...data } as Record<string, unknown>
+    for (const name of references) {
+      const value = out[name]
+      if (typeof value === 'string' && byResource.has(value)) out[name] = byResource.get(value)
+    }
+    return out as T
+  }
+
+  /** Reference values as the server stores them: the address of the row a key names. */
+  const toAddresses = (data: Record<string, unknown>): Record<string, unknown> => {
+    if (references.size === 0) return data
+    const out = { ...data }
+    for (const name of references) {
+      const value = out[name]
+      if (typeof value === 'string' && stored.has(value)) out[name] = stored.get(value)!.resource
+    }
+    return out
+  }
+
+  const applyRows = (changes: { type: WriteKind, row: Row<T> }[]) => {
+    if (changes.length === 0 || rowHandles === undefined) return
+    rowHandles.begin()
+    for (const change of changes) rowHandles.write({ type: change.type, value: change.row as never })
+    rowHandles.commit()
+  }
+
+  const applyFolders = (changes: { type: WriteKind, folder: Folder }[]) => {
+    if (changes.length === 0 || folderHandles === undefined) return
+    folderHandles.begin()
+    for (const change of changes) folderHandles.write({ type: change.type, value: change.folder as never })
+    folderHandles.commit()
+  }
+
+  /** Puts one stored entry in place, in the merge base and in the synced rows. */
+  const keep = (entry: Stored<T>) => {
+    const had = stored.has(entry.key)
+    stored.set(entry.key, entry)
+    applyRows([{ type: had ? 'update' : 'insert', row: rowOf(entry) }])
+    saveSoon()
+  }
+
+  const drop = (key: string) => {
+    const entry = stored.get(key)
+    if (entry === undefined) return
+    stored.delete(key)
+    applyRows([{ type: 'delete', row: rowOf(entry) }])
+    saveSoon()
+  }
+
+  // ---- The device copy and other tabs -----------------------------------------------------------------------------
+
+  const channel = (options.broadcast ?? true) && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(id) : undefined
+  let saving: ReturnType<typeof setTimeout> | undefined
+
+  const save = async () => {
+    saving = undefined
+    if (closed) return
+    const snapshot: Snapshot<T> = { version: SNAPSHOT_VERSION, rows: [...stored.values()], folders: [...folderRows.values()].filter(folder => folder.container !== undefined) }
+    try {
+      await store.set(id, JSON.stringify(snapshot))
+      channel?.postMessage('changed')
+    }
+    catch {
+      // A full or refused store only means the next open reads the server first.
+    }
+  }
+
+  const saveSoon = () => {
+    saving ??= setTimeout(() => void save(), 200)
+  }
+
+  /** Brings the synced state to a snapshot: the device copy at start, or what another tab saved. */
+  const adopt = (snapshot: Snapshot<T>) => {
+    const nextFolders = new Map(snapshot.folders.map(folder => [folder.key, folder]))
+    applyFolders([
+      ...[...folderRows.values()].filter(folder => folder.container !== undefined && !nextFolders.has(folder.key)).map(folder => ({ type: 'delete' as const, folder })),
+      ...[...nextFolders.values()].map(folder => ({ type: folderRows.has(folder.key) ? 'update' as const : 'insert' as const, folder })),
+    ])
+    for (const folder of folderRows.values()) if (folder.container !== undefined && !nextFolders.has(folder.key)) folderRows.delete(folder.key)
+    nextFolders.forEach((folder, key) => folderRows.set(key, folder))
+    const next = new Map(snapshot.rows.map(entry => [entry.key, entry]))
+    const gone = [...stored.values()].filter(entry => !next.has(entry.key))
+    const changed = [...next.values()].filter(entry => JSON.stringify(stored.get(entry.key)) !== JSON.stringify(entry))
+    const types = new Map(changed.map(entry => [entry.key, stored.has(entry.key) ? 'update' as const : 'insert' as const]))
+    gone.forEach(entry => stored.delete(entry.key))
+    changed.forEach(entry => stored.set(entry.key, entry))
+    applyRows([
+      ...gone.map(entry => ({ type: 'delete' as const, row: rowOf(entry) })),
+      ...changed.map(entry => ({ type: types.get(entry.key)!, row: rowOf(entry) })),
+    ])
+  }
+
+  const loadSnapshot = async (): Promise<boolean> => {
+    let text: string | null
+    try {
+      text = await store.get(id)
+    }
+    catch {
+      return false
+    }
+    if (!text) return false
+    try {
+      const snapshot = JSON.parse(text) as Snapshot<T>
+      if (snapshot.version !== SNAPSHOT_VERSION || !Array.isArray(snapshot.rows) || !Array.isArray(snapshot.folders)) return false
+      adopt(snapshot)
+      return true
+    }
+    catch {
+      return false
+    }
+  }
+
+  channel?.addEventListener('message', () => {
+    // Another tab wrote or read: take its copy instead of asking the server again.
+    if (running === 0) void loadSnapshot()
+  })
+
+  // ---- Reading the server -----------------------------------------------------------------------------------------
+
+  const search = async (endpoint: string): Promise<Member[]> => {
+    const { lws } = client
+    try {
+      return (await lws.search(endpoint, { [CONFORMS_TO]: [shapes] })).flatMap(page => page.items)
+    }
+    catch (error) {
+      if (shapes.length === 1 || !(error instanceof LwsError) || error.status === 401) throw error
+      // The grant may not cover an earlier version: search for the current one alone.
+      return (await lws.search(endpoint, { [CONFORMS_TO]: [binding.iri] })).flatMap(page => page.items)
+    }
+  }
+
+  const read = async (lookAgain = true): Promise<void> => {
+    const writes = writesDone
+    const home = await collection()
+    const { lws } = client
+    let contents: Awaited<ReturnType<Client['contents']>>
+    let found: Member[]
+    try {
+      [contents, found] = await Promise.all([
+        client.contents(home.container),
+        home.search === undefined ? Promise.resolve([] as Member[]) : search(home.search),
+      ])
+    }
+    catch (error) {
+      // A remembered home that is gone: forget it and look it up once more.
+      if (!lookAgain || options.remember === undefined || !(error instanceof LwsError) || error.status !== 404) throw error
+      home.forget()
+      forgetHome()
+      return read(false)
+    }
+    const titled: TitledContainer[] = options.folders ? contents.containers.filter(container => container.title !== undefined) : []
+    const listed = await inParallel(titled, async folder => ({ folder, pages: await lws.list(folder.container) }))
+    const place = new Map<string, string | undefined>()
+    const modified = new Map<string, string>()
+    const members = [
+      ...contents.members.map(member => ({ member, folder: undefined as string | undefined })),
+      ...listed.flatMap(({ folder, pages }) => pages.flatMap(page => page.items).map(member => ({ member, folder: folder.container }))),
+    ]
+    for (const { member, folder } of members.filter(({ member }) => !member.type.includes('Container'))) {
+      place.set(member.id, folder)
+      modified.set(member.id, member.modified)
+    }
+    found.forEach(member => modified.set(member.id, member.modified))
+
+    const byResource = new Map([...stored.values()].map(entry => [entry.resource, entry]))
+    const folderKey = (container: string | undefined): string | undefined => {
+      if (container === undefined) return undefined
+      return [...folderRows.values()].find(folder => folder.container === container)?.key ?? container
+    }
+    const fetched = await inParallel([...modified], async ([resource, stamp]): Promise<Stored<T> | undefined> => {
+      const known = byResource.get(resource)
+      const folder = folderKey(place.get(resource))
+      if (known !== undefined && stamp !== '' && known.modified === stamp) {
+        return { ...known, ...(folder === undefined ? { folder: undefined } : { folder }) }
+      }
+      let entity: Entity<T> | 'unchanged'
+      try {
+        entity = known === undefined ? await home.read(resource) : await home.readIfChanged(resource, known.etag)
+      }
+      catch (error) {
+        if (error instanceof ShapeMismatchError || (error instanceof LwsError && error.status === 404)) return undefined
+        throw error
+      }
+      if (entity === 'unchanged') return { ...known!, modified: stamp, folder }
+      return { key: known?.key ?? entity.id, resource, etag: entity.etag, modified: stamp, folder, data: entity.data }
+    })
+    if (writes !== writesDone || running > 0) {
+      // A write landed while this read ran, so the read may predate it. The next read shows what is stored.
+      setTimeout(() => void refresh().catch(() => undefined), 0)
+      return
+    }
+    // Two resources with one @id keep apart by their address.
+    const seen = new Set<string>()
+    const next: Stored<T>[] = []
+    for (const entry of fetched) {
+      if (entry === undefined) continue
+      const key = seen.has(entry.key) ? entry.resource : entry.key
+      seen.add(key)
+      next.push({ ...entry, key })
+    }
+    const nextFolders: Folder[] = titled.map(folder => {
+      const known = [...folderRows.values()].find(row => row.container === folder.container)
+      return { key: known?.key ?? folder.container, container: folder.container, title: folder.title! }
+    })
+    adopt({ version: SNAPSHOT_VERSION, rows: next, folders: nextFolders })
+    fresh = true
+    saveSoon()
+  }
+
+  const refresh = async (): Promise<void> => {
+    if (closed) return
+    reading ??= read()
+      .catch((error: unknown) => {
+        if (error instanceof LwsError && error.status === 401) options.onAuthRequired?.()
+        throw error
+      })
+      .finally(() => reading = undefined)
+    return reading
+  }
+
+  // ---- Writing ----------------------------------------------------------------------------------------------------
+
+  const classify = (error: unknown, keys: string[], kind: FailedWrite['kind'], attempt: () => void, wanted?: Row<T>): never => {
+    if (error instanceof LwsError) {
+      const status = error.status
+      if (status === 401) {
+        options.onAuthRequired?.()
+        setStatus(keys, 'waiting')
+        throw new RetryableError('The connection to Hypersona has ended', status)
+      }
+      // 409 on a create is the server still working on the same Idempotency-Key; any other 409 is a real conflict.
+      const inFlight = status === 409 && kind === 'insert'
+      if (status === 408 || inFlight || status === 425 || status === 429 || status >= 500) {
+        setStatus(keys, 'waiting')
+        throw new RetryableError(error.message, status)
+      }
+      record(keys, { kind, status, ...(error.problem.detail === undefined ? {} : { detail: error.problem.detail }), ...(wanted === undefined ? {} : { wanted }) }, attempt)
+      throw new NonRetriableError(error.message)
+    }
+    if (error instanceof ClientViolationError || error instanceof ShapeMismatchError || error instanceof RangeError) {
+      record(keys, { kind, detail: error.message, ...(wanted === undefined ? {} : { wanted }) }, attempt)
+      throw new NonRetriableError(error.message)
+    }
+    // A network failure: fetch rejects with a TypeError, and other errors are treated alike.
+    setStatus(keys, 'waiting')
+    throw new RetryableError(error instanceof Error ? error.message : String(error))
+  }
+
+  const record = (keys: string[], failure: Omit<FailedWrite<T>, 'key'>, attempt: () => void) => {
+    for (const key of keys) failures.set(key, { key, ...failure, attempt })
+    setStatus(keys, 'failed')
+  }
+
+  const persist = async (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
+    running++
+    try {
+      // One after the other: a folder is made before the rows that go in it.
+      await sequentially(mutations, (mutation, index) => {
+        const key = `${idempotencyKey}.${index}`
+        return (mutation.collection as unknown) === folders
+          ? persistFolder(mutation as unknown as PendingMutation<Folder>, key)
+          : persistRow(mutation as unknown as PendingMutation<Row<T>>, key)
+      })
+    }
+    finally {
+      running--
+      writesDone++
+    }
+  }
+
+  const persistFolder = async (mutation: PendingMutation<Folder>, idempotencyKey: string) => {
+    if (mutation.type !== 'insert') return
+    const folder = mutation.modified
+    const home = await collection().catch(error => classify(error, [folder.key], 'insert', () => addFolderAgain(folder)))
+    let made: TitledContainer
+    try {
+      made = await client.createContainer(home.container, folder.title, { idempotencyKey })
+    }
+    catch (error) {
+      return classify(error, [folder.key], 'insert', () => addFolderAgain(folder))
+    }
+    const done: Folder = { key: folder.key, container: made.container, title: folder.title }
+    folderRows.set(folder.key, done)
+    applyFolders([{ type: 'insert', folder: done }])
+    setStatus([folder.key], 'synced')
+    saveSoon()
+  }
+
+  const containerOf = (home: Collection<T>, folder: string | undefined): string => {
+    if (folder === undefined) return home.container
+    const known = folderRows.get(folder)
+    if (known?.container !== undefined) return known.container
+    if (folder.startsWith('urn:uuid:')) {
+      // The folder's own write runs first; if it failed, this one cannot go anywhere.
+      throw new ClientViolationError([{ path: 'folder', message: 'is a folder that was not stored' }])
+    }
+    return folder
+  }
+
+  const persistRow = async (mutation: PendingMutation<Row<T>>, idempotencyKey: string) => {
+    const key = mutation.key as string
+    const again = (type: FailedWrite['kind']) => () => {
+      if (type === 'insert') insertAgain(mutation.modified)
+      else if (type === 'update') updateAgain(key, changesOf(mutation))
+      else remove(key)
+    }
+    const kind = mutation.type as FailedWrite['kind']
+    const wanted = kind === 'delete' ? undefined : mutation.modified
+    const home = await collection().catch(error => classify(error, [key], kind, again(kind), wanted))
+    try {
+      if (mutation.type === 'insert') {
+        const row = mutation.modified
+        const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T, { id: key, idempotencyKey })
+        keep({ key, resource: entity.resource, etag: entity.etag, modified: '', folder: row.folder, data: entity.data })
+        setStatus([key], 'synced')
+        return
+      }
+      if (mutation.type === 'delete') {
+        await removeStored(home, key)
+        return
+      }
+      await updateStored(home, key, changesOf(mutation), ((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>)
+    }
+    catch (error) {
+      if (error instanceof RetryableError || error instanceof NonRetriableError) throw error
+      return classify(error, [key], kind, again(kind), wanted)
+    }
+  }
+
+  /** The properties this mutation changed, from the row before it to the row after. `undefined` removes one. */
+  const changesOf = (mutation: PendingMutation<Row<T>>): Partial<Record<keyof T & string, unknown>> => {
+    const before = ((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>
+    const after = (mutation.modified.data ?? {}) as Record<string, unknown>
+    const changes: Record<string, unknown> = {}
+    for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
+      if (!same(before[name], after[name])) changes[name] = after[name]
+    }
+    return changes as Partial<Record<keyof T & string, unknown>>
+  }
+
+  /** This device's changes on top of what is stored now. A property both sides changed stays stored unless `onConflict` says mine. */
+  const mergeMine = (key: string, original: Record<string, unknown>, theirs: Record<string, unknown>,
+    mine: Partial<Record<keyof T & string, unknown>>, kept: Record<string, unknown>): Record<string, unknown> => {
+    const merged: Record<string, unknown> = { ...theirs }
+    for (const [name, value] of Object.entries(mine)) {
+      const changedThere = !same(original[name], theirs[name])
+      if (changedThere && !same(value, theirs[name])) {
+        const answer = options.onConflict?.({ key, property: name as keyof T & string, base: original[name], mine: value, theirs: theirs[name] })
+        // Without an answer the stored value stays and the row is marked; 'theirs' keeps it without a mark.
+        if (answer === undefined) kept[name] = value
+        if (answer !== 'mine') continue
+      }
+      if (value === undefined) delete merged[name]
+      else merged[name] = value
+    }
+    return merged
+  }
+
+  /**
+   * Stores this device's changes. `original` is the row as this device saw it when the change was made: the base of
+   * the merge, so a value another writer stored in the meantime is a conflict and is never overwritten silently.
+   */
+  const updateStored = async (home: Collection<T>, key: string, mine: Partial<Record<keyof T & string, unknown>>, original: Record<string, unknown>) => {
+    const base = stored.get(key)
+    if (base === undefined) {
+      record([key], { kind: 'update', detail: 'This was not stored, so it cannot be changed.' }, () => undefined)
+      throw new NonRetriableError(`${key} is not stored`)
+    }
+    const kept: Record<string, unknown> = {}
+    const attempt = async (latest: Stored<T>, left: number): Promise<void> => {
+      if (left === 0) {
+        setStatus([key], 'waiting')
+        throw new RetryableError(`${key} kept changing while it was saved`)
+      }
+      const theirs = toKeys(latest.data) as Record<string, unknown>
+      const merged = mergeMine(key, original, theirs, mine, kept)
+      if (same(merged, theirs)) {
+        // Nothing left to write: either the server already holds it, or the stored values won.
+        keep(latest)
+        settle(key, kept, 'update')
+        return
+      }
+      try {
+        const entity = await home.update(entityOf(latest), toAddresses(merged) as T)
+        keep({ ...latest, etag: entity.etag, modified: '', data: entity.data })
+        settle(key, kept, 'update')
+      }
+      catch (error) {
+        if (error instanceof LwsError && error.status === 412) {
+          // Someone stored it first. Read what is there and merge again.
+          const now = await home.read(latest.resource)
+          const next = { ...latest, etag: now.etag, modified: '', data: now.data }
+          keep(next)
+          return attempt(next, left - 1)
+        }
+        if (error instanceof LwsError && error.status === 404) {
+          drop(key)
+          record([key], { kind: 'update', status: 404, detail: 'This was deleted elsewhere.' }, () => undefined)
+          throw new NonRetriableError(`${key} was deleted`)
+        }
+        throw error
+      }
+    }
+    return attempt(base, 4)
+  }
+
+  const removeStored = async (home: Collection<T>, key: string) => {
+    const latest = stored.get(key)
+    if (latest === undefined) {
+      setStatus([key], 'synced')
+      return
+    }
+    try {
+      await home.remove(entityOf(latest))
+      drop(key)
+      setStatus([key], 'synced')
+    }
+    catch (error) {
+      if (error instanceof LwsError && error.status === 404) {
+        drop(key)
+        setStatus([key], 'synced')
+        return
+      }
+      if (error instanceof LwsError && error.status === 412) {
+        // Changed elsewhere after this device saw it: the stored version stays and the person decides.
+        const now = await home.read(latest.resource)
+        keep({ ...latest, etag: now.etag, modified: '', data: now.data })
+        conflicts.set(key, { key, kind: 'delete', mine: {} })
+        setStatus([key], 'conflict')
+        return
+      }
+      throw error
+    }
+  }
+
+  const settle = (key: string, kept: Record<string, unknown>, kind: KeptConflict<T>['kind']) => {
+    if (Object.keys(kept).length > 0) {
+      conflicts.set(key, { key, kind, mine: kept as KeptConflict<T>['mine'] })
+      setStatus([key], 'conflict')
+    }
+    else {
+      setStatus([key], 'synced')
+    }
+  }
+
+  const entityOf = (entry: Stored<T>): Entity<T> => ({ resource: entry.resource, id: entry.key, etag: entry.etag, data: entry.data, raw: { text: '', mediaType: '' } })
+
+  const transact = (keys: string[], change: () => void) => {
+    if (closed) throw new Error('This sync is closed')
+    const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false })
+    transaction.mutate(change)
+    setStatus(keys, 'saving')
+    keys.forEach(key => failures.delete(key))
+    void transaction.commit().catch(() => {
+      // The failure is on the row's status; the optimistic change is rolled back by TanStack DB.
+    })
+  }
+
+  const insertAgain = (row: Row<T>) => transact([row.key], () => rows.insert(row))
+  const addFolderAgain = (folder: Folder) => transact([folder.key], () => folders.insert(folder))
+  const updateAgain = (key: string, patch: Partial<Record<keyof T & string, unknown>>) => update(key, patch)
+
+  const insert = (data: T, insertOptions: { folder?: string } = {}): Row<T> => {
+    const row: Row<T> = { key: `urn:uuid:${crypto.randomUUID()}`, ...(insertOptions.folder === undefined ? {} : { folder: insertOptions.folder }), data }
+    insertAgain(row)
+    return row
+  }
+
+  const update = (key: string, patch: Partial<Record<keyof T & string, unknown>>) => {
+    conflicts.delete(key)
+    transact([key], () => rows.update(key, draft => {
+      const data = draft.data as Record<string, unknown>
+      for (const [name, value] of Object.entries(patch)) {
+        if (value === undefined) delete data[name]
+        else data[name] = value
+      }
+    }))
+  }
+
+  const remove = (key: string) => {
+    conflicts.delete(key)
+    transact([key], () => rows.delete(key))
+  }
+
+  // ---- Freshness --------------------------------------------------------------------------------------------------
+
+  const every = options.refreshEvery ?? 30_000
+  const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
+  const timer = every > 0 ? setInterval(() => {
+    if (visible()) void refresh().catch(() => undefined)
+  }, every) : undefined
+  const onVisible = () => {
+    if (visible()) void refresh().catch(() => undefined)
+  }
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
+  if (typeof window !== 'undefined') window.addEventListener('online', onVisible)
+
+  const ready = (async () => {
+    await executor.waitForInit().catch(() => undefined)
+    const fromDevice = await loadSnapshot()
+    markRowsReady()
+    markFoldersReady()
+    const first = refresh()
+    if (!fromDevice) await first
+    else first.catch(() => undefined)
+  })()
+  void rowsReady
+
+  const close = () => {
+    if (closed) return
+    closed = true
+    if (timer !== undefined) clearInterval(timer)
+    if (saving !== undefined) clearTimeout(saving)
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
+    if (typeof window !== 'undefined') window.removeEventListener('online', onVisible)
+    channel?.close()
+    unsubscribeRows.unsubscribe()
+    unsubscribeFolders.unsubscribe()
+    executor.dispose()
+  }
+
+  return {
+    rows,
+    folders,
+    ready,
+    get fresh() {
+      return fresh
+    },
+    insert,
+    update,
+    remove,
+    addFolder(folderTitle) {
+      const folder: Folder = { key: `urn:uuid:${crypto.randomUUID()}`, title: folderTitle.trim() }
+      folderRows.set(folder.key, folder)
+      addFolderAgain(folder)
+      return folder
+    },
+    status: key => statuses.get(key) ?? 'synced',
+    conflict: key => conflicts.get(key),
+    failure(key) {
+      const failure = failures.get(key)
+      if (failure === undefined) return undefined
+      const { attempt: _attempt, ...shown } = failure
+      return shown
+    },
+    useMine(key) {
+      const kept = conflicts.get(key)
+      if (kept === undefined) return
+      conflicts.delete(key)
+      if (kept.kind === 'delete') remove(key)
+      else update(key, kept.mine)
+    },
+    retry(key) {
+      const failure = failures.get(key)
+      if (failure === undefined) return
+      failures.delete(key)
+      failure.attempt()
+    },
+    dismiss(key) {
+      failures.delete(key)
+      conflicts.delete(key)
+      setStatus([key], 'synced')
+    },
+    onStatus(listener) {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    pending: () => executor.getPendingCount() + executor.getRunningCount(),
+    refresh,
+    retryNow() {
+      executor.getOnlineDetector().notifyOnline()
+    },
+    async flush() {
+      // Settled means stored, failed, in conflict or waiting for the network: nothing is still being sent.
+      const busy = () => running > 0 || [...statuses.values()].includes('saving')
+        || executor.getRunningCount() > 0
+      const settled = async (): Promise<void> => {
+        if (closed || !busy()) return
+        await new Promise(resolve => setTimeout(resolve, 10))
+        return settled()
+      }
+      await settled()
+    },
+    async disconnect() {
+      // Where the shape lives is remembered per persona; a disconnect forgets it with the copy.
+      await home?.then(found => found.forget()).catch(() => undefined)
+      // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
+      await executor.clearOutbox().catch(() => undefined)
+      close()
+      await store.delete(id).catch(() => undefined)
+      stored.clear()
+    },
+    close,
+  }
+}
+
+/** The outbox to use, or none (TanStack's own pick), with its keys kept apart under this sync's id. */
+function withOutbox(adapter: StorageAdapter | undefined, scope: string): { storage?: StorageAdapter } {
+  return adapter === undefined ? {} : { storage: scoped(adapter, scope) }
+}
+
+function defaultOutbox(): StorageAdapter | undefined {
+  if (typeof indexedDB !== 'undefined') return new IndexedDBAdapter('hypersona-outbox', 'transactions')
+  if (typeof localStorage !== 'undefined') return new LocalStorageAdapter('hypersona-outbox:')
+  return undefined
+}
+
+/** A view of `adapter` that only sees, and only clears, the keys under `scope`. */
+function scoped(adapter: StorageAdapter, scope: string): StorageAdapter {
+  const prefix = `${scope}|`
+  const keys = async () => (await adapter.keys()).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
+  return {
+    get: key => adapter.get(prefix + key),
+    set: (key, value) => adapter.set(prefix + key, value),
+    delete: key => adapter.delete(prefix + key),
+    keys,
+    clear: async () => {
+      await sequentially(await keys(), key => adapter.delete(prefix + key))
+    },
+  }
+}
+
+/** Runs `step` for each item in turn, each after the one before has finished. */
+function sequentially<I>(items: I[], step: (item: I, index: number) => Promise<void>): Promise<void> {
+  return items.reduce<Promise<void>>((before, item, index) => before.then(() => step(item, index)), Promise.resolve())
+}
+
+function same(left: unknown, right: unknown): boolean {
+  return JSON.stringify(left) === JSON.stringify(right)
+}
+
+function defaultStore(): DeviceStore {
+  if (typeof indexedDB !== 'undefined') return new IndexedDBAdapter('hypersona-sync', 'copies')
+  if (typeof localStorage !== 'undefined') return new LocalStorageAdapter('hypersona-sync:')
+  const memory = new Map<string, string>()
+  return {
+    get: async key => memory.get(key) ?? null,
+    set: async (key, value) => {
+      memory.set(key, value)
+    },
+    delete: async (key) => {
+      memory.delete(key)
+    },
+  }
+}
