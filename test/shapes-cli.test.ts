@@ -65,29 +65,14 @@ describe('hypersona shapes (fake service)', () => {
     expect(err).toEqual(['error wrong_package_iri: The package IRI must be X.', 'error invalid_version: Three numbers.', 'hint no_target_class: Shape Thing has no class.'])
   })
 
-  it('publish waits for the approval, prints the link and what changed, and exits 3', async () => {
-    const { fake, calls, out } = io(() => json(202, {
-      status: 'approval_needed', approvalUrl: `${BASE}/admin/developer/publishes/pub_1`, address: `${BASE}/shapes/ruben/recipes/1.1.0`,
-      report: {
-        ok: true, slug: 'recipes', version: '1.1.0', address: `${BASE}/shapes/ruben/recipes/1.1.0`, previous: '1.0.0', errors: [], hints: [],
-        changes: [{ shape: 'Recipe', property: 'servings', change: 'added', was: null, now: 'integer' }, { shape: 'Recipe', property: 'name', change: 'changed', was: 'a', now: 'b' }, { shape: 'Old', property: null, change: 'removed', was: null, now: null }],
-      },
+  it('publish prints the address and what changed', async () => {
+    const { fake, calls, out } = io(() => json(201, {
+      ok: true, slug: 'recipes', version: '1.1.0', address: `${BASE}/shapes/ruben/recipes/1.1.0`, previous: '1.0.0', errors: [], hints: [],
+      changes: [{ shape: 'Recipe', property: 'servings', change: 'added', was: null, now: 'integer' }, { shape: 'Recipe', property: 'name', change: 'changed', was: 'a', now: 'b' }, { shape: 'Old', property: null, change: 'removed', was: null, now: null }],
     }))
-    expect(await runShapes(['shapes', 'publish', packageFile(), '--base', BASE], fake)).toBe(3)
-    expect(calls[0]?.url).toBe(`${BASE}/shapes`)
-    expect(out).toEqual([`recipes 1.1.0 waits for your approval. Open ${BASE}/admin/developer/publishes/pub_1`, 'and approve it within 24 hours, then run this publish again to get its address.', 'Changes against 1.0.0:', '  added Recipe.servings', '  changed Recipe.name: a -> b', '  removed Old'])
-  })
-
-  it('publish prints the address once the person approved it', async () => {
-    const { fake, out } = io(() => json(201, { status: 'published', address: `${BASE}/shapes/ruben/recipes/1.1.0` }))
     expect(await runShapes(['shapes', 'publish', packageFile(), '--base', BASE], fake)).toBe(0)
-    expect(out).toEqual([`Published ${BASE}/shapes/ruben/recipes/1.1.0`, 'Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.'])
-  })
-
-  it('publish says when the waiting answer has no report', async () => {
-    const { fake, out } = io(() => json(202, { status: 'approval_needed', approvalUrl: `${BASE}/admin/developer/publishes/pub_2` }))
-    expect(await runShapes(['shapes', 'publish', packageFile(), '--base', BASE], fake)).toBe(3)
-    expect(out[0]).toBe(`The package waits for your approval. Open ${BASE}/admin/developer/publishes/pub_2`)
+    expect(calls[0]?.url).toBe(`${BASE}/shapes`)
+    expect(out).toEqual([`Published ${BASE}/shapes/ruben/recipes/1.1.0`, 'Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.', 'Changes against 1.0.0:', '  added Recipe.servings', '  changed Recipe.name: a -> b', '  removed Old'])
   })
 
   it('publish reports a refusal with its findings, or its sentence and code', async () => {
