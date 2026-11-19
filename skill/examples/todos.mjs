@@ -20,6 +20,6 @@ catch (error) {
   if (!(error instanceof LwsError)) throw error
   // The server's own sentence is written for the person. A 422 also lists what is wrong with the document.
   console.error(`Hypersona answered ${error.status}: ${error.problem?.detail ?? error.message}`)
-  for (const violation of error.problem?.violations ?? []) console.error(`- ${violation.property ?? ''} ${violation.message}`)
+  for (const violation of error.problem?.violations ?? []) console.error(`- ${violation.path ?? ''} ${violation.message}`)
   process.exitCode = 1
 }

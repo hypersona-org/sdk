@@ -18,7 +18,7 @@ The first version for developers outside the Hypersona team.
 - `assets/connect-button.css` and the two glyph files, for a page with no JavaScript.
 - `@hypersona/sdk/oauth`: the OAuth client on its own, with no dependencies, for a page without a bundler.
 - `LwsError.code`: the denial code (`consent_required`, `insufficient_scope`, `invalid_token`, `invalid_client`, `login_required`, `invalid_target`) from the problem body or the `WWW-Authenticate` challenge, and the server's sentence for the person as the message.
-- `skill/SKILL.md` and `skill/examples/`: an agent skill that tells a coding agent how to add Hypersona to an app and how to connect Claude, Claude Code and ChatGPT over MCP.
+- `skill/SKILL.md` and `skill/examples/`: an agent skill that tells a coding agent how to add Hypersona to an app and how to connect Claude, Claude Code and ChatGPT over MCP. Its first step is to pick a shape from ShapeHub and generate its binding before writing app code, with a to-do app that picks `todo` 1.2.0 as the worked example.
 - Apache-2.0 licence, this changelog, a support contact (info@thundr.be), and the package metadata for npm. The package stays `private` until it is published.
 
 ### Changed

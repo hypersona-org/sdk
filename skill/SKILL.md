@@ -25,7 +25,51 @@ Five terms, used exactly:
 - Use made-up data in examples and tests.
 - A type is not validity and a shape is not permission. The server decides; handle its answer.
 
-## 1. Install
+## 1. Pick a shape before you write app code
+
+Do this first, before you design any data model. The shape is the contract your app's data follows. When two apps use the same shape, a person's records work in both, so reuse one that exists instead of inventing your own fields.
+
+1. **List what ShapeHub holds.** `GET {base}/shapes` answers JSON with every listed package and its shapes; it needs no account. An agent connected over MCP can call `shapes` instead.
+
+   ```shell
+   curl -s {base}/shapes
+   ```
+
+   Each package has `slug`, `version` and `shapes`. Each shape has `iri`, `name`, `targetClass`, and the addresses of its `schema` and `context`.
+
+2. **Pick the shape that fits what the app stores.** Match on `name` and `targetClass` first, then read the `schema` to compare fields. A shape that fits loosely is still the right pick: leave out what you do not need and keep app-only state (window size, sort order) outside the person's data. Of several versions of one package, take the newest. Versions with the same first number are one kind of data, and a grant on one covers them all.
+
+3. **Generate the binding** from that shape's schema and context, and code against the generated type:
+
+   ```shell
+   npm install @hypersona/sdk
+   curl -s -o Thing.schema.json  '{schema address}'
+   curl -s -o Thing.context.jsonld '{context address}'
+   npx hypersona-typegen --schema Thing.schema.json --context Thing.context.jsonld \
+     --slug {slug} --version {version} --iri '{shape IRI}' --import @hypersona/sdk --out src/thing.ts
+   ```
+
+4. **Ask for that shape** in `access.datatypes` (step 5) and open it with `client.shape(...)` (step 6).
+
+Propose a new package only when no listed shape describes the thing at all, not because a field is missing or named differently. Tell the person which shapes you looked at and why none fits, then follow [Add a kind](#9-add-a-kind). Do not store the app's records with no shape.
+
+**Worked example.** The person asks: "Build me a to-do app that keeps my to-dos in Hypersona."
+
+- `GET {base}/shapes` lists package `todo` in versions 1.0.0, 1.1.0 and 1.2.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do.
+- The pick is `todo` 1.2.0, shape IRI `https://hypersona.org/shapehub/todo/1.2.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional `due`, `starred`, `description` and `stepOf` a to-do list shows.
+- Generate it:
+
+  ```shell
+  curl -s -o Todo.schema.json  {base}/shapes/todo/1.2.0/Todo.schema.json
+  curl -s -o Todo.context.jsonld {base}/shapes/todo/1.2.0/Todo.context.jsonld
+  npx hypersona-typegen --schema Todo.schema.json --context Todo.context.jsonld \
+    --slug todo --version 1.2.0 --iri 'https://hypersona.org/shapehub/todo/1.2.0#Todo' --import @hypersona/sdk --out src/todo.ts
+  ```
+
+- `src/todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://hypersona.org/shapehub/todo/1.2.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
+- Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona/sdk/todo` is a ready binding for `todo` 1.0.0, which is the same kind; use it when the app needs none of the 1.2.0 fields.
+
+## 2. Install
 
 ```shell
 npm install @hypersona/sdk
@@ -42,7 +86,7 @@ Node 22 or later, or any current browser. The package is ESM with TypeScript typ
 | `@hypersona/sdk/todo` | A ready binding for the `todo` 1.0.0 shape. |
 | `hypersona-typegen` (bin) | Generates a typed binding for any other shape. |
 
-## 2. Register the app
+## 3. Register the app
 
 A client is identified by the URL of its client metadata document, a JSON file your app serves. There is no client secret.
 
@@ -61,11 +105,11 @@ A client is identified by the URL of its client metadata document, a JSON file y
 
 The person registers it in Hypersona's developer area, `{base}/developer`. Until Hypersona reviews the app, only the account that registered it can connect it. Other accounts get `invalid_client`. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
 
-## 3. Discover the server
+## 4. Discover the server
 
 You need only `{base}`: `OAuthSession` reads `{base}/.well-known/oauth-authorization-server` itself. If you start from a resource address instead, a request with a rejected token gets HTTP 401 with `WWW-Authenticate: Bearer ... resource_metadata="..."`; `resourceMetadataFromChallenge` reads that address and `discover` follows it to the authorization server. Discovery needs no account and opens no document.
 
-## 4. Connect
+## 5. Connect
 
 Put one **Connect with Hypersona** button where the person chooses to keep their data in Hypersona. Keep the label word for word. It is not "Sign in with Hypersona": it gives your app access to data, it does not sign the person in to your app.
 
@@ -84,7 +128,7 @@ const session = new OAuthSession({
   redirectUri: `${location.origin}/`,
   store: sessionStorage,                         // the person comes back to a new page
   access: {
-    datatypes: ['https://hypersona.org/shapehub/todo/1.0.0#Todo'],
+    datatypes: ['https://hypersona.org/shapehub/todo/1.2.0#Todo'],   // the shape you picked in step 1
     actions: ['read', 'create', 'modify', 'delete'],
     purpose: 'Keep your to-dos in your persona',
   },
@@ -104,7 +148,9 @@ On press the element fires `hypersona-connect` (cancelable), shows its waiting s
 After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the persona's identifier, its storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier. The persona id is the path segment after `/p/` in `storage`:
 
 ```js
-const { storage, name } = session.connection()
+const connection = session.connection()        // undefined until complete() has run
+if (!connection) throw new Error('Not connected yet')
+const { storage, name } = connection
 const personaId = decodeURIComponent(new URL(storage).pathname.match(/\/p\/([^/]+)\/storage$/)[1])
 ```
 
@@ -118,11 +164,11 @@ Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (
 
 `examples/connect.html` is a complete page.
 
-## 5. Read and write a shape
+## 6. Read and write a shape
 
 ```js
 import { createClient } from '@hypersona/sdk'
-import { todoShape } from '@hypersona/sdk/todo'
+import { todoShape } from './todo.js'            // generated in step 1
 
 const client = createClient({ base: BASE, persona: personaId, auth: session })
 const todos = await client.shape(todoShape)      // finds or creates the container for this shape
@@ -133,15 +179,11 @@ const done = await todos.update(created, { ...created.data, actionStatus: 'Compl
 await todos.remove(done)
 ```
 
-For another shape, generate a binding from its ShapeHub package (`{base}/shapes` lists them):
-
-```shell
-npx hypersona-typegen --schema Thing.schema.json --context Thing.context.jsonld --slug thing --version 1.0.0 --iri '{shape IRI}' --out src/thing.ts
-```
+For any other shape, or a newer version, use the binding you generated in step 1 the same way.
 
 Typegen refuses shape features it cannot map (unions, arrays, nested objects and some constraints) with `UnsupportedShapeError`; it never drops a constraint silently. `examples/todos.mjs` is a complete Node program.
 
-## 6. Handle every refusal
+## 7. Handle every refusal
 
 Show the server's `error_description` to the person as it is: it is written for them. Never retry in a loop.
 
@@ -159,14 +201,14 @@ A read the grant does not cover is a plain HTTP 404, the same as a document that
 
 Other answers:
 
-- **422**: the document does not match its shape. Nothing was stored. `LwsError.problem.violations` lists each problem (`kind`, `property`, `message`). Fix the data.
+- **422**: the document does not match its shape. Nothing was stored. `LwsError.problem.violations` lists each problem (`path`, `kind`, `message`, `value`). Fix the data.
 - **412**: `If-Match` failed; someone changed the document. Read it again, then retry.
 - **409**: a container that still has members, or a patch that does not apply.
 - **503** with `Retry-After`: too many writes are waiting on one document. Wait that long once.
 
 In the SDK: a non-OK storage answer is `LwsError` (`status`, `problem`); a failed pre-check before sending is `ClientViolationError`; a stored document that does not fit the binding is `ShapeMismatchError`; an OAuth failure is `OAuthError` (`code`). None of their messages contain a token, code or verifier.
 
-## 7. Connect an agent over MCP
+## 8. Connect an agent over MCP
 
 The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Claude, Claude Code and ChatGPT are the clients Hypersona accepts today. The person connects, signs in, picks a persona and approves on the consent screen.
 
@@ -187,9 +229,9 @@ The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Claude, Claude Code 
 
 The agent usually starts with `whoami`, then `shapes` and `types` to learn what is there, then `find`, `browse` and `read`, and writes with `create_resource`, `replace_resource`, `update_facts` and `delete_resource`. A refused tool call carries the same codes as the table above, and an approval link to show the person.
 
-## 8. Add a kind
+## 9. Add a kind
 
-When the person needs data that no shape covers, an agent can publish a new kind for them. Reuse first: call `shapes` and pick a shape whose fields fit, even loosely. Data of a shared kind works with more apps. Draft a new kind only when none fits.
+When the person needs data that no shape covers, an agent can publish a new kind for them. Reuse first, as in step 1: data of a shared kind works with more apps. Draft a new kind only when no listed shape fits, even loosely.
 
 1. The person needs a developer name. Without one, `check_package` answers with a link to the developer area; give it to them and wait.
 2. Draft the package. The package IRI is `{base}/shapes/{developer}/{slug}` and every shape IRI is `{base}/shapes/{developer}/{slug}/{version}#{Name}`.
@@ -237,6 +279,7 @@ Then `create_resource` with `shape` `{base}/shapes/noor/reading-log/1.0.0#Readin
 
 ## Check your work
 
+- The app's records use a shape from `{base}/shapes`, or one the person approved publishing, and you can name it.
 - The Connect button reads "Connect with Hypersona", and a second press while waiting does nothing.
 - Coming back from Hypersona removes `code` and `state` from the address bar.
 - Saying no on the consent screen shows a message, not a crash.
