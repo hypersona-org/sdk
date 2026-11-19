@@ -22,6 +22,8 @@ interface Report {
   changes?: Change[]
 }
 interface Problem { detail?: string, code?: string, errors?: Finding[], hints?: Finding[] }
+/** What a publish came to: it waits for the person's approval (202), or it is published (201). */
+interface Asked { status: 'approval_needed' | 'published', approvalUrl?: string | null, address?: string | null, report?: Report | null }
 
 const USAGE = `Usage:
   hypersona shapes init <file> --developer <name> --package <name> [--base <url>]
@@ -29,11 +31,17 @@ const USAGE = `Usage:
   hypersona shapes publish <file> [--base <url>]
 
 check and publish read the service address from --base or HYPERSONA_BASE_URL,
-and the publish credential from HYPERSONA_PUBLISH_TOKEN.`
+and the publish credential from HYPERSONA_PUBLISH_TOKEN.
+
+You approve each publish. The first publish prints a link and exits 3; open it,
+approve, and run the same publish again to get the address.`
 
 const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/
 
-/** Runs \`hypersona shapes ...\` and returns the process exit code: 0 when fine, 1 on errors, 2 on wrong usage. */
+/**
+ * Runs \`hypersona shapes ...\` and returns the process exit code: 0 when fine, 1 on errors, 2 on wrong usage, and 3
+ * when a publish waits for the person's approval.
+ */
 export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
   const [group, command, file, ...rest] = argv
   if (group !== 'shapes' || !command || !['init', 'check', 'publish'].includes(command) || !file || file.startsWith('--')) {
@@ -87,9 +95,17 @@ export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
     io.err(`Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
     return 1
   }
+  return answered(command, response, io)
+}
+
+/** Reads the service's answer to a check or a publish. */
+async function answered(command: string, response: Response, io: ShapesIo): Promise<number> {
   const body = await json(response)
-  if (response.status === 200 || response.status === 201) {
-    return report(body as Report, command === 'publish', io)
+  if (command === 'publish' && (response.status === 201 || response.status === 202)) {
+    return asked(body as Asked, io)
+  }
+  if (command === 'check' && response.status === 200) {
+    return report(body as Report, io)
   }
   return refused(body as Problem, response.status, io)
 }
@@ -120,25 +136,46 @@ function safeAddress(base: string): boolean {
   return url.protocol === 'https:' || (url.protocol === 'http:' && (url.hostname === 'localhost' || url.hostname === '127.0.0.1'))
 }
 
-function report(result: Report, published: boolean, io: ShapesIo): number {
+/** A publish: published, or waiting for the person to approve it on the link. */
+function asked(result: Asked, io: ShapesIo): number {
+  if (result.status === 'published') {
+    io.out(`Published ${result.address}`)
+    io.out('Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.')
+    return 0
+  }
+  const checked = result.report
+  if (checked) {
+    findings(checked.errors ?? [], checked.hints ?? [], io)
+  }
+  const named = checked?.slug && checked.version ? `${checked.slug} ${checked.version}` : 'The package'
+  io.out(`${named} waits for your approval. Open ${result.approvalUrl}`)
+  io.out('and approve it within 24 hours, then run this publish again to get its address.')
+  if (checked) {
+    changes(checked, io)
+  }
+  return 3
+}
+
+function report(result: Report, io: ShapesIo): number {
   findings(result.errors ?? [], result.hints ?? [], io)
   if (!result.ok) {
     return 1
   }
-  io.out(published ? `Published ${result.address}` : `${result.slug} ${result.version} is fine. It would be published at ${result.address}`)
-  if (published) {
-    io.out('It works in your own account now, and for everyone after review.')
-  }
-  const changes = result.changes ?? []
+  io.out(`${result.slug} ${result.version} is fine. It would be published at ${result.address}`)
+  changes(result, io)
+  return 0
+}
+
+function changes(result: Report, io: ShapesIo): void {
+  const listed = result.changes ?? []
   if (result.previous) {
-    io.out(changes.length === 0 ? `No changes against ${result.previous}.` : `Changes against ${result.previous}:`)
+    io.out(listed.length === 0 ? `No changes against ${result.previous}.` : `Changes against ${result.previous}:`)
   }
-  for (const change of changes) {
+  for (const change of listed) {
     const what = change.property ? `${change.shape}.${change.property}` : change.shape
     const detail = change.change === 'changed' ? `: ${change.was} -> ${change.now}` : ''
     io.out(`  ${change.change} ${what}${detail}`)
   }
-  return 0
 }
 
 function findings(errors: Finding[], hints: Finding[], io: ShapesIo): void {
