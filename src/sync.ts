@@ -17,6 +17,10 @@ import { LwsError } from './lws.js'
 import type { Member, StorageNotification, Subscription } from './lws.js'
 import type { ShapeBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
+import type { FileData, FileKind } from './files.js'
+import { fileCollection } from './files.js'
+
+export type { FileData, FileKind } from './files.js'
 
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 const MUTATION = 'hypersona'
@@ -35,6 +39,8 @@ export interface Row<T> {
   resource?: string
   /** The key of the folder the row is in, or undefined for the home container. */
   folder?: string
+  /** Set on a row the type search found outside the home container and its folders, such as one another app made. */
+  elsewhere?: true
   data: T
 }
 
@@ -101,6 +107,11 @@ export interface SyncOptions<T> {
   alsoReads?: string[]
   /** Reads the titled containers inside the home container as folders, and their members. */
   folders?: boolean
+  /**
+   * Reads the shape wherever the type search finds it, with no home container: for a kind other apps or agents make,
+   * such as suggestions an agent leaves. No container is created, and `insert` is refused.
+   */
+  anywhere?: boolean
   /**
    * Properties that hold the address of another row, such as a step's parent. The app sees and sets the row's key;
    * the SDK stores the resource address, also for a row that was created offline.
@@ -191,6 +202,7 @@ interface Stored<T> {
   etag: string
   modified: string
   folder?: string
+  elsewhere?: true
   data: T
 }
 
@@ -226,6 +238,43 @@ class RetryableError extends Error {
  * and the server is read in the background.
  */
 export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: SyncOptions<T> = {}): Synced<T> {
+  return syncWith(client, {
+    iri: binding.iri,
+    name: binding.name,
+    open: title => client.shape(binding, {
+      container: title,
+      ...(options.remember === undefined ? {} : { remember: options.remember }),
+      ...(options.anywhere ? { anywhere: true } : {}),
+    }),
+    checkEach: false,
+  }, options)
+}
+
+/**
+ * Opens the offline-first copy of the files of one kind, such as Markdown documents. A row's data is the body and the
+ * metadata properties the kind names; a change to either is stored where it belongs, the body in the file and the
+ * properties in its metadata, and a conflict is merged per property, the body counting as one.
+ */
+export function openFileSync<D>(client: Client, kind: FileKind<D>, options: Omit<SyncOptions<FileData<D>>, 'alsoReads' | 'references' | 'remember'> = {}): Synced<FileData<D>> {
+  return syncWith(client, {
+    iri: kind.iri,
+    name: kind.name,
+    open: title => fileCollection(client, kind, { container: title, ...(options.anywhere ? { anywhere: true } : {}) }),
+    // A listing's stamp is the file's; a change to its metadata leaves it as it was, so each file is asked.
+    checkEach: true,
+  }, options)
+}
+
+/** Where a sync reads and writes: a shape's collection, or the files of a kind. */
+interface Source<T> {
+  iri: string
+  name: string
+  open: (title: string) => Promise<Collection<T>>
+  /** Asks every row with `If-None-Match` on each read, rather than trusting an unchanged listing stamp. */
+  checkEach: boolean
+}
+
+function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>): Synced<T> {
   const title = options.container ?? `${binding.name}s`
   const id = `hypersona ${JSON.stringify([client.base, client.persona, binding.iri, title])}`
   const store = options.store ?? defaultStore()
@@ -326,7 +375,7 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
   }
 
   const collection = (): Promise<Collection<T>> => {
-    home ??= client.shape(binding, { container: title, ...(options.remember === undefined ? {} : { remember: options.remember }) })
+    home ??= binding.open(title)
       .catch(error => {
         home = undefined
         throw error
@@ -340,6 +389,7 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     key: entry.key,
     resource: entry.resource,
     ...(entry.folder === undefined ? {} : { folder: entry.folder }),
+    ...(entry.elsewhere ? { elsewhere: true as const } : {}),
     data: toKeys(entry.data),
   })
 
@@ -486,7 +536,7 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     let found: Member[]
     try {
       [contents, found] = await Promise.all([
-        client.contents(home.container),
+        options.anywhere ? Promise.resolve({ containers: [], members: [] }) : client.contents(home.container),
         home.search === undefined ? Promise.resolve([] as Member[]) : search(home.search),
       ])
     }
@@ -519,8 +569,9 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     const fetched = await inParallel([...modified], async ([resource, stamp]): Promise<Stored<T> | undefined> => {
       const known = byResource.get(resource)
       const folder = folderKey(place.get(resource))
-      if (known !== undefined && stamp !== '' && known.modified === stamp) {
-        return { ...known, ...(folder === undefined ? { folder: undefined } : { folder }) }
+      const elsewhere = !options.anywhere && !place.has(resource) ? { elsewhere: true as const } : { elsewhere: undefined }
+      if (!binding.checkEach && known !== undefined && stamp !== '' && known.modified === stamp) {
+        return { ...known, ...(folder === undefined ? { folder: undefined } : { folder }), ...elsewhere }
       }
       let entity: Entity<T> | 'unchanged'
       try {
@@ -530,8 +581,8 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
         if (error instanceof ShapeMismatchError || (error instanceof LwsError && error.status === 404)) return undefined
         throw error
       }
-      if (entity === 'unchanged') return { ...known!, modified: stamp, folder }
-      return { key: known?.key ?? entity.id, resource, etag: entity.etag, modified: stamp, folder, data: entity.data }
+      if (entity === 'unchanged') return { ...known!, modified: stamp, folder, ...elsewhere }
+      return { key: known?.key ?? entity.id, resource, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data }
     })
     if (writes !== writesDone || running > 0) {
       // A write landed while this read ran, so the read may predate it. The next read shows what is stored.
@@ -841,6 +892,7 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
   const updateAgain = (key: string, patch: Partial<Record<keyof T & string, unknown>>) => update(key, patch)
 
   const insert = (data: T, insertOptions: { folder?: string } = {}): Row<T> => {
+    if (options.anywhere) throw new Error(`This sync reads ${binding.name} wherever it is and has no home to add to`)
     const row: Row<T> = { key: `urn:uuid:${crypto.randomUUID()}`, ...(insertOptions.folder === undefined ? {} : { folder: insertOptions.folder }), data }
     insertAgain(row)
     return row

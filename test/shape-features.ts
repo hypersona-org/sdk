@@ -82,13 +82,36 @@ export const supportedFeatures: SupportedFeature[] = [
   },
   {
     feature: 'IRI string',
-    detail: 'A string with `format: uri`, which ShapeHub emits for a property whose value is an IRI, is emitted as `string`. The context term gives the IRI of the property.',
+    detail: 'A string with `format: uri`, which ShapeHub emits for a property whose value is an IRI, is emitted as `string` of kind `iri`. The context term gives the IRI of the property.',
     mutate: (input) => {
       input.schema.properties.stepOf = { type: 'string', format: 'uri' }
       input.context['@context'].Todo['@context'].stepOf = { '@id': 'https://hypersona.org/ns/todo#stepOf', '@type': '@id' }
     },
     shownBy: (source) => source.includes('  stepOf?: string')
-      && source.includes('"iri":"https://hypersona.org/ns/todo#stepOf","kind":"string","required":false'),
+      && source.includes('"iri":"https://hypersona.org/ns/todo#stepOf","kind":"iri","required":false'),
+  },
+  {
+    feature: 'several values',
+    detail: 'A property of `type: array`, which ShapeHub emits for a property without `maxCount 1`, is emitted as an array of its items and marked `many`. The values come in no particular order.',
+    mutate: (input) => {
+      input.schema.properties.tags = { type: 'array', items: { type: 'string' } }
+      input.context['@context'].Todo['@context'].tags = { '@id': 'https://schema.org/keywords', '@container': '@set' }
+    },
+    shownBy: (source) => source.includes('  tags?: string[]')
+      && source.includes('"iri":"https://schema.org/keywords","kind":"string","required":false,"many":true'),
+  },
+  {
+    feature: 'nested node',
+    detail: '`oneOf` a link or a local node definition, which ShapeHub emits for an `hsd:nodeShape` property, is emitted as an interface of its own and bound as kind `node` with the nested properties. The nested shape\'s context term gives their IRIs.',
+    mutate: (input) => {
+      input.schema.properties.steps = { type: 'array', items: { oneOf: [{ type: 'string', format: 'uri' }, { $ref: '#/$defs/Step' }] } }
+      input.schema.$defs.Step = { title: 'Step', type: 'object', properties: { '@type': { const: 'Step' }, text: { type: 'string' } }, required: ['@type', 'text'] }
+      input.context['@context'].Todo['@context'].steps = { '@id': 'https://hypersona.org/ns/todo#step', '@type': '@id', '@container': '@set' }
+      input.context['@context'].Step = { '@id': 'https://hypersona.org/ns/todo#Step', '@context': { text: 'https://schema.org/text' } }
+    },
+    shownBy: (source) => source.includes('export interface Step {\n  text: string\n}')
+      && source.includes('  steps?: Step[]')
+      && source.includes('"kind":"node","required":false,"many":true,"properties":{"text":{"iri":"https://schema.org/text","kind":"string","required":true}}'),
   },
   {
     feature: 'minLength on a plain string',
@@ -115,10 +138,10 @@ export const refusedFeatures: RefusedFeature[] = [
     mutate: (input) => { input.schema.properties.name = { oneOf: [{ type: 'string' }, { type: 'integer' }] } },
   },
   {
-    feature: 'arrays, which have no verified mapping yet',
+    feature: 'arrays of arrays',
     code: 'type',
-    detail: 'A property of `type: array`. Unbounded cardinality has no verified mapping.',
-    mutate: (input) => { input.schema.properties.name = { type: 'array', items: { type: 'string' } } },
+    detail: 'A property of `type: array` whose items are arrays.',
+    mutate: (input) => { input.schema.properties.name = { type: 'array', items: { type: 'array', items: { type: 'string' } } } },
   },
   {
     feature: 'nested objects',
@@ -145,7 +168,7 @@ export const refusedFeatures: RefusedFeature[] = [
     mutate: (input) => { input.schema.$defs.TodoStatus.enum = ['UnknownStatus'] },
   },
   {
-    feature: 'more than one context term',
+    feature: 'a second context term that no nested node uses',
     code: 'multiple-contexts',
     detail: 'A context document with a second top-level term.',
     mutate: (input) => { input.context['@context'].Other = { '@id': 'https://schema.org/Thing' } },

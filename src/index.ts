@@ -2,6 +2,8 @@ export { ClientViolationError, createClient, findOrCreateContainer, inParallel }
 export type { Client, ClientOptions, Collection, Contents, Entity, Remembered, ShapeOptions, TitledContainer } from './client.js'
 export { Lws, LwsError, links } from './lws.js'
 export type { CreateOptions, DenialCode, Fetched, ListenOptions, ListingPage, Member, Problem, ServerViolation, Storage, StorageNotification, Subscription } from './lws.js'
+export { fileCollection } from './files.js'
+export type { FileCollectionOptions, FileData, FileKind } from './files.js'
 export { ShapeMismatchError, UnsupportedShapeError } from './shape.js'
 export type { ShapeMismatchCode, PropertyBinding, PropertyKind, ShapeBinding } from './shape.js'
 export { OAuthError, OAuthSession, PERSONA_CHANGED_EVENT, bearerFetch, buildAuthorizationRequest, createAuthorizationMaterial, discover, exchangeCode, findStorage, parseCallback, resourceMetadataFromChallenge, verifyOpenIdNonce } from './oauth.js'

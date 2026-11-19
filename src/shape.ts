@@ -1,4 +1,8 @@
-export type PropertyKind = 'string' | 'dateTime' | 'boolean' | 'integer' | 'number' | 'enum'
+/**
+ * How a property's value is read and written. `iri` is a link to another resource or node, given as its IRI. `node` is
+ * a nested node described by `properties`, stored in the same document.
+ */
+export type PropertyKind = 'string' | 'dateTime' | 'boolean' | 'integer' | 'number' | 'enum' | 'iri' | 'node'
 
 export interface PropertyBinding {
   readonly iri: string
@@ -13,6 +17,10 @@ export interface PropertyBinding {
   readonly minLength?: number
   /** Enumerations only: short name to full IRI. The short name is what the typed API exposes. */
   readonly values?: Readonly<Record<string, string>>
+  /** Set when the property may hold several values. The typed API then exposes an array, in no particular order. */
+  readonly many?: true
+  /** Nested nodes only: the nested node's properties. */
+  readonly properties?: Readonly<Record<string, PropertyBinding>>
 }
 
 /**

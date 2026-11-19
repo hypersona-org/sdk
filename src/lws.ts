@@ -102,6 +102,8 @@ export interface Fetched {
   text: string
   mediaType: string
   etag: string
+  /** The resource's metadata, from its `Link: rel="describedby"` header, when it names one. */
+  describedBy?: string
 }
 
 type Fetch = typeof fetch
@@ -240,12 +242,13 @@ export class Lws {
     return response.status !== 304
   }
 
-  async read(iri: string): Promise<Fetched> {
-    return fetched(await this.request(iri))
+  /** Reads a resource. `accept` asks for a media type, such as `text/turtle` for an RDF document. */
+  async read(iri: string, accept?: string): Promise<Fetched> {
+    return fetched(await this.request(iri, accept === undefined ? {} : { headers: { Accept: accept } }))
   }
 
-  async readIfChanged(iri: string, etag: string): Promise<Fetched | 'unchanged'> {
-    const response = await this.request(iri, { headers: { 'If-None-Match': etag } }, [304])
+  async readIfChanged(iri: string, etag: string, accept?: string): Promise<Fetched | 'unchanged'> {
+    const response = await this.request(iri, { headers: { 'If-None-Match': etag, ...(accept === undefined ? {} : { Accept: accept }) } }, [304])
     return response.status === 304 ? 'unchanged' : fetched(response)
   }
 
@@ -422,7 +425,13 @@ function challenged(header: string | null): Pick<Problem, 'code' | 'detail'> {
 }
 
 async function fetched(response: Response): Promise<Fetched> {
-  return { text: await response.text(), mediaType: response.headers.get('Content-Type') ?? '', etag: response.headers.get('ETag') ?? '' }
+  const describedBy = links(response.headers, 'describedby')[0]
+  return {
+    text: await response.text(),
+    mediaType: response.headers.get('Content-Type') ?? '',
+    etag: response.headers.get('ETag') ?? '',
+    ...(describedBy === undefined ? {} : { describedBy }),
+  }
 }
 
 function location(response: Response): string {

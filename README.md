@@ -89,6 +89,39 @@ todos.update(row.key, { starred: true }) // shown at once, stored in the backgro
 - When the token is no longer accepted, `onAuthRequired` is called and the writes wait. Connect again and call `retryNow()`.
 - `disconnect()` removes the device copy, the outbox and the remembered addresses of this sync only: another persona or shape keeps its pending writes. The device copy holds the person's data, never a token.
 
+### Files of a kind
+
+`openFileSync(client, kind, options)` does the same for files whose body is not RDF, such as Markdown documents. A `FileKind` names the kind's shape IRI, which the file declares with `dcterms:conformsTo`, its media type, and the `details` its metadata may hold, such as a title and the people it mentions.
+
+```js
+import { openFileSync } from '@hypersona/sdk/sync'
+
+const pages = openFileSync(client, {
+  iri: 'https://hypersona.org/shapehub/docs/1.0.0#Document',
+  name: 'Document',
+  mediaType: 'text/markdown',
+  details: {
+    title: { iri: 'http://purl.org/dc/terms/title', kind: 'string', required: false },
+    mentions: { iri: 'https://schema.org/mentions', kind: 'iri', required: false, many: true },
+  },
+}, { container: 'Docs', folders: true })
+const page = pages.insert({ body: '# Shed\n\nA new roof before March.', title: 'Shed plan' })
+pages.update(page.key, { title: 'Shed roof' }) // writes the metadata only
+```
+
+- A row's data is `body` plus the details. A new body is written to the file with `If-Match`; new details are written to the file's metadata (its `describedby` resource) as Turtle about the file by its full IRI, never `<>`, and every other statement there is kept. A change writes only the part that changed. The two parts are two writes, each with its own `If-Match`, not one: when the body is stored and the metadata changed elsewhere meanwhile, the sync reads both again and merges per property, so the body change stays and nothing is lost.
+- A conflict is merged per property as above, the body counting as one property. A change to the metadata does not change the file's listing stamp, so each file is read with `If-None-Match` on every check.
+- A row the type search finds outside the home container and its folders has `elsewhere: true`, for a page another app keeps.
+- `fileCollection(client, kind, options)` from `@hypersona/sdk` gives the same reads and writes without the device copy.
+
+### Kinds other apps make
+
+`anywhere: true` reads a shape wherever the type search finds it, with no home container: for suggestions an agent leaves, or the people another app keeps. Nothing is created, and `insert` is refused, so an app that may only read, change or remove a kind needs no grant to create it.
+
+### Links, several values and nested nodes
+
+A property of kind `iri` is a link, given as its IRI. A property marked `many` holds an array, in no particular order. A property of kind `node` is a node nested in the same document, read and written as an object with its own `properties`. The SDK writes a nested node with its properties under their full IRIs and no type, since the shape's context defines its own terms only inside a node of its type; a nested node with no type also asks no grant for a second kind.
+
 ## Refusals
 
 A non-OK storage answer is `LwsError`, with `status` and the server's `problem`. When the server names a denial, `error.code` is one of `consent_required`, `insufficient_scope`, `invalid_token`, `invalid_client`, `login_required` or `invalid_target`, and `error.message` is the server's sentence for the person: show it as it is. A 422 carries the shape `violations` on `error.problem.violations`. A read the grant does not cover is a plain 404, the same as a missing document. A page on another origin cannot read `WWW-Authenticate`, so there a 404 has no code.
@@ -143,16 +176,18 @@ Typegen reads the JSON Schema and JSON-LD context ShapeHub emits for a shape. Th
 | optional property (0..1) | supported |  | A property absent from `required` is emitted as optional (`endTime?: string`). |
 | sensitive annotation | supported |  | `sensitive: true` is copied onto the interface as `/** @sensitive */` and onto the binding as `sensitive: true`. `sensitive: false` leaves the property unmarked. |
 | boolean | supported |  | A property of `type: boolean` is emitted as `boolean`. |
-| IRI string | supported |  | A string with `format: uri`, which ShapeHub emits for a property whose value is an IRI, is emitted as `string`. The context term gives the IRI of the property. |
+| IRI string | supported |  | A string with `format: uri`, which ShapeHub emits for a property whose value is an IRI, is emitted as `string` of kind `iri`. The context term gives the IRI of the property. |
+| several values | supported |  | A property of `type: array`, which ShapeHub emits for a property without `maxCount 1`, is emitted as an array of its items and marked `many`. The values come in no particular order. |
+| nested node | supported |  | `oneOf` a link or a local node definition, which ShapeHub emits for an `hsd:nodeShape` property, is emitted as an interface of its own and bound as kind `node` with the nested properties. The nested shape's context term gives their IRIs. |
 | minLength on a plain string | supported |  | `minLength` is copied onto the binding. The client refuses a shorter value before it writes. |
 | sensitive annotation on an enumeration | supported |  | `sensitive: true` on an enumeration property is copied onto the interface and the binding. |
 | unions | refused | `keyword` | A property set to `oneOf` string or integer. |
-| arrays, which have no verified mapping yet | refused | `type` | A property of `type: array`. Unbounded cardinality has no verified mapping. |
+| arrays of arrays | refused | `type` | A property of `type: array` whose items are arrays. |
 | nested objects | refused | `type` | A property of `type: object`. |
 | references to something that is not a definition | refused | `ref` | A `$ref` that is not a local `#/$defs` enumeration. |
 | non-string enumerations | refused | `enum` | An enumeration whose members are numbers. |
 | enumeration members the context does not define | refused | `enum-context` | A string enum member with no IRI in the context. |
-| more than one context term | refused | `multiple-contexts` | A context document with a second top-level term. |
+| a second context term that no nested node uses | refused | `multiple-contexts` | A context document with a second top-level term. |
 | a property the context does not map | refused | `context` | A property removed from the shape context. |
 | minLength on a date-time | refused | `keyword` | A `minLength` on a string with a `format`. It is carried only on a plain string. |
 | minLength that is not a whole number | refused | `keyword` | A string property with `minLength: 1.5`. |

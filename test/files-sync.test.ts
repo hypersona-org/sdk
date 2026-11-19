@@ -1,0 +1,402 @@
+import { readFileSync } from 'node:fs'
+import { join } from 'node:path'
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
+import { createClient } from '../src/index.js'
+import type { Client } from '../src/client.js'
+import type { FileKind } from '../src/files.js'
+import { fileCollection } from '../src/files.js'
+import { openFileSync, openSync } from '../src/sync.js'
+import type { DeviceStore, Synced } from '../src/sync.js'
+import type { ShapeBinding } from '../src/shape.js'
+import { generateShapeModule } from '../src/typegen.js'
+import { BASE, DOCUMENT, FakeHypersona, PERSONA, SUGGESTION } from './fake-hypersona.js'
+
+// Every test here runs against test/fake-hypersona.ts: a fixture with no authentication, OAuth, tokens or consent.
+// Nothing below is evidence about real authorization.
+
+const DOCS = 'https://hypersona.org/ns/docs#'
+const TITLE = 'http://purl.org/dc/terms/title'
+const MENTIONS = 'https://schema.org/mentions'
+
+interface Details {
+  title: string
+  mentions: string[]
+}
+
+const documentKind: FileKind<Details> = {
+  iri: DOCUMENT,
+  name: 'Document',
+  mediaType: 'text/markdown',
+  details: {
+    title: { iri: TITLE, kind: 'string', required: false },
+    mentions: { iri: MENTIONS, kind: 'iri', required: false, many: true },
+  },
+}
+
+interface Reply {
+  text: string
+  author?: string
+  dateCreated?: string
+}
+
+interface Suggestion {
+  about: string
+  after?: string
+  reply?: Reply[]
+}
+
+/** The part of the binding typegen makes from the recorded Suggestion fixture that these tests use. */
+const suggestionShape: ShapeBinding<Suggestion> = {
+  package: { slug: 'docs', version: '1.0.0' },
+  name: 'Suggestion',
+  iri: SUGGESTION,
+  targetClass: `${DOCS}Suggestion`,
+  properties: {
+    about: { iri: 'https://schema.org/about', kind: 'iri', required: true },
+    after: { iri: `${DOCS}after`, kind: 'string', required: false, minLength: 1 },
+    reply: { iri: `${DOCS}reply`, kind: 'node', required: false, many: true, properties: {
+      text: { iri: 'https://schema.org/text', kind: 'string', required: true },
+      author: { iri: `${DOCS}author`, kind: 'string', required: false },
+      dateCreated: { iri: 'https://schema.org/dateCreated', kind: 'dateTime', required: false },
+    } },
+  },
+}
+
+class MemoryStore implements StorageAdapter {
+  readonly values = new Map<string, string>()
+  async get(key: string) {
+    return this.values.get(key) ?? null
+  }
+
+  async set(key: string, value: string) {
+    this.values.set(key, value)
+  }
+
+  async delete(key: string) {
+    this.values.delete(key)
+  }
+
+  async keys() {
+    return [...this.values.keys()]
+  }
+
+  async clear() {
+    this.values.clear()
+  }
+}
+
+const leader: LeaderElection = {
+  requestLeadership: async () => true,
+  releaseLeadership: () => undefined,
+  isLeader: () => true,
+  onLeadershipChange: () => () => undefined,
+}
+
+const online: OnlineDetector = {
+  subscribe: () => () => undefined,
+  notifyOnline: () => undefined,
+  isOnline: () => true,
+  dispose: () => undefined,
+}
+
+let fake: FakeHypersona
+let client: Client
+const open: Synced<unknown>[] = []
+
+const settings = () => ({ store: new MemoryStore() as DeviceStore, outbox: new MemoryStore(), leaderElection: leader, onlineDetector: online, refreshEvery: 0, broadcast: false, live: false })
+
+function pages(): Synced<{ body: string } & Partial<Details>> {
+  const synced = openFileSync(client, documentKind, { ...settings(), container: 'Docs', folders: true })
+  open.push(synced as Synced<unknown>)
+  return synced
+}
+
+function suggestions(): Synced<Suggestion> {
+  const synced = openSync(client, suggestionShape, { ...settings(), anywhere: true })
+  open.push(synced as Synced<unknown>)
+  return synced
+}
+
+const metadataOf = (resource: string) => fake.resources.get(`${resource}/meta`)!.body
+const writes = (method: string) => fake.requests.filter(request => request.method === method)
+
+beforeEach(() => {
+  fake = new FakeHypersona()
+  client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+})
+
+afterEach(() => {
+  open.splice(0).forEach(synced => synced.close())
+})
+
+describe('files of a kind, synced (fixture server)', () => {
+  it('stores a new page as a Markdown file and its title and mentions in its metadata, by the file\'s full IRI', async () => {
+    const synced = pages()
+    await synced.ready
+
+    const row = synced.insert({ body: '# Shed\n\nA new roof before March.', title: 'Shed plan', mentions: ['https://example.org/person/1'] })
+    expect(synced.rows.get(row.key)?.data.title).toBe('Shed plan')
+    await synced.flush()
+
+    expect(synced.status(row.key)).toBe('synced')
+    const [resource, file] = [...fake.resources.entries()].find(([, stored]) => stored.kind === 'data')!
+    expect(file.body).toBe('# Shed\n\nA new roof before March.')
+    expect(file.mediaType).toBe('text/markdown')
+    expect(file.conformsTo).toEqual([DOCUMENT])
+    const metadata = metadataOf(resource)
+    expect(metadata).toContain(`<${resource}> <http://purl.org/dc/terms/conformsTo> <${DOCUMENT}>`)
+    expect(metadata).toContain(`<${resource}> <${TITLE}> "Shed plan"`)
+    expect(metadata).toContain(`<${resource}> <${MENTIONS}> <https://example.org/person/1>`)
+    expect(metadata).not.toContain('<>')
+    expect(synced.rows.get(row.key)?.resource).toBe(resource)
+  })
+
+  it('writes only the metadata for a new title, and only the file for new text', async () => {
+    const synced = pages()
+    await synced.ready
+    const row = synced.insert({ body: 'First words', title: 'Draft' })
+    await synced.flush()
+    const resource = synced.rows.get(row.key)!.resource!
+    const before = writes('PUT').length
+
+    synced.update(row.key, { title: 'Plan' })
+    await synced.flush()
+    const titled = writes('PUT').slice(before)
+    expect(titled.map(request => request.url)).toEqual([`${resource}/meta`])
+    expect(metadataOf(resource)).toContain('"Plan"')
+    expect(metadataOf(resource)).not.toContain('"Draft"')
+
+    synced.update(row.key, { body: 'Second words' })
+    await synced.flush()
+    const edited = writes('PUT').slice(before + titled.length)
+    expect(edited.map(request => request.url)).toEqual([resource])
+    expect(edited[0]!.headers.get('If-Match')).toBeTruthy()
+    expect(fake.resources.get(resource)!.body).toBe('Second words')
+  })
+
+  it('keeps the other statements in the metadata when it writes the title', async () => {
+    const synced = pages()
+    await synced.ready
+    const row = synced.insert({ body: 'Text', title: 'One' })
+    await synced.flush()
+    const resource = synced.rows.get(row.key)!.resource!
+    const meta = fake.resources.get(`${resource}/meta`)!
+    meta.body += `\n<${resource}> <https://schema.org/keywords> "garden"@en .`
+    meta.version++
+
+    await synced.refresh()
+    synced.update(row.key, { title: 'Two' })
+    await synced.flush()
+
+    expect(synced.status(row.key)).toBe('synced')
+    expect(metadataOf(resource)).toContain('"garden"@en')
+    expect(metadataOf(resource)).toContain('"Two"')
+  })
+
+  it('merges a title changed elsewhere with text changed here', async () => {
+    const synced = pages()
+    await synced.ready
+    const row = synced.insert({ body: 'Mine', title: 'Old' })
+    await synced.flush()
+    const resource = synced.rows.get(row.key)!.resource!
+    // Another app renames the page; this device has not read that yet.
+    fake.update(`${resource}/meta`, metadataOf(resource).replace('"Old"', '"Renamed elsewhere"'), 'text/turtle')
+
+    synced.update(row.key, { body: 'Mine, edited' })
+    await synced.flush()
+    await synced.refresh()
+
+    expect(synced.status(row.key)).toBe('synced')
+    expect(synced.rows.get(row.key)?.data).toMatchObject({ body: 'Mine, edited', title: 'Renamed elsewhere' })
+    expect(fake.resources.get(resource)!.body).toBe('Mine, edited')
+  })
+
+  it('sees a rename made elsewhere although the file itself did not change', async () => {
+    const synced = pages()
+    await synced.ready
+    const row = synced.insert({ body: 'Text', title: 'Before' })
+    await synced.flush()
+    const resource = synced.rows.get(row.key)!.resource!
+
+    fake.update(`${resource}/meta`, metadataOf(resource).replace('"Before"', '"After"'), 'text/turtle')
+    await synced.refresh()
+
+    expect(synced.rows.get(row.key)?.data.title).toBe('After')
+  })
+
+  it('reads pages in folders, and marks a page of the kind found elsewhere', async () => {
+    const synced = pages()
+    await synced.ready
+    const folder = synced.addFolder('Garden')
+    synced.insert({ body: 'In the folder', title: 'Beds' }, { folder: folder.key })
+    await synced.flush()
+    // Another app keeps a page of the same kind in its own container.
+    const other = fake.add({ kind: 'container', parent: fake.root, body: '', mediaType: '' })
+    const elsewhere = fake.add({ kind: 'data', parent: other, body: 'From another app', mediaType: 'text/markdown', conformsTo: [DOCUMENT] })
+    fake.resources.get(`${elsewhere}/meta`)!.body = `<${elsewhere}> <http://purl.org/dc/terms/conformsTo> <${DOCUMENT}> .`
+
+    await synced.refresh()
+
+    const rows = [...synced.rows.values()]
+    const inFolder = rows.find(row => row.data.title === 'Beds')!
+    expect(inFolder.folder).toBe(folder.key)
+    expect(inFolder.elsewhere).toBeUndefined()
+    const found = rows.find(row => row.resource === elsewhere)!
+    expect(found.data.body).toBe('From another app')
+    expect(found.elsewhere).toBe(true)
+  })
+
+  it('skips a file in the home container that is not of the kind', async () => {
+    const synced = pages()
+    await synced.ready
+    const home = (await fileCollection(client, documentKind, { container: 'Docs' })).container
+    fake.add({ kind: 'data', parent: home, body: 'notes', mediaType: 'text/plain' })
+
+    await synced.refresh()
+
+    expect([...synced.rows.values()]).toEqual([])
+  })
+
+  it('deletes the file with the version it read', async () => {
+    const synced = pages()
+    await synced.ready
+    const row = synced.insert({ body: 'Gone soon' })
+    await synced.flush()
+    const resource = synced.rows.get(row.key)!.resource!
+
+    synced.remove(row.key)
+    await synced.flush()
+
+    expect(fake.resources.has(resource)).toBe(false)
+    expect(writes('DELETE').at(-1)!.headers.get('If-Match')).toBe('"1"')
+  })
+})
+
+describe('a kind found anywhere, with links and nested nodes (fixture server)', () => {
+  async function leftByAnAgent(page: string): Promise<string> {
+    const folder = fake.add({ kind: 'container', parent: fake.root, body: '', mediaType: '' })
+    return fake.add({
+      kind: 'data',
+      parent: folder,
+      mediaType: 'text/turtle',
+      conformsTo: [SUGGESTION],
+      body: `<urn:uuid:s1> a <${DOCS}Suggestion> ; <https://schema.org/about> <${page}> ; <${DOCS}after> "in February" ;
+        <${DOCS}reply> [ <https://schema.org/text> "First" ; <${DOCS}author> "Agent" ] .`,
+    })
+  }
+
+  it('reads a suggestion wherever it is, with its link and its untyped replies, and makes no container', async () => {
+    const resource = await leftByAnAgent(`${BASE}/p/${PERSONA}/r/page`)
+    const synced = suggestions()
+    await synced.ready
+
+    const [row] = [...synced.rows.values()]
+    expect(row?.resource).toBe(resource)
+    expect(row?.data).toEqual({ about: `${BASE}/p/${PERSONA}/r/page`, after: 'in February', reply: [{ text: 'First', author: 'Agent' }] })
+    expect(writes('POST').filter(request => request.headers.get('Link')?.includes('Container'))).toEqual([])
+    expect(() => synced.insert({ about: 'x' })).toThrow(/no home/)
+  })
+
+  it('adds a reply as a nested node with no type, and the link stays a link', async () => {
+    const resource = await leftByAnAgent(`${BASE}/p/${PERSONA}/r/page`)
+    const synced = suggestions()
+    await synced.ready
+    const [row] = [...synced.rows.values()]
+
+    synced.update(row!.key, { reply: [...row!.data.reply!, { text: 'Second', dateCreated: '2026-11-19T10:00:00Z' }] })
+    await synced.flush()
+
+    expect(synced.status(row!.key)).toBe('synced')
+    const written = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+    expect(written['@type']).toBe('Suggestion')
+    expect(written.about).toBe(`${BASE}/p/${PERSONA}/r/page`)
+    expect(written.reply).toEqual([
+      { 'https://schema.org/text': [{ '@value': 'First' }], [`${DOCS}author`]: [{ '@value': 'Agent' }] },
+      { 'https://schema.org/text': [{ '@value': 'Second' }], 'https://schema.org/dateCreated': [{ '@value': '2026-11-19T10:00:00Z', '@type': 'http://www.w3.org/2001/XMLSchema#dateTime' }] },
+    ])
+    await synced.refresh()
+    expect(synced.rows.get(row!.key)?.data.reply).toHaveLength(2)
+  })
+})
+
+describe('typegen on the recorded Suggestion fixture', () => {
+  it('binds the link, the several replies and their nested properties as the tests above use them', () => {
+    const fixture = (name: string) => JSON.parse(readFileSync(join(import.meta.dirname, '..', 'fixtures', 'docs-1.0.0', name), 'utf8')) as unknown
+    const source = generateShapeModule({ schema: fixture('Suggestion.schema.json'), context: fixture('Suggestion.context.jsonld'), slug: 'docs', version: '1.0.0', iri: SUGGESTION })
+    expect(source).toContain('export interface Reply {\n  text: string\n  author?: string\n  dateCreated?: string\n}')
+    expect(source).toContain('  reply?: Reply[]')
+    expect(source).toContain(`about: ${JSON.stringify(suggestionShape.properties.about)},`)
+    expect(source).toContain(`reply: ${JSON.stringify(suggestionShape.properties.reply)},`)
+  })
+})
+
+describe('the files of a kind as a collection (fixture server)', () => {
+  interface Typed {
+    due: string
+    done: boolean
+    count: number
+    weight: number
+  }
+  const typedKind: FileKind<Typed> = {
+    iri: DOCUMENT,
+    name: 'Note',
+    mediaType: 'text/plain',
+    details: {
+      due: { iri: 'https://schema.org/endDate', kind: 'dateTime', required: false },
+      done: { iri: 'https://schema.org/done', kind: 'boolean', required: false },
+      count: { iri: 'https://schema.org/count', kind: 'integer', required: false },
+      weight: { iri: 'https://schema.org/weight', kind: 'number', required: false },
+    },
+  }
+
+  it('writes typed literals and reads them back as values, and lists, reads and removes by the collection', async () => {
+    const notes = await fileCollection(client, typedKind)
+    const made = await notes.create({ body: 'note', due: '2026-12-01T09:00:00Z', done: true, count: 3, weight: 1.5 })
+    const metadata = metadataOf(made.resource)
+    expect(metadata).toContain('"2026-12-01T09:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>')
+    expect(metadata).toContain('"true"^^<http://www.w3.org/2001/XMLSchema#boolean>')
+    expect(metadata).toContain('"3"^^<http://www.w3.org/2001/XMLSchema#integer>')
+    expect(made.data).toEqual({ body: 'note', due: '2026-12-01T09:00:00Z', done: true, count: 3, weight: 1.5 })
+
+    expect((await notes.list()).map(entity => entity.resource)).toEqual([made.resource])
+    expect((await notes.in(notes.container).list()).map(entity => entity.resource)).toEqual([made.resource])
+    expect(await notes.readIfChanged(made.resource, made.etag)).toBe('unchanged')
+    expect((await notes.metadata(made.resource)).iri).toBe(`${made.resource}/meta`)
+    notes.forget()
+
+    await notes.remove(made)
+    expect(await notes.list()).toEqual([])
+  })
+
+  it('reads a plain entity tag as the body\'s, and reads the file again', async () => {
+    const notes = await fileCollection(client, typedKind)
+    const made = await notes.create({ body: 'note' })
+    const read = await notes.readIfChanged(made.resource, '"0"')
+    expect(read).not.toBe('unchanged')
+  })
+
+  it('refuses metadata that is not Turtle, and a detail that metadata does not carry', async () => {
+    const notes = await fileCollection(client, typedKind)
+    const made = await notes.create({ body: 'note' })
+    fake.resources.get(`${made.resource}/meta`)!.mediaType = 'application/ld+json'
+    await expect(notes.read(made.resource)).rejects.toThrow(/not Turtle/)
+    const nodeKind: FileKind<{ nested: string }> = { iri: typedKind.iri, name: typedKind.name, mediaType: typedKind.mediaType, details: { nested: { iri: 'https://schema.org/x', kind: 'node', required: false } } }
+    await expect(fileCollection(client, nodeKind))
+      .rejects.toThrow(RangeError)
+  })
+
+  it('reads the kind wherever the search finds it, with no container of its own', async () => {
+    const before = fake.resources.size
+    const anywhere = await fileCollection(client, typedKind, { anywhere: true })
+    expect(anywhere.container).toBe(fake.root)
+    expect(fake.resources.size).toBe(before)
+    await expect(anywhere.create({ body: 'note' })).rejects.toThrow(RangeError)
+    expect(fake.resources.size).toBe(before)
+  })
+
+  it('refuses a body that is not text', async () => {
+    const notes = await fileCollection(client, typedKind)
+    await expect(notes.create({ body: { not: 'text' } as unknown as string })).rejects.toThrow(TypeError)
+  })
+})

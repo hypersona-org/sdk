@@ -35,44 +35,14 @@ const RESERVED = new Set(['@context', '@id', '@type'])
 export function generateShapeModule(input: TypegenInput): string {
   const schema = object(input.schema, '$', 'schema')
   const name = typeof schema.title === 'string' ? schema.title : unsupported('no-title', '$', 'the schema has no title naming the shape')
-  const rootPath = `${name}`
   refuseKeywords(schema, '$', ROOT_KEYWORDS)
-  const { terms, targetClass } = contextTerms(input.context, name)
   const defs = schema.$defs === undefined ? {} : object(schema.$defs, '$defs', 'definitions')
-  const properties = object(schema.properties ?? unsupported('no-properties', rootPath, 'the schema declares no properties'), 'properties', 'properties')
-  const required = new Set(Array.isArray(schema.required) ? schema.required as string[] : [])
-
-  const members: string[] = []
-  const bindings: string[] = []
+  const { terms, targetClass, nested } = contextTerms(input.context, name, nestedTitles(defs))
   const enums: string[] = []
+  const interfaces: string[] = []
   const concepts = input.concepts === undefined ? undefined : readConceptScheme(input.concepts)
-  const fields = Object.entries(properties).filter(([property]) => !RESERVED.has(property))
-  for (const [property, raw] of sortByOrder(name, fields)) {
-    const path = `${name}.${property}`
-    const propertySchema = object(raw, path, 'property')
-    const iri = termIri(terms[property], property, path)
-    const optional = required.has(property) ? '' : '?'
-    const sensitive = sensitiveMark(propertySchema, path)
-    const described = describe(propertySchema, defs, terms[property], path)
-    const binding: PropertyBinding = {
-      iri,
-      kind: described.kind,
-      required: required.has(property),
-      ...(sensitive ? { sensitive: true } : {}),
-      ...(described.minLength === undefined ? {} : { minLength: described.minLength }),
-      ...(described.values ? { values: described.values } : {}),
-    }
-    let tsType = described.tsType
-    if (described.values) {
-      const alias = `${name}${capitalize(property)}`
-      const hint = concepts === undefined ? undefined : editorHint(described.values, concepts)
-      enums.push(`${hint === undefined ? '' : `${hint}\n`}export type ${alias} = ${Object.keys(described.values).map(v => JSON.stringify(v)).join(' | ')}`)
-      tsType = alias
-    }
-    const mark = sensitive ? '  /** @sensitive */\n' : ''
-    members.push(`${docComment(described.doc)}${mark}  ${safeKey(property)}${optional}: ${tsType}`)
-    bindings.push(`    ${safeKey(property)}: ${JSON.stringify(binding)},`)
-  }
+  const shape: Shape = { name, defs, nested, enums, interfaces, concepts, done: new Set([name]) }
+  const { members, bindings } = shapeFields(shape, name, schema, terms, '    ')
 
   const constName = `${lowerFirst(name)}Shape`
   return [
@@ -83,6 +53,7 @@ export function generateShapeModule(input: TypegenInput): string {
     '',
     ...enums,
     ...(enums.length > 0 ? [''] : []),
+    ...interfaces,
     `export interface ${name} {`,
     ...members,
     '}',
@@ -98,6 +69,69 @@ export function generateShapeModule(input: TypegenInput): string {
     '}',
     '',
   ].join('\n')
+}
+
+/** What one generation run collects while it walks the shape and the nodes nested in it. */
+interface Shape {
+  name: string
+  defs: Json
+  /** The context terms of each nested node shape, by its name. */
+  nested: Record<string, Json>
+  enums: string[]
+  interfaces: string[]
+  concepts?: ConceptScheme
+  /** Interfaces already emitted, so a node shape used twice is emitted once. */
+  done: Set<string>
+}
+
+/** The interface members and binding entries of one node shape: the shape itself, or a node nested in it. */
+function shapeFields(shape: Shape, owner: string, schema: Json, terms: Json, indent: string): { members: string[], bindings: string[], properties: Record<string, PropertyBinding> } {
+  const properties = object(schema.properties ?? unsupported('no-properties', owner, 'the schema declares no properties'), 'properties', 'properties')
+  const required = new Set(Array.isArray(schema.required) ? schema.required as string[] : [])
+  const members: string[] = []
+  const bindings: string[] = []
+  const byName: Record<string, PropertyBinding> = {}
+  const fields = Object.entries(properties).filter(([property]) => !RESERVED.has(property))
+  for (const [property, raw] of sortByOrder(owner, fields)) {
+    const path = `${owner}.${property}`
+    const propertySchema = object(raw, path, 'property')
+    const sensitive = sensitiveMark(propertySchema, path)
+    const described = describe(shape, propertySchema, terms[property], path)
+    const binding = bindingOf(termIri(terms[property], property, path), described, required.has(property), sensitive)
+    const tsType = fieldType(shape, `${owner}${capitalize(property)}`, described)
+    const mark = sensitive ? '  /** @sensitive */\n' : ''
+    const optional = required.has(property) ? '' : '?'
+    members.push(`${docComment(described.doc)}${mark}  ${safeKey(property)}${optional}: ${tsType}`)
+    bindings.push(`${indent}${safeKey(property)}: ${JSON.stringify(binding)},`)
+    byName[property] = binding
+  }
+  return { members, bindings, properties: byName }
+}
+
+function bindingOf(iri: string, described: Described, required: boolean, sensitive: boolean): PropertyBinding {
+  return {
+    iri,
+    kind: described.kind,
+    required,
+    ...(sensitive ? { sensitive: true } : {}),
+    ...(described.minLength === undefined ? {} : { minLength: described.minLength }),
+    ...(described.values ? { values: described.values } : {}),
+    ...(described.many ? { many: true } : {}),
+    ...(described.properties ? { properties: described.properties } : {}),
+  }
+}
+
+/** The TypeScript type of a field. An enumeration gets its own alias, emitted beside the interface. */
+function fieldType(shape: Shape, alias: string, described: Described): string {
+  let tsType = described.tsType
+  if (described.values) {
+    const hint = shape.concepts === undefined ? undefined : editorHint(described.values, shape.concepts)
+    const prefix = hint === undefined ? '' : `${hint}\n`
+    const union = Object.keys(described.values).map(v => JSON.stringify(v)).join(' | ')
+    shape.enums.push(`${prefix}export type ${alias} = ${union}`)
+    tsType = alias
+  }
+  return described.many ? `${tsType}[]` : tsType
 }
 
 interface FieldDoc {
@@ -118,16 +152,69 @@ function sensitiveMark(schema: Json, path: string): boolean {
   return unsupported('keyword', path, 'sensitive is an annotation and must be a boolean')
 }
 
-function describe(schema: Json, defs: Json, term: unknown, path: string): { kind: PropertyKind, tsType: string, values?: Record<string, string>, minLength?: number, doc?: FieldDoc } {
-  if (schema.type === 'array' || schema.type === 'object') {
+interface Described {
+  kind: PropertyKind
+  tsType: string
+  values?: Record<string, string>
+  minLength?: number
+  doc?: FieldDoc
+  many?: true
+  properties?: Record<string, PropertyBinding>
+}
+
+function describe(shape: Shape, schema: Json, term: unknown, path: string): Described {
+  if (schema.type === 'object') {
     unsupported('type', path, `type ${schema.type} has no verified mapping`)
+  }
+  if (schema.type === 'array') {
+    // Any number of values: ShapeHub emits this for a property without a maxCount of 1.
+    refuseKeywords(schema, path, [...ANNOTATIONS, 'type', 'items', 'sensitive', 'sh:name', 'sh:description', 'sh:order'])
+    const items = object(schema.items ?? unsupported('type', path, 'an array declares no items'), `${path}[]`, 'items')
+    if (items.type === 'array') {
+      unsupported('type', path, 'an array of arrays has no verified mapping')
+    }
+    const doc = fieldDoc(schema, path)
+    const one = describe(shape, items, term, path)
+    return { ...one, many: true, ...(doc === undefined ? {} : { doc }) }
+  }
+  if (Array.isArray(schema.oneOf)) {
+    return node(shape, schema, path)
   }
   refuseKeywords(schema, path, PROPERTY_KEYWORDS)
   const doc = fieldDoc(schema, path)
-  const mapped = mapProperty(schema, defs, term, path)
+  const mapped = mapProperty(schema, shape.defs, term, path)
   const minLength = minimumLength(schema, mapped.kind, path)
   const described = minLength === undefined ? mapped : { ...mapped, minLength }
   return doc === undefined ? described : { ...described, doc }
+}
+
+/**
+ * A nested node: ShapeHub emits `oneOf` a link or a local definition for a property with an `hsd:nodeShape`. The typed
+ * API reads and writes the node itself, with its own properties.
+ */
+function node(shape: Shape, schema: Json, path: string): Described {
+  refuseKeywords(schema, path, [...ANNOTATIONS, 'oneOf', 'sensitive', 'sh:name', 'sh:description', 'sh:order'])
+  const options = (schema.oneOf as unknown[]).map(option => object(option, path, 'oneOf member'))
+  const link = options.find(option => option.type === 'string' && option.format === 'uri' && Object.keys(option).length === 2)
+  const ref = options.find(option => typeof option.$ref === 'string' && Object.keys(option).length === 1)
+  if (options.length !== 2 || link === undefined || ref === undefined) {
+    return unsupported('keyword', path, 'oneOf is only carried as a link or one nested node definition')
+  }
+  const match = /^#\/\$defs\/(.+)$/.exec(ref.$ref as string)
+  const target = match ? shape.defs[match[1]!] : undefined
+  if (target === undefined || typeof target !== 'object' || target === null) {
+    return unsupported('ref', path, `$ref ${String(ref.$ref)} is not a local definition`)
+  }
+  const definition = target as Json
+  const name = typeof definition.title === 'string' ? definition.title : unsupported('no-title', path, 'the nested node definition has no title')
+  const terms = shape.nested[name] ?? unsupported('context', path, `the context has no term for the nested node ${name}`)
+  refuseKeywords(definition, path, ['title', 'description', '$comment', 'type', 'properties', 'required'])
+  const fields = shapeFields(shape, name, definition, terms, '')
+  if (!shape.done.has(name)) {
+    shape.done.add(name)
+    shape.interfaces.push(`export interface ${name} {`, ...fields.members, '}', '')
+  }
+  return { kind: 'node', tsType: name, properties: fields.properties }
 }
 
 /** `minLength` is carried on a plain string, where the client can check it. Anywhere else it is refused. */
@@ -159,6 +246,7 @@ function mapProperty(schema: Json, defs: Json, term: unknown, path: string): { k
   }
   switch (schema.type) {
     case 'string':
+      if (schema.format === 'uri') return { kind: 'iri', tsType: 'string' }
       return { kind: schema.format === 'date-time' ? 'dateTime' : 'string', tsType: 'string' }
     case 'boolean':
       return { kind: 'boolean', tsType: 'boolean' }
@@ -192,15 +280,24 @@ function enumeration(schema: Json, term: unknown, path: string): { kind: 'enum',
   return { kind: 'enum', tsType: '', values }
 }
 
-function contextTerms(context: unknown, shape: string): { terms: Json, targetClass: string } {
+/** The titles of the node definitions under `$defs`, which the context may define as terms of their own. */
+function nestedTitles(defs: Json): Set<string> {
+  return new Set(Object.values(defs).flatMap(definition => isJson(definition) && definition.type === 'object' && typeof definition.title === 'string' ? [definition.title] : []))
+}
+
+function contextTerms(context: unknown, shape: string, nodes: Set<string>): { terms: Json, targetClass: string, nested: Record<string, Json> } {
   const outer = object(object(context, '@context', 'context')['@context'] ?? unsupported('context', '@context', 'the document has no @context'), '@context', 'context')
   const roots = Object.keys(outer)
-  if (roots.length !== 1 || roots[0] !== shape) {
+  // ShapeHub defines one term per shape: this one, and each node shape a property nests.
+  if (!roots.includes(shape) || roots.some(root => root !== shape && !nodes.has(root))) {
     return unsupported('multiple-contexts', '@context', `expected exactly one term named ${shape}, found ${roots.join(', ') || 'none'}`)
   }
-  const term = object(outer[shape], shape, 'context term')
+  const termOf = (name: string) => object(outer[name], name, 'context term')
+  const scoped = (name: string) => object(termOf(name)['@context'] ?? unsupported('context', name, 'the shape term has no nested context'), name, 'nested context')
+  const term = termOf(shape)
   const targetClass = typeof term['@id'] === 'string' ? term['@id'] : unsupported('context', shape, 'the shape term maps to no class IRI')
-  return { terms: object(term['@context'] ?? unsupported('context', shape, 'the shape term has no nested context'), shape, 'nested context'), targetClass }
+  const nested = Object.fromEntries(roots.filter(root => root !== shape).map(root => [root, scoped(root)]))
+  return { terms: scoped(shape), targetClass, nested }
 }
 
 function termIri(term: unknown, property: string, path: string): string {

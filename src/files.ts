@@ -1,0 +1,279 @@
+/**
+ * Files of a kind, such as Markdown documents: the body is the file itself, not RDF, and what the app knows about the
+ * file (its title, the people it mentions) is in the file's metadata, about the file by its full IRI. A `FileKind`
+ * names the kind and the metadata properties; `fileCollection` reads and writes both as one entity, so `openFileSync`
+ * can keep them offline like any other shape.
+ */
+import { DataFactory, Parser, Writer } from 'n3'
+import type { Quad, Quad_Object } from 'n3'
+import type { Client, Collection, Entity } from './client.js'
+import { findOrCreateContainer, inParallel } from './client.js'
+import type { CreateOptions, Fetched, Member } from './lws.js'
+import { LwsError } from './lws.js'
+import type { PropertyBinding } from './shape.js'
+import { ShapeMismatchError } from './shape.js'
+
+const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
+const XSD = 'http://www.w3.org/2001/XMLSchema#'
+const TURTLE = 'text/turtle'
+const { namedNode, literal, quad } = DataFactory
+
+/** A kind of file, with the properties its metadata may say about it. */
+export interface FileKind<D> {
+  /** The kind's shape IRI, which the file declares with `dcterms:conformsTo`, such as docs 1.0.0 `Document`. */
+  readonly iri: string
+  /** The kind's name. The default home container is titled with it plus `s`. */
+  readonly name: string
+  /** The media type of the body, such as `text/markdown`. */
+  readonly mediaType: string
+  /**
+   * The metadata properties, by the name the app uses: IRI, kind (`string`, `iri`, `dateTime`, `boolean`, `integer`,
+   * `number`) and `many`. Other statements in the metadata are kept as they are.
+   */
+  readonly details?: Readonly<Record<keyof D & string, PropertyBinding>>
+  /** Phantom member that carries the TypeScript type. Never set at runtime. */
+  readonly type?: D
+}
+
+/** A file as the app reads it: the body, and the metadata properties beside it. */
+export type FileData<D> = { body: string } & Partial<D>
+
+export interface FileCollectionOptions {
+  /** Title of the home container. Created when absent. Defaults to the kind's name plus `s`. */
+  container?: string
+  /** Reads files of this kind wherever the type search finds them, with no home container of its own. */
+  anywhere?: boolean
+}
+
+/** The versions an entity of a file was read at: the body's, and its metadata's with its address. */
+interface Versions {
+  body: string
+  metadata?: string
+  metadataEtag?: string
+}
+
+/** Reads and writes files of `kind` as entities. The `etag` of an entity covers the body and the metadata. */
+export async function fileCollection<D>(client: Client, kind: FileKind<D>, options: FileCollectionOptions = {}): Promise<Collection<FileData<D>>> {
+  const { lws } = client
+  const storage = await lws.storage(client.base, client.persona)
+  const title = options.container ?? `${kind.name}s`
+  const container = options.anywhere ? storage.root : await findOrCreateContainer(lws, storage.root, title, noContexts)
+  return files(client, kind, {
+    container,
+    ...(options.anywhere ? { anywhere: true } : {}),
+    root: storage.root,
+    ...(storage.search === undefined ? {} : { search: storage.search }),
+    ...(storage.notifications === undefined ? {} : { notifications: storage.notifications }),
+  })
+}
+
+interface Place {
+  container: string
+  /** Read wherever the type search finds them: nothing is created. */
+  anywhere?: boolean
+  root: string
+  search?: string
+  notifications?: string
+}
+
+function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<FileData<D>> {
+  const { lws } = client
+  const details = Object.entries(kind.details ?? {}) as [string, PropertyBinding][]
+  for (const [name, property] of details) {
+    if (property.kind === 'node' || property.kind === 'enum') throw new RangeError(`${kind.name} detail ${name} is a ${property.kind}, which metadata does not carry here`)
+  }
+
+  const metadataOf = async (resource: string, body?: Fetched): Promise<{ iri: string, fetched: Fetched }> => {
+    const iri = body?.describedBy ?? await lws.describedBy(resource)
+    return { iri, fetched: await lws.read(iri, TURTLE) }
+  }
+
+  const entityOf = (resource: string, body: Fetched, metadata: { iri: string, fetched: Fetched }): Entity<FileData<D>> => {
+    const quads = parseTurtle(metadata.fetched, metadata.iri)
+    const about = quads.filter(q => q.subject.termType === 'NamedNode' && q.subject.value === resource)
+    if (!about.some(q => q.predicate.value === CONFORMS_TO && q.object.value === kind.iri)) {
+      throw new ShapeMismatchError('not-this-shape', `${resource} is not a ${kind.name}`)
+    }
+    const data: Record<string, unknown> = { body: body.text }
+    for (const [name, property] of details) {
+      const values = about.filter(q => q.predicate.value === property.iri).map(q => decode(property, q.object))
+      if (values.length === 0) continue
+      data[name] = property.many ? values : values[0]
+    }
+    const versions: Versions = { body: body.etag, metadata: metadata.iri, metadataEtag: metadata.fetched.etag }
+    return { resource, id: resource, etag: JSON.stringify(versions), data: data as FileData<D>, raw: { text: body.text, mediaType: body.mediaType } }
+  }
+
+  const read = async (resource: string): Promise<Entity<FileData<D>>> => {
+    const body = await lws.read(resource)
+    return entityOf(resource, body, await metadataOf(resource, body))
+  }
+
+  /** Writes the metadata properties in `data` about the file, and keeps every other statement as it is. */
+  const writeDetails = async (resource: string, data: Record<string, unknown>, metadata: { iri: string, fetched: Fetched }): Promise<string> => {
+    const kept = parseTurtle(metadata.fetched, metadata.iri)
+      .filter(q => !(q.subject.value === resource && details.some(([, property]) => property.iri === q.predicate.value)))
+    const subject = namedNode(resource)
+    const added = details.flatMap(([name, property]) => {
+      const value = data[name]
+      if (value === undefined) return []
+      const values = property.many && Array.isArray(value) ? value : [value]
+      return values.map(item => quad(subject, namedNode(property.iri), encode(property, item)))
+    })
+    // The file keeps its kind even when the stored metadata did not say it.
+    const kindQuad = quad(subject, namedNode(CONFORMS_TO), namedNode(kind.iri))
+    const all = kept.some(q => q.equals(kindQuad)) ? [...kept, ...added] : [kindQuad, ...kept, ...added]
+    return lws.replace(metadata.iri, writeTurtle(all), TURTLE, metadata.fetched.etag)
+  }
+
+  const changed = (before: Record<string, unknown>, after: Record<string, unknown>) =>
+    details.some(([name]) => JSON.stringify(before[name]) !== JSON.stringify(after[name]))
+
+  return {
+    container: place.container,
+    root: place.root,
+    ...(place.search === undefined ? {} : { search: place.search }),
+    ...(place.notifications === undefined ? {} : { notifications: place.notifications }),
+    in(container) {
+      return files(client, kind, { ...place, container, search: undefined, anywhere: false })
+    },
+    read,
+    async readIfChanged(resource, etag) {
+      const known = parseVersions(etag)
+      const body = await lws.readIfChanged(resource, known.body)
+      const metadata = known.metadata === undefined || known.metadataEtag === undefined
+        ? 'changed' as const
+        : await lws.readIfChanged(known.metadata, known.metadataEtag, TURTLE)
+      if (body === 'unchanged' && metadata === 'unchanged') return 'unchanged'
+      return read(resource)
+    },
+    async list() {
+      const pages = place.search
+        ? await lws.search(place.search, { [CONFORMS_TO]: [kind.iri] })
+        : await lws.list(place.container)
+      const members: Member[] = pages.flatMap(page => page.items).filter(item => !item.type.includes('Container'))
+      const found = await inParallel(members, async (member) => {
+        try {
+          return await read(member.id)
+        }
+        catch (error) {
+          if (error instanceof ShapeMismatchError && error.code === 'not-this-shape') return undefined
+          throw error
+        }
+      })
+      return found.filter((entity): entity is Entity<FileData<D>> => entity !== undefined)
+    },
+    async create(data, createOptions: { id?: string } & CreateOptions = {}) {
+      if (place.anywhere) throw new RangeError(`${kind.name} files are read wherever they are, so they are not created here`)
+      const fields = data as Record<string, unknown>
+      const created = await lws.create(place.container, bodyOf(fields), kind.mediaType, [kind.iri],
+        createOptions.idempotencyKey === undefined ? {} : { idempotencyKey: createOptions.idempotencyKey })
+      if (details.some(([name]) => fields[name] !== undefined)) {
+        await writeDetails(created.iri, fields, await metadataOf(created.iri))
+      }
+      // Read back, so the entity carries both versions; a create sent again with its key lands here too.
+      return read(created.iri)
+    },
+    async update(entity, data) {
+      const versions = parseVersions(entity.etag)
+      const before = entity.data as Record<string, unknown>
+      const after = data as Record<string, unknown>
+      if (before.body !== after.body) {
+        await lws.replace(entity.resource, bodyOf(after), kind.mediaType, versions.body)
+      }
+      if (changed(before, after)) {
+        if (versions.metadata === undefined || versions.metadataEtag === undefined) {
+          throw new LwsError({ status: 412, detail: `${entity.resource} was read without its metadata` })
+        }
+        const metadata = { iri: versions.metadata, fetched: await lws.read(versions.metadata, TURTLE) }
+        if (metadata.fetched.etag !== versions.metadataEtag) {
+          // Changed since this device read it: the caller reads both again and merges.
+          throw new LwsError({ status: 412, detail: `The metadata of ${entity.resource} changed` })
+        }
+        await writeDetails(entity.resource, after, metadata)
+      }
+      return read(entity.resource)
+    },
+    async remove(entity) {
+      await lws.remove(entity.resource, parseVersions(entity.etag).body)
+    },
+    async metadata(resource) {
+      const { iri, fetched } = await metadataOf(resource)
+      return { iri, text: fetched.text, mediaType: fetched.mediaType }
+    },
+    forget() {
+      // Nothing is remembered for files.
+    },
+  }
+}
+
+function parseVersions(etag: string): Versions {
+  try {
+    const value = JSON.parse(etag) as Partial<Versions>
+    if (typeof value.body === 'string') return value as Versions
+  }
+  catch {
+    // A plain entity tag: the body's only.
+  }
+  return { body: etag }
+}
+
+/** Metadata documents link no JSON-LD contexts here: they are read as Turtle. */
+const noContexts = (url: string): Promise<unknown> => Promise.reject(new Error(`No context is loaded for metadata: ${url}`))
+
+/** The body as text. A file's body is always text here. */
+function bodyOf(fields: Record<string, unknown>): string {
+  const body = fields.body
+  if (body === undefined || body === null) return ''
+  if (typeof body !== 'string') throw new TypeError('A file body is text')
+  return body
+}
+
+function parseTurtle(fetched: Fetched, base: string): Quad[] {
+  const type = fetched.mediaType.split(';')[0]!.trim().toLowerCase()
+  if (fetched.text.trim() === '') return []
+  if (type !== TURTLE && type !== 'application/n-triples') {
+    throw new LwsError({ status: 415, detail: `Metadata came as ${type}, not Turtle` })
+  }
+  return new Parser({ baseIRI: base, format: type }).parse(fetched.text)
+}
+
+function writeTurtle(quads: Quad[]): string {
+  const writer = new Writer({ format: 'N-Triples' })
+  writer.addQuads(quads)
+  let out = ''
+  writer.end((error, result: string) => {
+    if (error) throw error
+    out = result
+  })
+  return out
+}
+
+function encode(property: PropertyBinding, value: unknown): Quad_Object {
+  switch (property.kind) {
+    case 'iri':
+      return namedNode(String(value))
+    case 'dateTime':
+      return literal(String(value), namedNode(`${XSD}dateTime`))
+    case 'boolean':
+      return literal(String(value), namedNode(`${XSD}boolean`))
+    case 'integer':
+      return literal(String(value), namedNode(`${XSD}integer`))
+    case 'number':
+      return literal(String(value), namedNode(`${XSD}double`))
+    default:
+      return literal(String(value))
+  }
+}
+
+function decode(property: PropertyBinding, object: Quad_Object): unknown {
+  switch (property.kind) {
+    case 'boolean':
+      return object.value === 'true' || object.value === '1'
+    case 'integer':
+    case 'number':
+      return Number(object.value)
+    default:
+      return object.value
+  }
+}

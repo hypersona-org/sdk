@@ -1,11 +1,11 @@
 import type { CreateOptions, Fetched, ListingPage, Member } from './lws.js'
-import type { ContextLoader } from './rdf.js'
-import type { ShapeBinding } from './shape.js'
+import type { PropertyBinding, ShapeBinding } from './shape.js'
 import type { Violation } from './validate.js'
 import { Lws, LwsError } from './lws.js'
 import { bearerFetch } from './oauth.js'
 import type { TokenSource } from './oauth.js'
 import { parseRdf } from './rdf.js'
+import type { ContextLoader, Term, Triple } from './rdf.js'
 import { ShapeMismatchError } from './shape.js'
 
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'
@@ -40,6 +40,11 @@ export interface ShapeOptions<T> {
    * a remembered container is gone, call `forget()` on the collection and `shape()` again.
    */
   remember?: Remembered
+  /**
+   * Reads the shape wherever the type search finds it, with no home container: `container` is the storage root, and
+   * nothing is created. For a kind that other apps or agents make, which this app only reads, changes or removes.
+   */
+  anywhere?: boolean
   /** Phantom, keeps T inferable. */
   _type?: T
 }
@@ -177,7 +182,7 @@ export function createClient(options: ClientOptions): Client {
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
       const title = shapeOptions.container ?? `${binding.name}s`
       const memory = shapeOptions.remember
-      const key = `hypersona.shape ${JSON.stringify([base, persona, binding.iri, title])}`
+      const key = `hypersona.shape ${JSON.stringify([base, persona, binding.iri, shapeOptions.anywhere ? '' : title])}`
       const forget = () => {
         try {
           memory?.removeItem(key)
@@ -205,7 +210,7 @@ export function createClient(options: ClientOptions): Client {
       if (!published) {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
-      const container = await findOrCreateContainer(lws, storage.root, title, loadContext)
+      const container = shapeOptions.anywhere ? storage.root : await findOrCreateContainer(lws, storage.root, title, loadContext)
       const found: Found = {
         context: published.context,
         container,
@@ -288,9 +293,9 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
   const document = (data: T, id: string): Record<string, unknown> => {
     const fields = data as Record<string, unknown>
     const body: Record<string, unknown> = { '@context': wiring.context, '@id': id, '@type': binding.name }
-    for (const name of Object.keys(binding.properties)) {
+    for (const [name, property] of Object.entries(binding.properties)) {
       if (fields[name] !== undefined) {
-        body[name] = fields[name]
+        body[name] = property.kind === 'node' ? nodesOf(property, fields[name]) : fields[name]
       }
     }
     return body
@@ -311,18 +316,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     if (!node) {
       throw new ShapeMismatchError('not-this-shape', `${resource} holds no ${binding.targetClass} node`)
     }
-    const values = (iri: string) => triples.filter(t => t.subject.kind === node.kind && t.subject.value === node.value && t.predicate === iri).map(t => t.object.value)
-    const data: Record<string, unknown> = {}
-    for (const [name, property] of Object.entries(binding.properties)) {
-      const [value] = values(property.iri)
-      if (value === undefined) {
-        if (property.required) {
-          throw new ShapeMismatchError('missing-required', `${resource} has no value for required property ${name}`)
-        }
-        continue
-      }
-      data[name] = decode(name, property.kind, property.values, value, resource)
-    }
+    const data = readNode(triples, node, binding.properties, resource)
     return { resource, id: node.value, etag: fetched.etag, data: data as T, raw: { text: fetched.text, mediaType: fetched.mediaType } }
   }
 
@@ -385,6 +379,63 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
   }
 }
 
+/**
+ * A nested node as JSON-LD, with its properties under their full IRIs. The shape's context defines its own terms only
+ * inside a node of its type, and a nested node carries no type, so short names would not expand there.
+ */
+function nodesOf(property: PropertyBinding, value: unknown): unknown {
+  const one = (item: unknown): Record<string, unknown> => {
+    const fields = item as Record<string, unknown>
+    const out: Record<string, unknown> = {}
+    for (const [name, nested] of Object.entries(property.properties ?? {})) {
+      const field = fields[name]
+      if (field === undefined) continue
+      const values = nested.many && Array.isArray(field) ? field : [field]
+      out[nested.iri] = values.map(entry => expanded(nested, entry))
+    }
+    return out
+  }
+  return property.many && Array.isArray(value) ? value.map(one) : one(value)
+}
+
+const XSD = 'http://www.w3.org/2001/XMLSchema#'
+
+/** One value in expanded JSON-LD, typed as the shape says, since no context coerces it. */
+function expanded(property: PropertyBinding, value: unknown): unknown {
+  switch (property.kind) {
+    case 'iri':
+      return { '@id': value }
+    case 'dateTime':
+      return { '@value': value, '@type': `${XSD}dateTime` }
+    case 'enum':
+      return { '@id': property.values?.[value as string] ?? value }
+    case 'node':
+      return nodesOf({ ...property, many: undefined }, value)
+    default:
+      return { '@value': value }
+  }
+}
+
+/** The values of `properties` on `node`, as the typed API shows them. */
+function readNode(triples: Triple[], node: Term, properties: Readonly<Record<string, PropertyBinding>>, resource: string): Record<string, unknown> {
+  const objects = (iri: string) => triples.filter(t => t.subject.kind === node.kind && t.subject.value === node.value && t.predicate === iri).map(t => t.object)
+  const data: Record<string, unknown> = {}
+  for (const [name, property] of Object.entries(properties)) {
+    const found = objects(property.iri)
+    if (found.length === 0) {
+      if (property.required) {
+        throw new ShapeMismatchError('missing-required', `${resource} has no value for required property ${name}`)
+      }
+      continue
+    }
+    const decoded = found.map(object => property.kind === 'node'
+      ? readNode(triples, object, property.properties ?? {}, resource)
+      : decode(name, property.kind, property.values, object.value, resource))
+    data[name] = property.many ? decoded : decoded[0]
+  }
+  return data
+}
+
 /** The `minLength` a binding carries is checked here, so the constraint is not lost between the shape and the write. */
 function tooShort<T>(binding: ShapeBinding<T>, body: Record<string, unknown>): Violation[] {
   return Object.entries(binding.properties).flatMap(([name, property]) => {
@@ -407,6 +458,7 @@ function decode(name: string, kind: string, values: Readonly<Record<string, stri
   switch (kind) {
     case 'string':
     case 'dateTime':
+    case 'iri':
       return value
     case 'boolean':
       return value === 'true' || value === '1'

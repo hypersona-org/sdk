@@ -6,6 +6,7 @@ import { join } from 'node:path'
 // A path, not `new URL(..., import.meta.url)`: a bundler that runs these tests rewrites that form.
 const fixture = (name: string) => readFileSync(join(import.meta.dirname, '..', 'fixtures', 'todo-1.0.0', name), 'utf8')
 const context = fixture('Todo.context.jsonld')
+const docsFixture = (name: string) => readFileSync(join(import.meta.dirname, '..', 'fixtures', 'docs-1.0.0', name), 'utf8')
 const schema = JSON.parse(fixture('Todo.schema.json')) as object
 
 export const BASE = 'http://hypersona.test'
@@ -16,6 +17,10 @@ const SCHEMA = `${BASE}/shapes/todo/1.0.0/Todo.schema.json`
 const SEARCH = `${BASE}/p/${PERSONA}/types/search`
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 export const NOTIFICATIONS = `${BASE}/p/${PERSONA}/notifications`
+export const SUGGESTION = 'https://hypersona.org/shapehub/docs/1.0.0#Suggestion'
+export const DOCUMENT = 'https://hypersona.org/shapehub/docs/1.0.0#Document'
+const SUGGESTION_CONTEXT = `${BASE}/shapes/docs/1.0.0/Suggestion.context.jsonld`
+const SUGGESTION_SCHEMA = `${BASE}/shapes/docs/1.0.0/Suggestion.schema.json`
 
 interface Stored {
   kind: 'container' | 'data' | 'metadata'
@@ -104,7 +109,7 @@ export class FakeHypersona {
 
   indexed(): string[] {
     return [...this.resources.entries()]
-      .filter(([iri, r]) => r.kind === 'data' && r.conformsTo.includes(SHAPE) && !this.unindexed.has(iri))
+      .filter(([iri, r]) => r.kind === 'data' && r.conformsTo.length > 0 && !this.unindexed.has(iri))
       .map(([iri]) => iri)
   }
 
@@ -150,7 +155,16 @@ export class FakeHypersona {
   private handle(request: Request): Response {
     const { method, url, headers } = request
     if (url === `${BASE}/shapes`) {
-      return json({ packages: [{ slug: 'todo', version: '1.0.0', shapes: [{ iri: SHAPE, name: 'Todo', targetClass: 'https://schema.org/Action', context: CONTEXT, schema: SCHEMA }] }] })
+      return json({ packages: [
+        { slug: 'todo', version: '1.0.0', shapes: [{ iri: SHAPE, name: 'Todo', targetClass: 'https://schema.org/Action', context: CONTEXT, schema: SCHEMA }] },
+        { slug: 'docs', version: '1.0.0', shapes: [{ iri: SUGGESTION, name: 'Suggestion', targetClass: 'https://hypersona.org/ns/docs#Suggestion', context: SUGGESTION_CONTEXT, schema: SUGGESTION_SCHEMA }] },
+      ] })
+    }
+    if (url === SUGGESTION_CONTEXT) {
+      return new Response(docsFixture('Suggestion.context.jsonld'), { headers: { 'Content-Type': 'application/ld+json' } })
+    }
+    if (url === SUGGESTION_SCHEMA) {
+      return new Response(docsFixture('Suggestion.schema.json'), { headers: { 'Content-Type': 'application/json' } })
     }
     if (url === CONTEXT) {
       return new Response(this.context, { headers: { 'Content-Type': 'application/ld+json' } })
@@ -314,6 +328,8 @@ export class FakeHypersona {
     }
     const conformsTo = [...link.matchAll(new RegExp(`<([^>]+)>; rel="${CONFORMS_TO}"`, 'g'))].map(m => m[1]!)
     const iri = this.add({ kind: 'data', parent: container, body: request.body ?? '', mediaType: request.headers.get('Content-Type') ?? '', conformsTo })
+    // As the server does: the new resource's metadata says which kinds it declares, about it by its full IRI.
+    this.resources.get(`${iri}/meta`)!.body = conformsTo.map(shape => `<${iri}> <${CONFORMS_TO}> <${shape}> .`).join('\n')
     if (this.holdIndex) {
       this.unindexed.add(iri)
     }
