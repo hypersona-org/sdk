@@ -247,7 +247,8 @@ function mapProperty(schema: Json, defs: Json, term: unknown, path: string): { k
   switch (schema.type) {
     case 'string':
       if (schema.format === 'uri') return { kind: 'iri', tsType: 'string' }
-      return { kind: schema.format === 'date-time' ? 'dateTime' : 'string', tsType: 'string' }
+      if (schema.format === 'date-time') return { kind: 'dateTime', tsType: 'string' }
+      return { kind: schema.format === 'date' ? 'date' : 'string', tsType: 'string' }
     case 'boolean':
       return { kind: 'boolean', tsType: 'boolean' }
     case 'integer':

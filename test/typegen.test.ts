@@ -27,6 +27,13 @@ describe('typegen on the recorded todo 1.0.0 fixture', () => {
     expect(feature.shownBy(generateShapeModule(fixtureInput), fixtureInput)).toBe(true)
   })
 
+  it('binds a format date string as the date kind, so it is written as xsd:date', () => {
+    const i = input()
+    i.schema.properties.endTime.format = 'date'
+    delete i.schema.properties.endTime.pattern
+    expect(generateShapeModule(i)).toContain('endTime: {"iri":"https://schema.org/endTime","kind":"date","required":false}')
+  })
+
   it('puts scheme labels and definitions in a comment and leaves the binding alone', () => {
     const withScheme = generateShapeModule(input())
     const { concepts: _concepts, ...bare } = input()

@@ -405,6 +405,8 @@ function expanded(property: PropertyBinding, value: unknown): unknown {
   switch (property.kind) {
     case 'iri':
       return { '@id': value }
+    case 'date':
+      return { '@value': value, '@type': `${XSD}date` }
     case 'dateTime':
       return { '@value': value, '@type': `${XSD}dateTime` }
     case 'enum':
@@ -457,6 +459,7 @@ function trimTrailingSlashes(value: string): string {
 function decode(name: string, kind: string, values: Readonly<Record<string, string>> | undefined, value: string, resource: string): unknown {
   switch (kind) {
     case 'string':
+    case 'date':
     case 'dateTime':
     case 'iri':
       return value

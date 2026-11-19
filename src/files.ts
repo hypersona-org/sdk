@@ -27,7 +27,7 @@ export interface FileKind<D> {
   /** The media type of the body, such as `text/markdown`. */
   readonly mediaType: string
   /**
-   * The metadata properties, by the name the app uses: IRI, kind (`string`, `iri`, `dateTime`, `boolean`, `integer`,
+   * The metadata properties, by the name the app uses: IRI, kind (`string`, `iri`, `date`, `dateTime`, `boolean`, `integer`,
    * `number`) and `many`. Other statements in the metadata are kept as they are.
    */
   readonly details?: Readonly<Record<keyof D & string, PropertyBinding>>
@@ -253,6 +253,8 @@ function encode(property: PropertyBinding, value: unknown): Quad_Object {
   switch (property.kind) {
     case 'iri':
       return namedNode(String(value))
+    case 'date':
+      return literal(String(value), namedNode(`${XSD}date`))
     case 'dateTime':
       return literal(String(value), namedNode(`${XSD}dateTime`))
     case 'boolean':
