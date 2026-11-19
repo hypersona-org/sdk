@@ -388,6 +388,31 @@ describe('asking for kinds of data at Connect (fake OP)', () => {
     expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
   })
 
+  it('sends one authorization detail per entry, so each kind keeps its own actions', async () => {
+    const op = new FakeOp({ par: true })
+    const ENTRY = 'https://hypersona.org/shapehub/journal/1.0.0#Entry'
+    const s = new OAuthSession({
+      issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch,
+      access: [
+        { datatypes: [TODO], actions: ['read'] },
+        { datatypes: [ENTRY], actions: ['read', 'create'], purpose: 'Write the day\'s entry' },
+      ],
+    })
+    await s.start()
+    const form = new URLSearchParams(op.requests.find(r => r.url === `${BASE}/par`)?.body)
+    expect(JSON.parse(form.get('authorization_details') ?? '')).toEqual([
+      { type: 'https://hypersona.app/ns/rar#persona-data', datatypes: [TODO], actions: ['read'] },
+      { type: 'https://hypersona.app/ns/rar#persona-data', datatypes: [ENTRY], actions: ['read', 'create'], purpose: 'Write the day\'s entry' },
+    ])
+  })
+
+  it('refuses an empty list before pushing anything', async () => {
+    const op = new FakeOp({ par: true })
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, access: [] })
+    await expect(s.start()).rejects.toThrow(TypeError)
+    expect(op.requests.some(r => r.url === `${BASE}/par`)).toBe(false)
+  })
+
   it('starts nothing when the server names no endpoint, names one elsewhere, or refuses', async () => {
     for (const [options, code] of [
       [{}, 'discovery_failed'],

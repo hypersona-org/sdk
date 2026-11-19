@@ -88,7 +88,8 @@ export interface IssuerMetadata {
 
 /**
  * What an app asks for at Connect: kinds of data and what it wants to do with them. The person
- * sees this on the consent screen and decides. Asking grants nothing.
+ * sees this on the consent screen and decides. Asking grants nothing. To ask for different actions
+ * on different kinds, pass several: the actions of each apply to its own `datatypes` only.
  */
 export interface AccessRequest {
   /** Shape or type IRIs, for example the IRI of a ShapeHub shape. */
@@ -441,9 +442,11 @@ export interface SessionOptions {
   /**
    * What the app asks for. When set, `start` pushes the request to the server first (RFC 9126, with
    * RFC 9396 authorization details) and the address it returns carries only the client id and the
-   * `request_uri`. The server must name a pushed authorization request endpoint.
+   * `request_uri`. The server must name a pushed authorization request endpoint. A list sends one
+   * authorization detail per entry, for example read on one kind next to read and create on
+   * another. Give the purpose on one entry, or the same purpose on each.
    */
-  access?: AccessRequest
+  access?: AccessRequest | AccessRequest[]
   /**
    * Where the session keeps itself between page loads, for example `sessionStorage`. A browser app
    * that sends the person to the authorization endpoint in the same tab needs one: the page that
@@ -763,7 +766,7 @@ const PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
  * Pushes the request (RFC 9126) with what the app asks for, and returns the address to send the
  * person to: the authorization endpoint with the client id and the `request_uri` only.
  */
-async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest, timeoutMs: number): Promise<string> {
+async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number): Promise<string> {
   const endpoint = issuer.pushedAuthorizationRequestEndpoint
   if (endpoint === undefined) {
     throw discoveryFailed('The issuer names no pushed authorization request endpoint')
@@ -772,12 +775,16 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
     throw discoveryFailed('The pushed authorization request endpoint is not on the issuer')
   }
   const body = new URLSearchParams(new URL(request.href).search)
-  body.set('authorization_details', JSON.stringify([{
+  const asked = Array.isArray(access) ? access : [access]
+  if (asked.length === 0) {
+    throw new TypeError('access names no kinds of data: leave it out to ask for none')
+  }
+  body.set('authorization_details', JSON.stringify(asked.map(item => ({
     type: PERSONA_DATA,
-    datatypes: access.datatypes,
-    actions: access.actions,
-    ...(access.purpose === undefined ? {} : { purpose: access.purpose }),
-  }]))
+    datatypes: item.datatypes,
+    actions: item.actions,
+    ...(item.purpose === undefined ? {} : { purpose: item.purpose }),
+  }))))
   let response: Response
   try {
     response = await doFetch(endpoint, {
