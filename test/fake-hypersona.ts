@@ -60,6 +60,8 @@ export class FakeHypersona {
   context = context
   private firstBody: string | undefined
   refuse: ((request: Request) => object | undefined) | undefined
+  /** The kinds the token's grant gives to read in a search; every kind when unset. */
+  given: string[] | undefined
   /** Status for a container POST. 201 stores the container. Any other status stores nothing. */
   containerStatus = 201
   readonly unindexed = new Set<string>()
@@ -282,6 +284,10 @@ export class FakeHypersona {
     // As on the server: the groups of a key are ANDed, and an inner array is a group whose terms are ORed.
     const filter = JSON.parse(request.body ?? '{}') as Record<string, (string | string[])[]>
     const wanted = filter[CONFORMS_TO] ?? []
+    // As the server answers a search that names a kind the grant does not give: not found.
+    if (this.given !== undefined && wanted.flat().some(shape => !this.given!.includes(shape))) {
+      return problem(404)
+    }
     const after = Number(new URL(request.url).searchParams.get('after') ?? 0)
     if (after > 0 && request.body !== this.firstBody) {
       return problem(404)

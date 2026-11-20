@@ -410,6 +410,33 @@ describe('offline-first sync (fixture server)', () => {
     expect(names(synced)).toEqual(['Call the vet'])
   })
 
+  it('reads the versions the grant gives when it does not give every version it also reads', async () => {
+    const earlier = 'https://example.test/shapes/todo/0.9.0#Todo'
+    const other = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+    const todos = await other.shape(todoShape, { container: 'Todos' })
+    await todos.create({ ...milk, name: 'Call the vet' })
+    for (const [, resource] of stored()) resource.conformsTo = [earlier]
+    // A connection made before the app read the newer version: the grant gives the earlier one only.
+    fake.given = [earlier]
+
+    const synced = sync({ anywhere: true, alsoReads: [earlier] })
+    await synced.ready
+
+    expect(names(synced)).toEqual(['Call the vet'])
+    // The next read searches only the version the grant gave, in one search.
+    const searches = () => fake.requests.filter(request => request.url.includes('/types/search')).length
+    const before = searches()
+    await synced.refresh()
+    expect(searches() - before).toBe(1)
+    expect(names(synced)).toEqual(['Call the vet'])
+  })
+
+  it('fails the read when the grant gives none of the versions', async () => {
+    fake.given = []
+    const synced = sync({ anywhere: true, alsoReads: ['https://example.test/shapes/todo/0.9.0#Todo'] })
+    await expect(synced.ready).rejects.toMatchObject({ status: 404 })
+  })
+
   it('waits while the server is busy and stores the write once it answers', async () => {
     const synced = sync()
     await synced.ready

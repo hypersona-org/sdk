@@ -103,7 +103,11 @@ export interface SyncOptions<T> {
   container?: string
   /** Passed to `client.shape()`, so a later open goes straight to the reads. */
   remember?: Remembered
-  /** Earlier versions of the shape that this app reads too. Their documents are written back as the current version. */
+  /**
+   * Earlier versions of the shape that this app reads too. Their documents are written back as the current version.
+   * When the grant does not give every one of them, the sync reads the versions it gives, and fails only when it gives
+   * none.
+   */
   alsoReads?: string[]
   /** Reads the titled containers inside the home container as folders, and their members. */
   folders?: boolean
@@ -516,15 +520,38 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   // ---- Reading the server -----------------------------------------------------------------------------------------
 
+  /** How Hypersona answers a search naming a kind the grant does not give to read. */
+  const notGiven = (error: unknown) => error instanceof LwsError && (error.status === 404 || error.status === 403)
+
+  /** The kinds the grant gave on the last search that had to read them one by one; searched together from then on. */
+  let given: string[] | undefined
+
   const search = async (endpoint: string): Promise<Member[]> => {
     const { lws } = client
+    const asked = given ?? shapes
     try {
-      return (await lws.search(endpoint, { [CONFORMS_TO]: [shapes] })).flatMap(page => page.items)
+      return (await lws.search(endpoint, { [CONFORMS_TO]: [asked] })).flatMap(page => page.items)
     }
     catch (error) {
-      if (shapes.length === 1 || !(error instanceof LwsError) || error.status === 401) throw error
-      // The grant may not cover an earlier version: search for the current one alone.
-      return (await lws.search(endpoint, { [CONFORMS_TO]: [binding.iri] })).flatMap(page => page.items)
+      if (asked.length === 1 && given !== undefined && notGiven(error)) given = undefined
+      if (asked.length === 1 || !notGiven(error)) throw error
+      // Hypersona answers not found when the grant does not give every kind named. A connection made before the app
+      // asked for a newer version gives the earlier ones only, and one made later may not give the earlier ones: read
+      // each kind on its own and keep what the grant gives. Only when it gives none does the read fail.
+      // One search per kind, once: the kinds that answer are remembered and searched together on the next read.
+      const each = await Promise.allSettled(shapes.map(async shape => (await lws.search(endpoint, { [CONFORMS_TO]: [shape] })).flatMap(page => page.items)))
+      const found = new Map<string, Member>()
+      const answered: string[] = []
+      each.forEach((result, index) => {
+        if (result.status === 'fulfilled') {
+          answered.push(shapes[index]!)
+          for (const member of result.value) found.set(member.id, member)
+        }
+        else if (!notGiven(result.reason)) throw result.reason
+      })
+      if (answered.length === 0) throw error
+      given = answered
+      return [...found.values()]
     }
   }
 
