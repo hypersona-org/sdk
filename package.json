@@ -87,7 +87,7 @@
     "ajv": "^8.17.1",
     "ajv-formats": "^3.0.1",
     "jsonld": "^9.0.0",
-    "n3": "^1.26.0"
+    "n3": "^2.13.12"
   },
   "peerDependencies": {
     "@tanstack/db": "1.0.0-rc.1.5",
