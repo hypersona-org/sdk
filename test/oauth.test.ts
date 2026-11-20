@@ -674,6 +674,172 @@ describe('choosing a persona (fake OP)', () => {
   })
 })
 
+describe('refresh tokens (fake OP)', () => {
+  const memory = () => {
+    const items = new Map<string, string>()
+    return {
+      items,
+      getItem: (key: string) => items.get(key) ?? null,
+      setItem: (key: string, value: string) => { items.set(key, value) },
+      removeItem: (key: string) => { items.delete(key) },
+    }
+  }
+  const stored = (op: FakeOp, store: ReturnType<typeof memory>, now?: () => number) =>
+    new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store, now })
+  const refreshes = (op: FakeOp) => op.requests.filter(r => r.url === `${BASE}/token` && new URLSearchParams(r.body).get('grant_type') === 'refresh_token')
+  const kept = (store: ReturnType<typeof memory>) => JSON.parse([...store.items.values()][0]!) as { current?: { refreshToken?: string }, persona?: string }
+
+  it('keeps the refresh token in the store, and trades it once the access token expired', async () => {
+    const op = new FakeOp({ refresh: true, idClaims: { name: 'Personal' } })
+    const store = memory()
+    let time = 1_000
+    const s = stored(op, store, () => time)
+    await connect(op, s)
+    expect(kept(store).current?.refreshToken).toBe('fixture-refresh-1-not-a-real-credential')
+    expect(await s.fresh()).toBe(ACCESS_TOKEN)
+    expect(refreshes(op)).toHaveLength(0)
+
+    time += 3_600_001
+    expect(s.token()).toBeUndefined()
+    // Expired but refreshable: the app is still connected, to the same persona.
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE, name: 'Personal' })
+    // Reopened later, the app is connected from the store alone.
+    expect(stored(op, store, () => time).connection()).toEqual({ subject: SUBJECT, storage: STORAGE, name: 'Personal' })
+
+    expect(await s.fresh()).toBe(ACCESS_TOKEN)
+    const [sent] = refreshes(op)
+    const form = new URLSearchParams(sent!.body)
+    expect(Object.fromEntries(form)).toEqual({ grant_type: 'refresh_token', refresh_token: 'fixture-refresh-1-not-a-real-credential', client_id: CLIENT_ID })
+    expect(kept(store).current?.refreshToken).toBe('fixture-refresh-2-not-a-real-credential')
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE, name: 'Personal' })
+    expect(s.token()).toBe(ACCESS_TOKEN)
+  })
+
+  it('refreshes a minute ahead of expiry, and sends the resource of a session that names one', async () => {
+    const op = new FakeOp({ refresh: true })
+    let time = 1_000
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: op.fetch, now: () => time })
+    await connect(op, s)
+    time += 3_600_000 - 59_000
+    expect(s.token()).toBe(ACCESS_TOKEN)
+    expect(await s.fresh()).toBe(ACCESS_TOKEN)
+    expect(new URLSearchParams(refreshes(op)[0]!.body).get('resource')).toBe(RESOURCE)
+  })
+
+  it('sends one refresh for many requests at once', async () => {
+    const op = new FakeOp({ refresh: true })
+    let time = 1_000
+    const s = stored(op, memory(), () => time)
+    await connect(op, s)
+    time += 3_600_001
+    expect(await Promise.all([s.fresh(), s.fresh(), s.fresh()])).toEqual([ACCESS_TOKEN, ACCESS_TOKEN, ACCESS_TOKEN])
+    expect(refreshes(op)).toHaveLength(1)
+    expect(op.revoked).toBe(false)
+  })
+
+  it('uses the token another page already refreshed, instead of sending the spent refresh token', async () => {
+    const op = new FakeOp({ refresh: true })
+    const store = memory()
+    let time = 1_000
+    const first = stored(op, store, () => time)
+    await connect(op, first)
+    const second = stored(op, store, () => time)
+    time += 3_600_001
+    expect(await first.fresh()).toBe(ACCESS_TOKEN)
+    expect(await second.fresh()).toBe(ACCESS_TOKEN)
+    expect(refreshes(op)).toHaveLength(1)
+    expect(op.revoked).toBe(false)
+  })
+
+  it('takes one refresh at a time across pages through the Web Locks API', async () => {
+    const op = new FakeOp({ refresh: true })
+    const store = memory()
+    let time = 1_000
+    const first = stored(op, store, () => time)
+    await connect(op, first)
+    const second = stored(op, store, () => time)
+    time += 3_600_001
+    const names: string[] = []
+    let tail: Promise<unknown> = Promise.resolve()
+    const locks = {
+      request: (name: string, work: () => Promise<unknown>) => {
+        names.push(name)
+        const run = tail.then(work)
+        tail = run.catch(() => undefined)
+        return run
+      },
+    }
+    vi.stubGlobal('navigator', { locks })
+    try {
+      expect(await Promise.all([first.fresh(), second.fresh()])).toEqual([ACCESS_TOKEN, ACCESS_TOKEN])
+    } finally {
+      vi.unstubAllGlobals()
+    }
+    expect(names).toHaveLength(2)
+    expect(names[0]).toBe(names[1])
+    expect(names[0]).toMatch(/:refresh$/u)
+    expect(refreshes(op)).toHaveLength(1)
+    expect(op.revoked).toBe(false)
+  })
+
+  it('stays connected while the server cannot be reached or fails, and refreshes once it is back', async () => {
+    for (const fail of ['offline', 500, 429] as const) {
+      const op = new FakeOp({ refresh: true })
+      const store = memory()
+      let time = 1_000
+      const s = stored(op, store, () => time)
+      await connect(op, s)
+      time += 3_600_001
+      const inner = op.fetch
+      const failing: typeof fetch = async (input, init) => (String(input) === `${BASE}/token` && fail !== 'offline'
+        ? new Response(JSON.stringify({ error: 'server_error' }), { status: fail, headers: { 'Content-Type': 'application/json' } })
+        : inner(input, init))
+      op.offline = fail === 'offline'
+      const reopened = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: failing, store, now: () => time })
+      expect(await reopened.fresh()).toBeUndefined()
+      expect(reopened.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+      expect(kept(store).current?.refreshToken).toBe('fixture-refresh-1-not-a-real-credential')
+      op.offline = false
+      expect(await stored(op, store, () => time).fresh()).toBe(ACCESS_TOKEN)
+    }
+  })
+
+  it('drops the connection and keeps the remembered persona when the server refuses the refresh', async () => {
+    const op = new FakeOp({ refresh: true })
+    const store = memory()
+    let time = 1_000
+    const s = stored(op, store, () => time)
+    await connect(op, s)
+    time += 3_600_001
+    // A used refresh token came back elsewhere: the server ended every token of the connection.
+    op.revoked = true
+    expect(await s.fresh()).toBeUndefined()
+    expect(s.connection()).toBeUndefined()
+    expect(kept(store).current).toBeUndefined()
+    expect(kept(store).persona).toBe(SUBJECT)
+    expect(stored(op, store, () => time).connection()).toBeUndefined()
+  })
+
+  it('refreshes before a request to storage, and only for the storage origin', async () => {
+    const op = new FakeOp({ refresh: true })
+    let time = 1_000
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: op.fetch, now: () => time })
+    await connect(op, s)
+    time += 3_600_001
+    const client = createClient({ base: BASE, persona: PERSONA, fetch: op.fetch, auth: s })
+    const todos = await client.shape(todoShape, { container: 'Todos' })
+    await todos.create({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: '2026-11-08T08:00:00.000Z' })
+    expect(refreshes(op)).toHaveLength(1)
+    expect(op.requests.filter(r => r.url.startsWith(`${BASE}/p/`)).at(-1)?.headers.get('Authorization')).toBe(`Bearer ${ACCESS_TOKEN}`)
+
+    const seen: string[] = []
+    const wrapped = bearerFetch({ token: () => undefined, fresh: async () => { seen.push('fresh'); return 'x' } }, BASE, async () => new Response('{}'))
+    await wrapped('https://other.example/data')
+    await wrapped('/relative')
+    expect(seen).toEqual([])
+  })
+})
+
 describe('bearer attach (fake OP)', () => {
   it('is refused with a 401 pointing at the metadata before connecting, and works after', async () => {
     const op = new FakeOp()

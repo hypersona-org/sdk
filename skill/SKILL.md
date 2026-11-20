@@ -126,7 +126,7 @@ const session = new OAuthSession({
   issuer: BASE,                                  // {base}
   clientId: `${location.origin}/client.json`,
   redirectUri: `${location.origin}/`,
-  store: sessionStorage,                         // the person comes back to a new page
+  store: localStorage,                           // the person comes back to a new page; stays connected after a restart
   access: {
     datatypes: ['https://hypersona.org/shapehub/todo/1.2.0#Todo'],   // the shape you picked in step 1
     actions: ['read', 'create', 'modify', 'delete'],

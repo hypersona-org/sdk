@@ -5,6 +5,8 @@ const MAX_NAME_LENGTH = 200
 /** The server keeps a `login_hint` of at most this many characters. */
 const MAX_LOGIN_HINT_LENGTH = 600
 const DEFAULT_TIMEOUT_MS = 10_000
+/** How long before its expiry an access token is refreshed, so a request never leaves with one about to lapse. */
+const REFRESH_AHEAD_MS = 60_000
 const OAUTH_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/u
 /** Type of the service in a persona's identifier document that names the persona's storage. */
 const STORAGE_SERVICE = 'https://www.w3.org/ns/lws#Storage'
@@ -125,6 +127,11 @@ export interface Token {
   subject?: string
   /** `name` of the ID token, the persona's name, when the server gave one. Text to show, not an identifier. */
   name?: string
+  /**
+   * The refresh token the server gave with the access token. The session trades it for the next access token when
+   * this one expires; each refresh token works once.
+   */
+  refreshToken?: string
 }
 
 /** What a session that named no resource learns after sign-in. */
@@ -310,14 +317,72 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
   if (options.resource !== undefined) {
     body.set('resource', options.resource)
   }
+  const payload = await postToken(options.tokenEndpoint, body, doFetch, options.timeoutMs)
+  let subject: string | undefined
+  let name: string | undefined
+  if (options.nonce !== undefined) {
+    if (typeof payload.id_token !== 'string') {
+      throw new OAuthError('invalid_token_response', 'The token response has no ID token nonce to check')
+    }
+    verifyOpenIdNonce(payload.id_token, options.nonce)
+    ;({ subject, name } = idTokenPersona(payload.id_token, options.issuer, options.clientId))
+  }
+  return {
+    ...tokenFrom(payload, now),
+    ...(subject === undefined ? {} : { subject }),
+    ...(name === undefined ? {} : { name }),
+  }
+}
+
+/** The access token, its expiry and the refresh token of a token response already checked to carry a Bearer token. */
+function tokenFrom(payload: Record<string, unknown>, now: () => number): Token {
+  const expiresIn = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : undefined
+  return {
+    accessToken: payload.access_token as string,
+    tokenType: 'Bearer',
+    expiresAt: expiresIn === undefined ? undefined : now() + expiresIn * 1000,
+    ...(text(payload.refresh_token) ? { refreshToken: payload.refresh_token } : {}),
+  }
+}
+
+/** What `refreshAccess` needs: the token endpoint, the client and the refresh token to trade. */
+interface RefreshOptions {
+  tokenEndpoint: string
+  clientId: string
+  resource?: string
+  refreshToken: string
+  fetch?: typeof fetch
+  now?: () => number
+  timeoutMs?: number
+}
+
+/**
+ * Trades a refresh token for the next access and refresh tokens (RFC 6749 section 6). The server rotates the
+ * refresh token: the one sent here works once, and sending it again ends every token of the connection. The ID token
+ * a refresh may return is not read; the persona of a connection does not change.
+ */
+async function refreshAccess(options: RefreshOptions): Promise<Token> {
+  const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+  requireUrl(options.tokenEndpoint, 'token endpoint')
+  const body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: options.refreshToken, client_id: options.clientId })
+  if (options.resource !== undefined) body.set('resource', options.resource)
+  return tokenFrom(await postToken(options.tokenEndpoint, body, doFetch, options.timeoutMs), options.now ?? Date.now)
+}
+
+/**
+ * Posts a form to the token endpoint and returns the answer, checked to carry a Bearer access token. The request
+ * sends no cookies, follows no redirect and is never cached. A refusal throws with the server's safe error code and
+ * the HTTP status; an unreachable endpoint throws without a status.
+ */
+async function postToken(endpoint: string, body: URLSearchParams, doFetch: typeof fetch, timeoutMs?: number): Promise<Record<string, unknown>> {
   let response: Response
   try {
-    response = await doFetch(options.tokenEndpoint, {
+    response = await doFetch(endpoint, {
       method: 'POST',
       cache: 'no-store',
       redirect: 'error',
       credentials: 'omit',
-      signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+      signal: AbortSignal.timeout(timeoutMs ?? DEFAULT_TIMEOUT_MS),
       headers: { 'Content-Type': 'application/x-www-form-urlencoded', Accept: 'application/json' },
       body,
     })
@@ -333,23 +398,7 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
   if (typeof payload?.access_token !== 'string' || payload.access_token === '' || type.toLowerCase() !== 'bearer') {
     throw new OAuthError('invalid_token_response', 'The token response has no Bearer access token')
   }
-  let subject: string | undefined
-  let name: string | undefined
-  if (options.nonce !== undefined) {
-    if (typeof payload.id_token !== 'string') {
-      throw new OAuthError('invalid_token_response', 'The token response has no ID token nonce to check')
-    }
-    verifyOpenIdNonce(payload.id_token, options.nonce)
-    ;({ subject, name } = idTokenPersona(payload.id_token, options.issuer, options.clientId))
-  }
-  const expiresIn = typeof payload.expires_in === 'number' && payload.expires_in > 0 ? payload.expires_in : undefined
-  return {
-    accessToken: payload.access_token,
-    tokenType: 'Bearer',
-    expiresAt: expiresIn === undefined ? undefined : now() + expiresIn * 1000,
-    ...(subject === undefined ? {} : { subject }),
-    ...(name === undefined ? {} : { name }),
-  }
+  return payload
 }
 
 /**
@@ -422,6 +471,11 @@ export function parseCallback(callbackUrl: string, expectedState: string, expect
 export interface TokenSource {
   /** The current Hypersona access token, or undefined when there is none or it expired. */
   token(): string | undefined
+  /**
+   * The current access token, first trading the refresh token for a new one when it expired or is about to.
+   * `bearerFetch` uses it when the source has it.
+   */
+  fresh?(): Promise<string | undefined>
 }
 
 export interface SessionOptions {
@@ -451,8 +505,10 @@ export interface SessionOptions {
    * Where the session keeps itself between page loads, for example `sessionStorage`. A browser app
    * that sends the person to the authorization endpoint in the same tab needs one: the page that
    * comes back is a new page, and `complete` there reads what `start` kept. The kept record holds
-   * the PKCE verifier until the callback, and then the access token, so anything that can read the
-   * store can use the connection. Leave it out to keep everything in memory only.
+   * the PKCE verifier until the callback, and then the access and refresh tokens, so anything that can read the
+   * store can use the connection until it is disconnected or the refresh token lapses. `localStorage` keeps the
+   * connection when the app is closed and opened again; `sessionStorage` keeps it for one tab. Leave it out to keep
+   * everything in memory only.
    */
   store?: SessionStore
   /**
@@ -519,6 +575,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
   private current?: Token
   private found?: Connection
   private remembered?: string
+  private refreshing?: Promise<string | undefined>
 
   constructor(options: SessionOptions) {
     super()
@@ -664,18 +721,78 @@ export class OAuthSession extends EventTarget implements TokenSource {
 
   /** The persona and storage the person connected, for a session that named no resource. */
   connection(): Connection | undefined {
-    return this.token() === undefined ? undefined : this.found
+    if (this.token() === undefined && this.current?.refreshToken === undefined) return undefined
+    return this.found
   }
 
   token(): string | undefined {
     const current = this.current
     if (current === undefined) return undefined
     if (current.expiresAt !== undefined && current.expiresAt <= (this.options.now ?? Date.now)()) {
-      this.current = undefined
-      this.keep()
+      // An expired token with a refresh token is kept: `fresh` trades the refresh token for the next one.
+      if (current.refreshToken === undefined) {
+        this.current = undefined
+        this.keep()
+      }
       return undefined
     }
     return current.accessToken
+  }
+
+  /**
+   * The access token, refreshed first when it expired or expires within a minute and the server gave a refresh
+   * token. One refresh runs at a time, also across the tabs of one browser when it has the Web Locks API: a refresh
+   * token works once, and sending a used one again ends the connection. A refused refresh drops the connection and
+   * keeps the remembered persona; an unreachable server keeps it, for the next try.
+   */
+  async fresh(): Promise<string | undefined> {
+    const current = this.current
+    if (current?.refreshToken === undefined || !this.expiresSoon(current)) return this.token()
+    this.refreshing ??= this.underLock(() => this.refresh()).finally(() => {
+      this.refreshing = undefined
+    })
+    return this.refreshing
+  }
+
+  private expiresSoon(token: Token): boolean {
+    return token.expiresAt !== undefined && token.expiresAt - REFRESH_AHEAD_MS <= (this.options.now ?? Date.now)()
+  }
+
+  private async underLock<T>(work: () => Promise<T>): Promise<T> {
+    const locks = typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { locks?: LockManager }).locks
+    if (this.options.store === undefined || locks === undefined) return work()
+    return locks.request(`${this.key()}:refresh`, work) as Promise<T>
+  }
+
+  private async refresh(): Promise<string | undefined> {
+    // Another tab may have refreshed while this one waited: its tokens are in the store, and this tab's refresh
+    // token is already spent.
+    this.restore()
+    const current = this.current
+    const issuer = this.issuer
+    if (current?.refreshToken === undefined || issuer === undefined) return this.token()
+    if (!this.expiresSoon(current)) return current.accessToken
+    let next: Token
+    try {
+      next = await refreshAccess({
+        tokenEndpoint: issuer.tokenEndpoint,
+        clientId: this.options.clientId,
+        resource: this.options.resource,
+        refreshToken: current.refreshToken,
+        fetch: this.options.fetch,
+        now: this.options.now,
+        timeoutMs: this.options.timeoutMs,
+      })
+    } catch (error) {
+      // Only the token endpoint's refusal ends the connection. No network, a timeout or a server error keep the
+      // refresh token for the next try, so an app opened offline is still connected once it is back online.
+      if (!(error instanceof OAuthError) || error.status === undefined || error.status >= 500 || error.status === 429) return this.token()
+      this.disconnect({ keepPersona: true })
+      return undefined
+    }
+    this.current = { ...next, ...(current.subject === undefined ? {} : { subject: current.subject }), ...(current.name === undefined ? {} : { name: current.name }) }
+    this.keep()
+    return next.accessToken
   }
 
   /**
@@ -691,6 +808,15 @@ export class OAuthSession extends EventTarget implements TokenSource {
   }
 }
 
+/** Whether an absolute address is on the origin. A relative address has no origin to match. */
+function sameOrigin(url: string, origin: string): boolean {
+  try {
+    return new URL(url).origin === origin
+  } catch {
+    return false
+  }
+}
+
 /**
  * Wraps `fetch` so that requests to `origin` carry the source's Hypersona token as a Bearer
  * credential. Any `Authorization` header the caller supplied is removed first, on every origin,
@@ -699,13 +825,14 @@ export class OAuthSession extends EventTarget implements TokenSource {
  */
 export function bearerFetch(source: TokenSource, origin: string, inner: typeof fetch = (...args) => fetch(...args)): typeof fetch {
   const target = new URL(origin).origin
-  return (input, init) => {
+  return async (input, init) => {
     const wrapped = input instanceof Request
     const url = wrapped ? input.url : String(input)
     const headers = new Headers(init?.headers ?? (wrapped ? input.headers : undefined))
     headers.delete('Authorization')
-    const token = source.token()
-    if (token !== undefined && new URL(url).origin === target) {
+    const ours = sameOrigin(url, target)
+    const token = ours && source.fresh !== undefined ? await source.fresh() : source.token()
+    if (token !== undefined && ours) {
       headers.set('Authorization', `Bearer ${token}`)
     }
     return wrapped ? inner(new Request(input, { ...init, headers })) : inner(url, { ...init, headers })
@@ -978,6 +1105,7 @@ function keptToken(current: Record<string, unknown>): Token | undefined {
     ...(typeof current.expiresAt === 'number' ? { expiresAt: current.expiresAt } : {}),
     ...(text(current.subject) ? { subject: current.subject } : {}),
     ...(text(current.name) ? { name: current.name } : {}),
+    ...(text(current.refreshToken) ? { refreshToken: current.refreshToken } : {}),
   }
 }
 

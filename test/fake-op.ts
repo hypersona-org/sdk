@@ -45,6 +45,8 @@ export interface FakeOpOptions {
   par?: true | unknown
   /** Make the pushed authorization request endpoint answer with this body and status. */
   parAnswer?: { status: number, body: unknown }
+  /** Issue a refresh token with each access token, rotated once as on the real server. */
+  refresh?: boolean
 }
 
 export class FakeOp {
@@ -55,6 +57,12 @@ export class FakeOp {
   private readonly options: FakeOpOptions
   /** Pushed requests by `request_uri`: the form the client sent. */
   readonly pushed = new Map<string, URLSearchParams>()
+  /** Refresh tokens issued, and whether each was used. Sending a used one again revokes them all, as the server does. */
+  readonly refreshTokens = new Map<string, { used: boolean }>()
+  /** Set when a used refresh token came back: every refresh token is refused from then on. */
+  revoked = false
+  /** Set to make the token endpoint unreachable, as with no network. */
+  offline = false
 
   constructor(options: FakeOpOptions = {}) {
     this.options = options
@@ -119,7 +127,9 @@ export class FakeOp {
       })
     }
     if (url === `${BASE}/token`) {
-      return this.token(new URLSearchParams(body))
+      if (this.offline) throw new TypeError('Failed to fetch')
+      const form = new URLSearchParams(body)
+      return form.get('grant_type') === 'refresh_token' ? this.refreshed(form) : this.token(form)
     }
     if (url === `${BASE}/par`) {
       if (this.options.parAnswer) {
@@ -158,7 +168,28 @@ export class FakeOp {
       token_type: 'Bearer',
       expires_in: this.options.expiresIn ?? 3600,
       ...(issued.nonce === '' ? {} : { id_token: `fixture.${claims}.unsigned` }),
+      ...this.nextRefresh(),
     })
+  }
+
+  private nextRefresh(): { refresh_token?: string } {
+    if (this.options.refresh !== true) return {}
+    const token = `fixture-refresh-${this.refreshTokens.size + 1}-not-a-real-credential`
+    this.refreshTokens.set(token, { used: false })
+    return { refresh_token: token }
+  }
+
+  private refreshed(form: URLSearchParams): Response {
+    const sent = this.refreshTokens.get(form.get('refresh_token') ?? '')
+    if (sent === undefined || this.revoked || form.get('client_id') !== (this.options.clientId ?? CLIENT_ID)) {
+      return json({ error: 'invalid_grant' }, 400)
+    }
+    if (sent.used) {
+      this.revoked = true
+      return json({ error: 'invalid_grant' }, 400)
+    }
+    sent.used = true
+    return json({ access_token: ACCESS_TOKEN, token_type: 'Bearer', expires_in: this.options.expiresIn ?? 3600, ...this.nextRefresh() })
   }
 }
 
