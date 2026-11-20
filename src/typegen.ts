@@ -180,10 +180,11 @@ function describe(shape: Shape, schema: Json, term: unknown, path: string): Desc
   if (Array.isArray(schema.oneOf)) {
     return node(shape, schema, path)
   }
-  refuseKeywords(schema, path, PROPERTY_KEYWORDS)
-  const doc = fieldDoc(schema, path)
-  const mapped = mapProperty(schema, shape.defs, term, path)
-  const minLength = minimumLength(schema, mapped.kind, path)
+  const plain = withoutDatatypeBounds(schema)
+  refuseKeywords(plain, path, PROPERTY_KEYWORDS)
+  const doc = fieldDoc(plain, path)
+  const mapped = mapProperty(plain, shape.defs, term, path)
+  const minLength = minimumLength(plain, mapped.kind, path)
   const described = minLength === undefined ? mapped : { ...mapped, minLength }
   return doc === undefined ? described : { ...described, doc }
 }
@@ -215,6 +216,21 @@ function node(shape: Shape, schema: Json, path: string): Described {
     shape.interfaces.push(`export interface ${name} {`, ...fields.members, '}', '')
   }
   return { kind: 'node', tsType: name, properties: fields.properties }
+}
+
+/** The bounds ShapeHub emits for `xsd:integer`, a 64-bit whole number. As JavaScript numbers both round to 2^63. */
+const INTEGER_BOUND = 2 ** 63
+
+/**
+ * An integer property with exactly the bounds ShapeHub emits for its datatype, which say nothing a JavaScript whole
+ * number could break, drops them. Any other `minimum` or `maximum` is still refused.
+ */
+function withoutDatatypeBounds(schema: Json): Json {
+  if (schema.type !== 'integer' || schema.minimum !== -INTEGER_BOUND || schema.maximum !== INTEGER_BOUND) {
+    return schema
+  }
+  const { minimum: _minimum, maximum: _maximum, ...rest } = schema
+  return rest
 }
 
 /** `minLength` is carried on a plain string, where the client can check it. Anywhere else it is refused. */
