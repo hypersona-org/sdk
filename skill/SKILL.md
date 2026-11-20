@@ -55,7 +55,7 @@ Propose a new package only when no listed shape describes the thing at all, not 
 
 **Worked example.** The person asks: "Build me a to-do app that keeps my to-dos in Hypersona."
 
-- `GET {base}/shapes` lists package `todo` in versions 1.0.0, 1.1.0 and 1.2.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do.
+- `GET {base}/shapes` lists package `todo` in versions 1.0.0, 1.1.0, 1.2.0 and 1.3.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do. 1.3.0 adds a `Status` shape for lists with statuses of their own; a plain to-do app does not need it.
 - The pick is `todo` 1.2.0, shape IRI `https://hypersona.org/shapehub/todo/1.2.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional `due`, `starred`, `description` and `stepOf` a to-do list shows.
 - Generate it:
 
