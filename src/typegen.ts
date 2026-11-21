@@ -168,13 +168,16 @@ function describe(shape: Shape, schema: Json, term: unknown, path: string): Desc
   }
   if (schema.type === 'array') {
     // Any number of values: ShapeHub emits this for a property without a maxCount of 1.
-    refuseKeywords(schema, path, [...ANNOTATIONS, 'type', 'items', 'sensitive', 'sh:name', 'sh:description', 'sh:order'])
+    refuseKeywords(schema, path, [...ANNOTATIONS, 'type', 'items', 'minLength', 'sensitive', 'sh:name', 'sh:description', 'sh:order'])
     const items = object(schema.items ?? unsupported('type', path, 'an array declares no items'), `${path}[]`, 'items')
     if (items.type === 'array') {
       unsupported('type', path, 'an array of arrays has no verified mapping')
     }
     const doc = fieldDoc(schema, path)
-    const one = describe(shape, items, term, path)
+    // ShapeHub writes the `hsd:minLength` of a property with several values beside `items`, not in it (todo 1.4.0 tags).
+    // It is the shortest each value may be, so it is carried on the value, where the client checks it.
+    const each = 'minLength' in schema && !('minLength' in items) ? { ...items, minLength: schema.minLength } : items
+    const one = describe(shape, each, term, path)
     return { ...one, many: true, ...(doc === undefined ? {} : { doc }) }
   }
   if (Array.isArray(schema.oneOf)) {

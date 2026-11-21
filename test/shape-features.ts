@@ -120,6 +120,16 @@ export const supportedFeatures: SupportedFeature[] = [
     shownBy: (source) => source.includes('"iri":"https://schema.org/name","kind":"string","required":true,"minLength":1'),
   },
   {
+    feature: 'minLength on a plain string with several values',
+    detail: 'ShapeHub writes the `minLength` of a property without `maxCount 1` beside `items`. It is the shortest each value may be, so it is copied onto the binding and the client checks every value.',
+    mutate: (input) => {
+      input.schema.properties.tags = { type: 'array', items: { type: 'string' }, minLength: 1 }
+      input.context['@context'].Todo['@context'].tags = { '@id': 'https://schema.org/keywords', '@container': '@set' }
+    },
+    shownBy: (source) => source.includes('  tags?: string[]')
+      && source.includes('"iri":"https://schema.org/keywords","kind":"string","required":false,"minLength":1,"many":true'),
+  },
+  {
     feature: 'whole number with the bounds of its datatype',
     detail: 'An `integer` with exactly the 64-bit `minimum` and `maximum` ShapeHub emits for `xsd:integer` is emitted as `number` of kind `integer`. Other bounds are refused.',
     mutate: (input) => {

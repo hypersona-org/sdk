@@ -171,6 +171,21 @@ describe('a minimum length on the binding (fixture server)', () => {
   })
 })
 
+describe('a minimum length on a property with several values (fixture server)', () => {
+  it('checks every value before anything is sent', async () => {
+    type Tagged = Todo & { tags?: string[] }
+    const tagged = {
+      ...todoShape,
+      properties: { ...todoShape.properties, tags: { iri: 'https://schema.org/keywords', kind: 'string', required: false, many: true, minLength: 1 } },
+    } as ShapeBinding<Tagged>
+    const collection = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(tagged, { container: 'Todos' })
+    const before = fake.requests.length
+    await expect(collection.create({ ...open, tags: ['Bed 1', ''] })).rejects.toMatchObject({ violations: [{ path: 'tags' }] })
+    expect(fake.requests).toHaveLength(before)
+    await expect(collection.create({ ...open, tags: ['Bed 1'] })).resolves.toBeDefined()
+  })
+})
+
 describe('server refusals (fixture server)', () => {
   const violations = [{ path: 'name', kind: 'minCount', message: 'name is required' }]
 

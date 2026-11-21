@@ -441,9 +441,12 @@ function readNode(triples: Triple[], node: Term, properties: Readonly<Record<str
 /** The `minLength` a binding carries is checked here, so the constraint is not lost between the shape and the write. */
 function tooShort<T>(binding: ShapeBinding<T>, body: Record<string, unknown>): Violation[] {
   return Object.entries(binding.properties).flatMap(([name, property]) => {
-    const value = body[name]
-    return property.minLength !== undefined && typeof value === 'string' && [...value].length < property.minLength
-      ? [{ path: name, message: `must NOT have fewer than ${property.minLength} characters` }]
+    const minLength = property.minLength
+    if (minLength === undefined) return []
+    // A property with several values is checked value by value.
+    const values: unknown[] = Array.isArray(body[name]) ? body[name] : [body[name]]
+    return values.some(value => typeof value === 'string' && [...value].length < minLength)
+      ? [{ path: name, message: `must NOT have fewer than ${minLength} characters` }]
       : []
   })
 }
