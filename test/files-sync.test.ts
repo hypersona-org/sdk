@@ -175,6 +175,103 @@ describe('files of a kind, synced (fixture server)', () => {
     expect(fake.resources.get(resource)!.body).toBe('Second words')
   })
 
+  // Docs stuck on "Saving…" (THU-547): a change made while the earlier change to the same page is still being stored.
+  for (const [what, first, second] of [
+    ['text, then text', { body: 'Second words' }, { body: 'Third words' }],
+    ['text, then a link removed', { body: 'Second words' }, { mentions: [] }],
+    ['a link removed, then text', { mentions: [] }, { body: 'Third words' }],
+  ] as const) {
+    it(`stores the second of two quick changes to one page: ${what}`, async () => {
+      let release: () => void = () => undefined
+      const gate = new Promise<void>(resolve => { release = resolve })
+      let gated = false
+      let held = 0
+      const slowFetch: typeof fetch = async (input, init) => {
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
+        if (gated && method === 'PUT' && held++ === 0) await gate
+        return fake.fetch(input, init)
+      }
+      client = createClient({ base: BASE, persona: PERSONA, fetch: slowFetch })
+      const synced = pages()
+      await synced.ready
+      const row = synced.insert({ body: 'First words', title: 'Draft', mentions: ['https://example.org/person/1'] })
+      await synced.flush()
+      const resource = synced.rows.get(row.key)!.resource!
+
+      gated = true
+      synced.update(row.key, first)
+      for (let i = 0; i < 300 && held === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      expect(held).toBe(1)
+      synced.update(row.key, second)
+      release()
+
+      for (let i = 0; i < 300 && synced.status(row.key) !== 'synced'; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      expect(synced.status(row.key)).toBe('synced')
+      const wanted = { ...first, ...second }
+      if ('body' in wanted) expect(fake.resources.get(resource)!.body).toBe(wanted.body)
+      if ('mentions' in wanted) expect(metadataOf(resource)).not.toContain('person/1')
+      expect(synced.rows.get(row.key)?.data.body).toBe('body' in wanted ? wanted.body : 'Second words'.replace('Second', 'First'))
+    })
+  }
+
+  for (const [what, change] of [['text', { body: 'Typed words' }], ['a title', { title: 'Plan' }]] as const) {
+    it(`keeps a change to ${what} made while the new page is still being stored`, async () => {
+      let release: () => void = () => undefined
+      const gate = new Promise<void>(resolve => { release = resolve })
+      let gated = false
+      let held = 0
+      const slowFetch: typeof fetch = async (input, init) => {
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
+        if (gated && (method === 'POST' || method === 'PUT') && held++ === 0) await gate
+        return fake.fetch(input, init)
+      }
+      client = createClient({ base: BASE, persona: PERSONA, fetch: slowFetch })
+      const synced = pages()
+      await synced.ready
+      gated = true
+      const row = synced.insert({ body: '', title: 'Draft', mentions: ['https://example.org/person/1'] })
+      for (let i = 0; i < 300 && held === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      synced.update(row.key, change)
+      release()
+      for (let i = 0; i < 200 && synced.status(row.key) !== 'synced'; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(synced.status(row.key)).toBe('synced')
+      const resource = synced.rows.get(row.key)!.resource!
+      if ('body' in change) expect(fake.resources.get(resource)!.body).toBe(change.body)
+      if ('title' in change) expect(metadataOf(resource)).toContain('"Plan"')
+      expect(synced.rows.get(row.key)?.data).toMatchObject(change)
+    })
+  }
+
+  it('stores a link removed and a text change made together while an earlier change is still being stored', async () => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let gated = false
+    let held = 0
+    const slowFetch: typeof fetch = async (input, init) => {
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
+      if (gated && method === 'PUT' && held++ === 0) await gate
+      return fake.fetch(input, init)
+    }
+    client = createClient({ base: BASE, persona: PERSONA, fetch: slowFetch })
+    const synced = pages()
+    await synced.ready
+    const row = synced.insert({ body: 'First words', title: 'Draft', mentions: ['https://example.org/person/1'] })
+    await synced.flush()
+    const resource = synced.rows.get(row.key)!.resource!
+    gated = true
+    synced.update(row.key, { body: 'Second words' })
+    for (let i = 0; i < 300 && held === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    synced.update(row.key, { mentions: [] })
+    synced.update(row.key, { body: 'Third words' })
+    release()
+    for (let i = 0; i < 200 && synced.status(row.key) !== 'synced'; i++) await new Promise(resolve => setTimeout(resolve, 10))
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(synced.status(row.key)).toBe('synced')
+    expect(metadataOf(resource)).not.toContain('person/1')
+    expect(fake.resources.get(resource)!.body).toBe('Third words')
+  })
+
   it('keeps the other statements in the metadata when it writes the title', async () => {
     const synced = pages()
     await synced.ready

@@ -211,6 +211,198 @@ describe('offline-first sync (fixture server)', () => {
     expect(names(second)).toEqual(['Buy oat milk'])
   })
 
+  // Two quick edits to one row: the second is made while the first is still being stored (THU-547, Docs stuck on Saving).
+  it('stores a change made while an earlier change to the same row is still being stored', async () => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let held = 0
+    const slowFetch: typeof fetch = async (input, init) => {
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
+      if (method === 'PUT' && String(init?.body ?? '').includes('Buy oat milk') && held++ === 0) await gate
+      return fake.fetch(input, init)
+    }
+    client = createClient({ base: BASE, persona: PERSONA, fetch: slowFetch })
+    const synced = sync()
+    await synced.ready
+    const row = synced.insert(milk)
+    await synced.flush()
+
+    synced.update(row.key, { name: 'Buy oat milk' })
+    await until(() => held === 1, 'the first change under way')
+    synced.update(row.key, { name: 'Buy soy milk' })
+    expect(synced.status(row.key)).toBe('saving')
+    release()
+
+    await until(() => synced.status(row.key) === 'synced', 'synced')
+    const [, resource] = stored()[0]!
+    expect(JSON.parse(resource.body)).toMatchObject({ name: 'Buy soy milk' })
+    expect(synced.rows.get(row.key)?.data.name).toBe('Buy soy milk')
+  })
+
+  it('shows a row as saving until the last of its quick changes is stored', async () => {
+    const gates: (() => void)[] = []
+    let reached = 0
+    const slowFetch: typeof fetch = async (input, init) => {
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
+      if (method === 'PUT' && /Buy (oat|soy) milk/u.test(String(init?.body ?? ''))) {
+        reached++
+        await new Promise<void>(resolve => gates.push(resolve))
+      }
+      return fake.fetch(input, init)
+    }
+    client = createClient({ base: BASE, persona: PERSONA, fetch: slowFetch })
+    const synced = sync()
+    await synced.ready
+    const row = synced.insert(milk)
+    await synced.flush()
+
+    synced.update(row.key, { name: 'Buy oat milk' })
+    await until(() => reached === 1, 'the first change under way')
+    synced.update(row.key, { name: 'Buy soy milk' })
+    gates[0]!()
+    await until(() => stored().some(([, r]) => r.body.includes('Buy oat milk')), 'the first change stored')
+    await until(() => reached === 2, 'the second change under way')
+    // The first one is stored; the row is not, as the second is still on its way.
+    expect(synced.status(row.key)).toBe('saving')
+    gates[1]!()
+    await until(() => synced.status(row.key) === 'synced', 'synced')
+    expect(stored().some(([, r]) => r.body.includes('Buy soy milk'))).toBe(true)
+  })
+
+  it('stores changes of one row in the order they were made', async () => {
+    const synced = sync()
+    await synced.ready
+    const row = synced.insert(milk)
+    await synced.flush()
+
+    for (const name of ['Buy oat milk', 'Buy soy milk', 'Buy rice milk']) synced.update(row.key, { name })
+    await until(() => synced.status(row.key) === 'synced', 'synced')
+
+    const bodies = fake.requests.filter(request => request.method === 'PUT' && request.body?.includes('milk')).map(request => /Buy \w+ milk/u.exec(request.body!)?.[0])
+    expect(bodies).toEqual([...bodies].sort((a, b) => ['Buy oat milk', 'Buy soy milk', 'Buy rice milk'].indexOf(a!) - ['Buy oat milk', 'Buy soy milk', 'Buy rice milk'].indexOf(b!)))
+    expect(bodies.at(-1)).toBe('Buy rice milk')
+    expect(JSON.parse(stored()[0]![1].body)).toMatchObject({ name: 'Buy rice milk' })
+  })
+
+  it('puts a change back when the outbox could not keep it, instead of staying on saving', async () => {
+    const synced = sync()
+    await synced.ready
+    const row = synced.insert(milk)
+    await synced.flush()
+    const set = outbox.set.bind(outbox)
+    let refused = 0
+    outbox.set = async (key: string, value: string) => {
+      if (refused++ === 0) throw new Error('The transaction was aborted')
+      return set(key, value)
+    }
+
+    synced.update(row.key, { name: 'Buy oat milk' })
+
+    await until(() => synced.status(row.key) === 'synced' && stored().some(([, r]) => r.body.includes('Buy oat milk')), 'the change stored')
+    expect(synced.rows.get(row.key)?.data.name).toBe('Buy oat milk')
+  })
+
+  it('does not put a refused change back over a newer one', async () => {
+    const synced = sync()
+    await synced.ready
+    const row = synced.insert(milk)
+    await synced.flush()
+    const set = outbox.set.bind(outbox)
+    let refused = 0
+    outbox.set = async (key: string, value: string) => {
+      if (refused++ === 0) {
+        // The newer change is made while the older one is being refused.
+        synced.update(row.key, { name: 'Buy oat milk, and soy' })
+        throw new Error('The transaction was aborted')
+      }
+      return set(key, value)
+    }
+
+    synced.update(row.key, { name: 'Buy oat milk' })
+
+    await until(() => synced.status(row.key) === 'synced', 'synced')
+    await new Promise(resolve => setTimeout(resolve, 600))
+    expect(synced.status(row.key)).toBe('synced')
+    expect(JSON.parse(stored()[0]![1].body)).toMatchObject({ name: 'Buy oat milk, and soy' })
+    expect(synced.rows.get(row.key)?.data.name).toBe('Buy oat milk, and soy')
+  })
+
+  it('keeps a refused change to one property when a newer change to another was made on top of it', async () => {
+    const synced = sync()
+    await synced.ready
+    const row = synced.insert(milk)
+    await synced.flush()
+    const set = outbox.set.bind(outbox)
+    let refused = 0
+    outbox.set = async (key: string, value: string) => {
+      if (refused++ === 0) {
+        synced.update(row.key, { actionStatus: 'CompletedActionStatus' })
+        throw new Error('The transaction was aborted')
+      }
+      return set(key, value)
+    }
+
+    synced.update(row.key, { name: 'Buy oat milk' })
+
+    await until(() => synced.status(row.key) === 'synced', 'synced')
+    await new Promise(resolve => setTimeout(resolve, 600))
+    expect(JSON.parse(stored()[0]![1].body)).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
+    expect(synced.rows.get(row.key)?.data).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
+  })
+
+  it('does not replay a refused batch over a row changed since', async () => {
+    const synced = sync()
+    await synced.ready
+    const x = synced.insert(milk)
+    const y = synced.insert({ ...milk, name: 'Buy bread' })
+    await synced.flush()
+    const set = outbox.set.bind(outbox)
+    let refused = 0
+    outbox.set = async (key: string, value: string) => {
+      if (refused++ === 0) {
+        synced.update(y.key, { name: 'Buy rye bread' })
+        throw new Error('The transaction was aborted')
+      }
+      return set(key, value)
+    }
+
+    synced.batch(() => {
+      synced.update(x.key, { name: 'Buy oat milk' })
+      synced.update(y.key, { name: 'Buy white bread' })
+    })
+
+    await until(() => synced.status(y.key) === 'synced', 'the newer change stored')
+    await new Promise(resolve => setTimeout(resolve, 600))
+    const bodies = stored().map(([, r]) => r.body)
+    expect(bodies.some(body => body.includes('Buy rye bread'))).toBe(true)
+    expect(bodies.some(body => body.includes('Buy white bread'))).toBe(false)
+    expect(synced.rows.get(y.key)?.data.name).toBe('Buy rye bread')
+    // The refused change to the other row is reported, not replayed with the batch.
+    expect(synced.status(x.key)).toBe('failed')
+  })
+
+  it('says a change was not saved when the outbox keeps refusing it, and sends it on retry', async () => {
+    const synced = sync()
+    await synced.ready
+    const row = synced.insert(milk)
+    await synced.flush()
+    const set = outbox.set.bind(outbox)
+    let refusing = true
+    outbox.set = async (key: string, value: string) => {
+      if (refusing) throw new Error('The transaction was aborted')
+      return set(key, value)
+    }
+
+    synced.update(row.key, { name: 'Buy oat milk' })
+    await until(() => synced.status(row.key) === 'failed', 'failed')
+    expect(synced.failure(row.key)?.detail).toContain('aborted')
+
+    refusing = false
+    synced.retry(row.key)
+    await until(() => synced.status(row.key) === 'synced', 'synced')
+    expect(stored().some(([, r]) => r.body.includes('Buy oat milk'))).toBe(true)
+  })
+
   it('does not store a second row when the answer to a create was lost', async () => {
     const synced = sync()
     await synced.ready

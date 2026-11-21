@@ -289,6 +289,20 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const stored = new Map<string, Stored<T>>()
   const folderRows = new Map<string, Folder>()
   const statuses = new Map<string, SyncStatus>()
+  /** Writes of a row that are queued or under way: the row is not stored until the last of them is. */
+  const queued = new Map<string, number>()
+  /** Counts the writes made to each row, so a refused one is not put back over a newer one. */
+  const made = new Map<string, number>()
+  /** Rows whose earlier change was refused before it was sent: the next change to them builds on what is stored. */
+  const rebase = new Set<string>()
+  const countQueued = (keys: string[], by: 1 | -1) => {
+    for (const key of keys) {
+      const left = (queued.get(key) ?? 0) + by
+      if (left > 0) queued.set(key, left)
+      else queued.delete(key)
+    }
+  }
+
   const conflicts = new Map<string, KeptConflict<T>>()
   const failures = new Map<string, FailedWrite<T> & { attempt: () => void }>()
   const listeners = new Set<() => void>()
@@ -321,7 +335,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const setStatus = (keys: string[], status: SyncStatus | undefined) => {
     for (const key of keys) {
-      if (status === undefined || status === 'synced') statuses.delete(key)
+      if ((status === undefined || status === 'synced') && queued.get(key) !== undefined && (queued.get(key) ?? 0) > 1) statuses.set(key, 'saving')
+      else if (status === undefined || status === 'synced') statuses.delete(key)
       else statuses.set(key, status)
     }
     notify()
@@ -763,6 +778,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         await removeStored(home, key)
         return
       }
+      if (rebase.delete(key) && stored.has(key)) {
+        const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
+        const after = (mutation.modified.data ?? {}) as Record<string, unknown>
+        const mine: Record<string, unknown> = {}
+        for (const name of new Set([...Object.keys(now), ...Object.keys(after)])) {
+          if (!same(now[name], after[name])) mine[name] = after[name]
+        }
+        await updateStored(home, key, mine as Partial<Record<keyof T & string, unknown>>, now)
+        return
+      }
       await updateStored(home, key, changesOf(mutation), ((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>)
     }
     catch (error) {
@@ -892,19 +917,57 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The keys of a `batch` under way: its writes join its one transaction. */
   let batched: string[] | undefined
 
-  const transact = (keys: string[], change: () => void) => {
+  const transact = (keys: string[], change: () => void, retries = 1) => {
     if (closed) throw new Error('This sync is closed')
     if (batched !== undefined) {
       batched.push(...keys)
       change()
       return
     }
+    // A batch fills `keys` while it runs; a put-back starts it from an empty list again.
+    const given = keys.length
     const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false })
     transaction.mutate(change)
+    const mine = new Map(keys.map(key => [key, (made.get(key) ?? 0) + 1]))
+    mine.forEach((count, key) => made.set(key, count))
+    countQueued(keys, 1)
     setStatus(keys, 'saving')
     keys.forEach(key => failures.delete(key))
-    void transaction.commit().catch(() => {
-      // The failure is on the row's status; the optimistic change is rolled back by TanStack DB.
+    void transaction.commit().then(() => {
+      countQueued(keys, -1)
+      // An earlier write of the row ended while this one waited: it left the row 'saving'.
+      setStatus(keys.filter(key => !queued.has(key) && statuses.get(key) === 'saving'), 'synced')
+    }, (error: unknown) => {
+      countQueued(keys, -1)
+      // A write that failed after it was sent has its reason on the row's status already. One that never reached the
+      // sender (the outbox could not keep it, or the executor stopped) left the row 'saving' with nothing under way,
+      // and TanStack DB took the change off the screen: put it back once, and otherwise say it was not saved.
+      // Not a row written to since: its later change decides how the row ends, and putting this one back would store
+      // the older value after the newer.
+      const stuck = keys.filter(key => statuses.get(key) === 'saving' && made.get(key) === mine.get(key))
+      if (closed) return
+      // The later change was made on top of this one, which will never be stored: it is stored on top of the row as it is.
+      keys.filter(key => made.get(key) !== mine.get(key) && queued.has(key)).forEach(key => rebase.add(key))
+      if (stuck.length === 0) return
+      // This relies on the outbox keeping the order of writes of a row: a later write is sent only after this one ended.
+      // A batch is put back whole or not at all: replaying it would write an older value over a row changed since.
+      if (given === 0 && stuck.length !== keys.length) {
+        record(stuck, { kind: 'update', detail: `${errorText(error)}. Make the change again.` }, () => undefined)
+        return
+      }
+      if (retries > 0) {
+        setTimeout(() => {
+          if (closed) return
+          try {
+            transact(given === 0 ? [] : [...stuck], change, retries - 1)
+          }
+          catch {
+            record(stuck, { kind: 'update', detail: errorText(error) }, () => undefined)
+          }
+        }, 250)
+        return
+      }
+      record(stuck, { kind: 'update', detail: errorText(error) }, () => transact(given === 0 ? [] : [...stuck], change))
     })
   }
 
@@ -1296,6 +1359,10 @@ function scoped(adapter: StorageAdapter, scope: string): StorageAdapter {
 /** Runs `step` for each item in turn, each after the one before has finished. */
 function sequentially<I>(items: I[], step: (item: I, index: number) => Promise<void>): Promise<void> {
   return items.reduce<Promise<void>>((before, item, index) => before.then(() => step(item, index)), Promise.resolve())
+}
+
+function errorText(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
 }
 
 function same(left: unknown, right: unknown): boolean {
