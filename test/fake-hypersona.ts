@@ -83,6 +83,9 @@ export class FakeHypersona {
   streamStatus: number | undefined
   /** How long a new subscription lasts. */
   subscriptionLifetime = 24 * 60 * 60_000
+  /** Subscriptions the app may hold, as the server's limit: one more is refused with 422. */
+  maxSubscriptions = Number.POSITIVE_INFINITY
+  private subscriptionsMade = 0
   private readonly streams = new Map<ReadableStreamDefaultController<Uint8Array>, string>()
   private activities = 0
 
@@ -184,6 +187,10 @@ export class FakeHypersona {
     if (this.options.notifications && url === NOTIFICATIONS && method === 'POST') {
       return this.subscribe(request)
     }
+    if (this.options.notifications && url === NOTIFICATIONS && method === 'GET') {
+      const items = [...this.subscriptions.keys()].map(id => ({ id, type: 'EventStreamSubscription' }))
+      return new Response(JSON.stringify({ id: NOTIFICATIONS, type: 'Container', totalItems: items.length, items }), { status: 200, headers: { 'Content-Type': 'application/lws+json' } })
+    }
     if (this.options.notifications && url.startsWith(`${NOTIFICATIONS}/`)) {
       return this.subscription(request)
     }
@@ -237,10 +244,22 @@ export class FakeHypersona {
     if (body.type !== 'EventStreamSubscription' || !body.topic?.every(topic => this.resources.has(topic))) {
       return problem(422)
     }
-    const url = `${NOTIFICATIONS}/${this.subscriptions.size + 1}`
-    const expires = new Date(Date.now() + this.subscriptionLifetime).toISOString()
-    this.subscriptions.set(url, { topic: body.topic, expires })
-    return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: url, topic: body.topic, expires }), { status: 201, headers: { 'Content-Type': 'application/lws+json', 'Location': url } })
+    if (this.subscriptions.size >= this.maxSubscriptions) {
+      return problem(422)
+    }
+    return this.made(body.topic, new Date(Date.now() + this.subscriptionLifetime).toISOString())
+  }
+
+  /** Makes a subscription, as one made by this app on another device. */
+  subscribed(topic: string[], expires: string): string {
+    return this.made(topic, expires).headers.get('Location')!
+  }
+
+  private made(topic: string[], expires: string): Response {
+    this.subscriptionsMade += 1
+    const url = `${NOTIFICATIONS}/${this.subscriptionsMade}`
+    this.subscriptions.set(url, { topic, expires })
+    return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: url, topic, expires }), { status: 201, headers: { 'Content-Type': 'application/lws+json', 'Location': url } })
   }
 
   private subscription(request: Request): Response {
@@ -257,6 +276,10 @@ export class FakeHypersona {
         }
       }
       return new Response(null, { status: 204 })
+    }
+    if (method === 'GET' && headers.get('Accept')?.includes('application/lws+json')) {
+      const { topic, expires } = this.subscriptions.get(url)!
+      return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: url, topic, expires }), { status: 200, headers: { 'Content-Type': 'application/lws+json' } })
     }
     if (method !== 'GET' || headers.get('Accept') !== 'text/event-stream') {
       return problem(405)

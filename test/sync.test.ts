@@ -749,6 +749,35 @@ describe('live updates over the event stream (fixture server)', () => {
     expect(subscribes()).toHaveLength(1)
   })
 
+  it('makes room by removing the app\'s subscription that ends first when the server holds as many as it keeps', async () => {
+    fake.maxSubscriptions = 20
+    // Twenty devices that opened the app earlier, one of them long gone: its subscription ends first.
+    const hour = 60 * 60_000
+    const others = Array.from({ length: 20 }, (_, i) => fake.subscribed([fake.root], new Date(Date.now() + (i === 7 ? 1 : 2 + i) * hour).toISOString()))
+    const synced = sync()
+    await synced.ready
+    await until(() => synced.live, 'the stream to open')
+    expect(fake.subscriptions.has(others[7]!)).toBe(false)
+    expect(others.filter(other => fake.subscriptions.has(other))).toHaveLength(19)
+    expect(fake.subscriptions.size).toBe(20)
+
+    const resource = await storedHere(synced)
+    const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+    fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
+    fake.emit('Update', resource)
+    await until(() => names(synced).includes('Buy oat milk'), 'the change made elsewhere')
+  })
+
+  it('polls when the server refuses a subscription though the app holds none', async () => {
+    fake.maxSubscriptions = 0
+    const synced = sync({ refreshEvery: 50 })
+    await synced.ready
+    await until(() => subscribes().length === 1, 'the subscription request')
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(synced.live).toBe(false)
+    expect(subscribes()).toHaveLength(1)
+  })
+
   it('reads the storage description for a home remembered without its addresses', async () => {
     const kept = new Map<string, string>()
     const remember = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) }

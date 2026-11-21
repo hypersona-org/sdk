@@ -160,6 +160,28 @@ export class Lws {
     return { url, topic: types(body.topic ?? topic), ...(expires ? { expires } : {}) }
   }
 
+  /**
+   * The event stream subscriptions this client holds at the notification service, made on any device, with when each
+   * ends. A subscription removed while this reads is left out.
+   */
+  async subscriptions(endpoint: string): Promise<Subscription[]> {
+    const response = await this.request(endpoint, { headers: { Accept: 'application/lws+json' } })
+    const body = await response.json().catch(() => ({})) as { items?: unknown }
+    const listed = (Array.isArray(body.items) ? body.items : []).flatMap((item) => {
+      const { id, type } = (item ?? {}) as { id?: unknown, type?: unknown }
+      const url = text(id)
+      return url !== undefined && types(type).some(named => named === EVENT_STREAM || named.endsWith(`#${EVENT_STREAM}`)) ? [url] : []
+    })
+    const read = await Promise.all(listed.map(async (url): Promise<Subscription[]> => {
+      const one = await this.request(url, { headers: { Accept: 'application/lws+json' } }, [404])
+      if (one.status === 404) return []
+      const held = await one.json().catch(() => ({})) as { topic?: unknown, expires?: unknown }
+      const expires = text(held.expires)
+      return [{ url, topic: types(held.topic), ...(expires ? { expires } : {}) }]
+    }))
+    return read.flat()
+  }
+
   /** Removes a subscription and ends its open streams. */
   async unsubscribe(subscription: string): Promise<void> {
     await this.request(subscription, { method: 'DELETE' }, [404])

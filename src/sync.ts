@@ -1036,6 +1036,28 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   }
 
   /**
+   * Subscribes. The server keeps a number of subscriptions per app, and every device that opens the app makes one, so
+   * devices that are gone fill them until theirs end. When the server refuses, this removes the app's subscription
+   * that ends first, most likely one such device left, or this device's own earlier one, and tries once more. A device
+   * whose subscription is removed while it is open makes a new one when its stream ends.
+   */
+  const subscribeMakingRoom = async (endpoint: string, topic: string[], before: KeptSubscription | undefined): Promise<Subscription> => {
+    try {
+      return await client.lws.subscribe(endpoint, topic)
+    }
+    catch (error) {
+      if (!(error instanceof LwsError) || error.status !== 422) throw error
+      const held = await client.lws.subscriptions(endpoint).catch(() => [])
+      const ends = (subscription: Subscription) => before?.url === subscription.url ? Number.NEGATIVE_INFINITY : Date.parse(subscription.expires ?? '') || Number.POSITIVE_INFINITY
+      const first = [...held].sort((a, b) => ends(a) - ends(b))[0]
+      // Holding none, the refusal is for something else: the caller polls instead.
+      if (first === undefined) throw error
+      await client.lws.unsubscribe(first.url)
+      return client.lws.subscribe(endpoint, topic)
+    }
+  }
+
+  /**
    * Hears the home container, and the whole storage when the type search also finds rows elsewhere. The server only
    * sends what the grant may read.
    */
@@ -1045,10 +1067,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // A home looked up or remembered with this SDK knows both addresses; one remembered by an earlier one does not.
     const storage = found.root === undefined ? await client.lws.storage(client.base, client.persona) : found
     if (storage.notifications === undefined || storage.root === undefined) return undefined
-    const made = await client.lws.subscribe(storage.notifications, [found.search === undefined ? found.container : storage.root])
-    const remembered: KeptSubscription = { ...made, home: found.container }
     // The one it replaces, about to end or made for another home, would only lapse later.
     const before = await keptSubscription()
+    const made = await subscribeMakingRoom(storage.notifications, [found.search === undefined ? found.container : storage.root], before)
+    const remembered: KeptSubscription = { ...made, home: found.container }
     await store.set(liveKey, JSON.stringify(remembered)).catch(() => undefined)
     if (before !== undefined && before.url !== made.url) await client.lws.unsubscribe(before.url).catch(() => undefined)
     return remembered
