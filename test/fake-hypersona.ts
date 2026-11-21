@@ -68,6 +68,8 @@ export class FakeHypersona {
   holdIndex = false
   /** While true, every request fails as a network failure does: fetch rejects with a TypeError. */
   offline = false
+  /** A request this picks never answers, as one the browser dropped when the page closed. */
+  stall: ((request: Request) => boolean) | undefined
   /** While true, a request reaches the fixture and is handled, but the answer is lost on the way back. */
   loseAnswers = false
   /** Idempotency-Key to the Location the first create with it answered. */
@@ -149,6 +151,7 @@ export class FakeHypersona {
     if (this.offline) {
       throw new TypeError('Failed to fetch')
     }
+    if (this.stall?.(request)) return new Promise<Response>(() => undefined)
     this.requests.push(request)
     const response = this.handle(request)
     if (this.loseAnswers) {

@@ -298,6 +298,15 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let writesDone = 0
   let running = 0
   let closed = false
+  /**
+   * Settles once the device copy is read into `stored`, or found missing. The outbox starts sending what an earlier
+   * page left in it as soon as the executor starts, before the device copy is read; a change or a delete then waits
+   * here, or it would find its row unknown and be dropped.
+   */
+  let markKnown: () => void = () => undefined
+  const known = new Promise<void>(resolve => {
+    markKnown = resolve
+  })
   let fresh = false
   let reading: Promise<void> | undefined
 
@@ -679,6 +688,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   }
 
   const persist = async (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
+    // Before counting as running: a read that finds a write running sets its result aside, and this waits for a read.
+    await known
     running++
     try {
       // One after the other: a folder is made before the rows that go in it.
@@ -1151,6 +1162,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const fromDevice = await loadSnapshot()
     markRowsReady()
     markFoldersReady()
+    // Without a device copy there is nothing to wait for: the rows come from the server, as before.
+    markKnown()
     const first = refresh()
     if (!fromDevice) await first
     else first.catch(() => undefined)

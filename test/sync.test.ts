@@ -88,6 +88,19 @@ function sync(options: SyncOptions<Todo> = {}): Synced<Todo> {
 const rows = (synced: Synced<Todo>) => [...synced.rows.values()]
 const names = (synced: Synced<Todo>) => rows(synced).map(row => row.data.name).sort()
 const stored = () => [...fake.resources.entries()].filter(([, r]) => r.kind === 'data')
+const outboxed = () => outbox.values.size
+
+/** The same device copy, read 100 ms late. */
+function slowly(store: MemoryStore): DeviceStore {
+  return {
+    get: async (key: string) => {
+      await new Promise(resolve => setTimeout(resolve, 100))
+      return store.get(key)
+    },
+    set: (key: string, value: string) => store.set(key, value),
+    delete: (key: string) => store.delete(key),
+  } as unknown as DeviceStore
+}
 
 async function until(check: () => boolean, what: string) {
   for (let i = 0; i < 300; i++) {
@@ -153,6 +166,49 @@ describe('offline-first sync (fixture server)', () => {
     synced.retryNow()
     await until(() => synced.status(row.key) === 'synced', 'synced')
     expect(stored()).toHaveLength(1)
+  })
+
+  // A reload while a write is under way: the outbox keeps it, and the next page sends it as soon as the executor
+  // starts, before the device copy is read. It must still reach the server (seen in the app scenarios, 21 Nov 2026).
+  it('sends a delete that was under way when the page closed, once the page opens again', async () => {
+    const first = sync()
+    await first.ready
+    const row = first.insert(milk)
+    await first.flush()
+    await new Promise(resolve => setTimeout(resolve, 250))
+    fake.stall = request => request.method === 'DELETE'
+    first.remove(row.key)
+    await until(() => outboxed() > 0, 'the delete in the outbox')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    first.close()
+    fake.stall = undefined
+
+    // A device copy that takes a moment to read, as IndexedDB does when a page opens.
+    const second = sync({ store: slowly(device) })
+    await second.ready
+    await until(() => stored().length === 0, 'the delete stored')
+    await second.flush()
+    expect(names(second)).toEqual([])
+  })
+
+  it('sends a change that was under way when the page closed, once the page opens again', async () => {
+    const first = sync()
+    await first.ready
+    const row = first.insert(milk)
+    await first.flush()
+    await new Promise(resolve => setTimeout(resolve, 250))
+    fake.stall = request => request.method === 'PUT'
+    first.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() > 0, 'the change in the outbox')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    first.close()
+    fake.stall = undefined
+
+    const second = sync({ store: slowly(device) })
+    await second.ready
+    await until(() => stored().some(([, r]) => r.body.includes('Buy oat milk')), 'the change stored')
+    await second.flush()
+    expect(names(second)).toEqual(['Buy oat milk'])
   })
 
   it('does not store a second row when the answer to a create was lost', async () => {
