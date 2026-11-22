@@ -24,6 +24,7 @@ The first version for developers outside the Hypersona team.
 ### Changed
 
 - **Breaking:** `Lws` sends `credentials: 'omit'`. The access token is an app's only credential; the browser's cookies for the Hypersona service are never sent.
+- `openSync` no longer calls `onAuthRequired` once `close()` or `disconnect()` was called. A read sent before a Disconnect and refused after it made Folio Tasks end the session again, which dropped the pending request of the Connect the person had just started (THU-586).
 
 ### Already in the package before 0.1.0
 

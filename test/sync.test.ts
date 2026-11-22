@@ -727,6 +727,69 @@ describe('offline-first sync (fixture server)', () => {
     expect(stored()).toHaveLength(0)
   })
 
+  describe('a read refused after the app let go of the sync (THU-586)', () => {
+    /** Holds the next request once `hold()` is called and answers it 401 on `release()`, as for a connection that ended. */
+    function refusedLate() {
+      let holding = false
+      let held = false
+      let release!: () => void
+      const gate = new Promise<void>(resolve => release = resolve)
+      client = createClient({
+        base: BASE,
+        persona: PERSONA,
+        fetch: async (input, init) => {
+          if (!holding || held) return fake.fetch(input, init)
+          held = true
+          await gate
+          return new Response(JSON.stringify({ status: 401, title: 'Unauthorized' }), { status: 401, headers: { 'Content-Type': 'application/problem+json' } })
+        },
+      })
+      return { hold: () => holding = true, held: () => held, release: () => release() }
+    }
+
+    it('does not ask to connect again after close()', async () => {
+      const late = refusedLate()
+      let asked = 0
+      const synced = sync({ onAuthRequired: () => asked++ })
+      await synced.ready
+      late.hold()
+      const read = synced.refresh().catch(() => undefined)
+      await until(late.held, 'a read on its way')
+      synced.close()
+      late.release()
+      await read
+      expect(asked).toBe(0)
+    })
+
+    it('does not ask to connect again once disconnect() was called', async () => {
+      const late = refusedLate()
+      let asked = 0
+      const synced = sync({ onAuthRequired: () => asked++ })
+      await synced.ready
+      late.hold()
+      const read = synced.refresh().catch(() => undefined)
+      await until(late.held, 'a read on its way')
+      const gone = synced.disconnect()
+      late.release()
+      await read
+      await gone
+      expect(asked).toBe(0)
+    })
+
+    it('still asks while the sync is open', async () => {
+      const late = refusedLate()
+      let asked = 0
+      const synced = sync({ onAuthRequired: () => asked++ })
+      await synced.ready
+      late.hold()
+      const read = synced.refresh().catch(() => undefined)
+      await until(late.held, 'a read on its way')
+      late.release()
+      await read
+      expect(asked).toBe(1)
+    })
+  })
+
   it('marks a change to a row deleted elsewhere as failed', async () => {
     const synced = sync()
     await synced.ready

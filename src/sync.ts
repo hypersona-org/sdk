@@ -133,7 +133,11 @@ export interface SyncOptions<T> {
    * stored value stays and the row is marked `conflict`.
    */
   onConflict?: (conflict: Conflict<T>) => 'mine' | 'theirs' | undefined
-  /** The server no longer accepts the token. Writes wait in the outbox; connect again and call `retryNow()`. */
+  /**
+   * The server no longer accepts the token. Writes wait in the outbox; connect again and call `retryNow()`. It is not
+   * called once `close()` or `disconnect()` was called: a request sent before then and refused after is the old
+   * connection's, and the app may already be connecting again.
+   */
   onAuthRequired?: () => void
   /**
    * Milliseconds between freshness checks while the page is visible and no live stream is open. 0 turns them off.
@@ -312,6 +316,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let writesDone = 0
   let running = 0
   let closed = false
+  /** Set by `disconnect()`, which runs a moment before it closes the sync. */
+  let disconnecting = false
+  /** Says the token was refused, unless the app has closed or disconnected this sync since (THU-586). */
+  const authRequired = () => {
+    if (!closed && !disconnecting) options.onAuthRequired?.()
+  }
   /**
    * Settles once the device copy is read into `stored`, or found missing. The outbox starts sending what an earlier
    * page left in it as soon as the executor starts, before the device copy is read; a change or a delete then waits
@@ -662,7 +672,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (closed) return
     reading ??= read()
       .catch((error: unknown) => {
-        if (error instanceof LwsError && error.status === 401) options.onAuthRequired?.()
+        if (error instanceof LwsError && error.status === 401) authRequired()
         throw error
       })
       .finally(() => reading = undefined)
@@ -675,7 +685,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (error instanceof LwsError) {
       const status = error.status
       if (status === 401) {
-        options.onAuthRequired?.()
+        authRequired()
         setStatus(keys, 'waiting')
         throw new RetryableError('The connection to Hypersona has ended', status)
       }
@@ -1316,6 +1326,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       await settled()
     },
     async disconnect() {
+      disconnecting = true
       // Where the shape lives is remembered per persona; a disconnect forgets it with the copy.
       await home?.then(found => found.forget()).catch(() => undefined)
       // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
