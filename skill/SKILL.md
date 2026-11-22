@@ -103,7 +103,7 @@ A client is identified by the URL of its client metadata document, a JSON file y
 }
 ```
 
-The person registers it in Hypersona's developer area, `{base}/developer`. Until Hypersona reviews the app, only the account that registered it can connect it. Other accounts get `invalid_client`. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
+The person registers it in Hypersona's developer area, `{base}/developer`. Until Hypersona reviews the app, only the account that registered it can connect it. Other accounts see a Hypersona page that says the app is not reviewed yet, and are not sent back to the app. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
 
 ## 4. Discover the server
 
