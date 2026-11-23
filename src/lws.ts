@@ -306,8 +306,15 @@ export class Lws {
     return { iri: location(response), etag: response.headers.get('ETag') ?? '' }
   }
 
-  async replace(iri: string, body: string, contentType: string, ifMatch: string): Promise<string> {
-    const response = await this.request(iri, { method: 'PUT', headers: { 'Content-Type': contentType, 'If-Match': ifMatch }, body })
+  /**
+   * Replaces the content. `conformsTo` names the shape version the content was written for: when the resource
+   * declares an older version of the same shape at the same major version, the server moves the declaration to it in
+   * the same write and checks the content against it. It declares nothing on a resource of another kind.
+   */
+  async replace(iri: string, body: string, contentType: string, ifMatch: string, conformsTo: string[] = []): Promise<string> {
+    const headers = new Headers({ 'Content-Type': contentType, 'If-Match': ifMatch })
+    conformsTo.forEach(shape => headers.append('Link', `<${shape}>; rel="${CONFORMS_TO}"`))
+    const response = await this.request(iri, { method: 'PUT', headers, body })
     return response.headers.get('ETag') ?? ''
   }
 

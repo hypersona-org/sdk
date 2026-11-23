@@ -57,6 +57,13 @@ describe('typed Todo collection (fixture server)', () => {
     expect((await todos.read(created.resource)).data).toEqual(done)
   })
 
+  it('names its shape version on an update, so the server can move an older declaration to it', async () => {
+    const created = await todos.create(open)
+    await todos.update(created, { ...open, name: 'Changed' })
+    const put = fake.requests.find(request => request.method === 'PUT' && request.url === created.resource)
+    expect(put?.headers.get('Link')).toBe(`<${todoShape.iri}>; rel="http://purl.org/dc/terms/conformsTo"`)
+  })
+
   it('refuses a stale etag with the server problem', async () => {
     const created = await todos.create(open)
     await todos.update(created, { ...open, name: 'Changed' })

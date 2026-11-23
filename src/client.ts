@@ -362,7 +362,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     },
     async update(entity, data) {
       const { text } = write(data, entity.id)
-      const etag = await lws.replace(entity.resource, text, JSON_LD, entity.etag)
+      const etag = await lws.replace(entity.resource, text, JSON_LD, entity.etag, [binding.iri])
       return { resource: entity.resource, id: entity.id, etag, data, raw: { text, mediaType: JSON_LD } }
     },
     async remove(entity) {
