@@ -107,7 +107,7 @@
     "@types/jsonld": "^1.5.15",
     "@types/n3": "^1.26.0",
     "@types/node": "^24.19.2",
-    "@vitest/coverage-v8": "^5.1.0",
+    "@vitest/coverage-v8": "^5.1.1",
     "happy-dom": "^21.0.4",
     "typescript": "~6.0.3",
     "vitest": "^5.1.0"
