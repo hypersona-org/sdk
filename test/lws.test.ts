@@ -38,6 +38,16 @@ describe('storage description', () => {
     })
   })
 
+  it('asks for application/cid, and still takes application/lws+cid', async () => {
+    let accept: string | null = null
+    const lws = new Lws(async (_input, init = {}) => {
+      accept = new Headers(init.headers).get('Accept')
+      return new Response(JSON.stringify({ service: [{ type: 'StorageRoot', serviceEndpoint: 'http://storage.example/root' }] }), { headers: { 'Content-Type': 'application/lws+cid' } })
+    })
+    await expect(lws.storage('http://storage.example', 'ada')).resolves.toMatchObject({ root: 'http://storage.example/root' })
+    expect(accept).toBe('application/cid, application/lws+cid;q=0.9, application/ld+json;q=0.8, application/json;q=0.7')
+  })
+
   it('rejects a description that names no StorageRoot', async () => {
     const lws = new Lws(responding({ service: [] }))
     const failed = lws.storage('http://storage.example', 'ada')
@@ -113,6 +123,49 @@ describe('denial codes', () => {
   })
 })
 
+describe('container listings', () => {
+  const LWS_JSON = 'application/ld+json; profile="https://www.w3.org/ns/lws/v1"'
+
+  it('asks for the LWS profile and reads format from representations', async () => {
+    let accept: string | null = null
+    const lws = new Lws(async (_input, init = {}) => {
+      accept = new Headers(init.headers).get('Accept')
+      return new Response(JSON.stringify({
+        '@context': 'https://www.w3.org/ns/lws/v1',
+        'id': 'http://s.example/c/',
+        'type': 'Container',
+        'totalItems': 2,
+        'items': [
+          { id: 'http://s.example/c/a', type: 'DataResource', representations: [{ format: 'text/turtle', size: 47 }, { format: 'application/ld+json' }], modified: '2026-11-23T12:00:00Z' },
+          { id: 'http://s.example/c/d/', type: 'Container', modified: '2026-11-23T13:00:00Z' },
+        ],
+      }), { headers: { 'Content-Type': LWS_JSON, 'ETag': '"p1"' } })
+    })
+    const [page] = await lws.list('http://s.example/c/')
+    expect(accept).toBe(`${LWS_JSON}, application/lws+json;q=0.9`)
+    expect(page!.items).toEqual([
+      { id: 'http://s.example/c/a', type: ['DataResource'], format: 'text/turtle', modified: '2026-11-23T12:00:00Z' },
+      { id: 'http://s.example/c/d/', type: ['Container'], modified: '2026-11-23T13:00:00Z' },
+    ])
+  })
+
+  it('still reads format from a member of an application/lws+json listing', async () => {
+    const lws = new Lws(async () => new Response(JSON.stringify({
+      items: [{ id: 'http://s.example/c/a', type: 'DataResource', format: 'text/markdown', size: 12, modified: '2026-11-20T09:00:00Z' }],
+    }), { headers: { 'Content-Type': 'application/lws+json' } }))
+    const [page] = await lws.list('http://s.example/c/')
+    expect(page!.items).toEqual([{ id: 'http://s.example/c/a', type: ['DataResource'], format: 'text/markdown', modified: '2026-11-20T09:00:00Z' }])
+  })
+
+  it('skips a representation without a format', async () => {
+    const lws = new Lws(async () => new Response(JSON.stringify({
+      items: [{ id: 'http://s.example/c/a', type: 'DataResource', representations: [{ size: 3 }, { format: 'text/plain' }], modified: '' }],
+    }), { headers: { 'Content-Type': LWS_JSON } }))
+    const [page] = await lws.list('http://s.example/c/')
+    expect(page!.items[0]!.format).toBe('text/plain')
+  })
+})
+
 describe('notifications', () => {
   const encoder = new TextEncoder()
 
@@ -157,11 +210,12 @@ describe('notifications', () => {
     const requests: RequestInit[] = []
     const lws = new Lws(async (_input, init = {}) => {
       requests.push(init)
-      return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: 'http://s.example/n/1', topic: ['http://s.example/r/1'], expires: '2026-11-19T07:00:00Z' }), { status: 201, headers: { 'Content-Type': 'application/lws+json', 'Location': 'http://s.example/n/1' } })
+      return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: 'http://s.example/n/1', topic: ['http://s.example/r/1'], expires: '2026-11-19T07:00:00Z' }), { status: 201, headers: { 'Content-Type': 'application/ld+json; profile="https://www.w3.org/ns/lws/v1"', 'Location': 'http://s.example/n/1' } })
     })
     await expect(lws.subscribe('http://s.example/n', ['http://s.example/r/1'])).resolves.toEqual({ url: 'http://s.example/n/1', topic: ['http://s.example/r/1'], expires: '2026-11-19T07:00:00Z' })
     expect(requests[0]!.method).toBe('POST')
-    expect(new Headers(requests[0]!.headers).get('Content-Type')).toBe('application/lws+json')
+    expect(new Headers(requests[0]!.headers).get('Content-Type')).toBe('application/ld+json; profile="https://www.w3.org/ns/lws/v1"')
+    expect(new Headers(requests[0]!.headers).get('Accept')).toBe('application/ld+json; profile="https://www.w3.org/ns/lws/v1", application/lws+json;q=0.9')
     expect(JSON.parse(requests[0]!.body as string)).toEqual({ type: 'EventStreamSubscription', topic: ['http://s.example/r/1'] })
   })
 

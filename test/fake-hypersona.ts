@@ -1,6 +1,9 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+/** What the server sends since the LWS drafts of 23 Nov 2026. */
+const LWS_JSON = 'application/ld+json; profile="https://www.w3.org/ns/lws/v1"'
+
 // FIXTURE: an in-memory stand-in for a Hypersona server. It performs no authentication,
 // no OAuth and no consent checks, and it is not evidence about the real server.
 // A path, not `new URL(..., import.meta.url)`: a bundler that runs these tests rewrites that form.
@@ -192,7 +195,7 @@ export class FakeHypersona {
     }
     if (this.options.notifications && url === NOTIFICATIONS && method === 'GET') {
       const items = [...this.subscriptions.keys()].map(id => ({ id, type: 'EventStreamSubscription' }))
-      return new Response(JSON.stringify({ id: NOTIFICATIONS, type: 'Container', totalItems: items.length, items }), { status: 200, headers: { 'Content-Type': 'application/lws+json' } })
+      return new Response(JSON.stringify({ id: NOTIFICATIONS, type: 'Container', totalItems: items.length, items }), { status: 200, headers: { 'Content-Type': LWS_JSON } })
     }
     if (this.options.notifications && url.startsWith(`${NOTIFICATIONS}/`)) {
       return this.subscription(request)
@@ -218,7 +221,7 @@ export class FakeHypersona {
         return new Response(null, { headers: { 'ETag': etag, 'Link': links.join(', ') } })
       case 'GET':
         return stored.kind === 'container'
-          ? new Response(JSON.stringify({ items: this.members(url).map(id => this.item(id)) }), { headers: { 'Content-Type': 'application/lws+json', ETag: etag, Link: links.join(', ') } })
+          ? new Response(JSON.stringify({ items: this.members(url).map(id => this.item(id)) }), { headers: { 'Content-Type': LWS_JSON, ETag: etag, Link: links.join(', ') } })
           : new Response(stored.body, { headers: { 'Content-Type': stored.mediaType, ETag: etag, Link: links.join(', ') } })
       case 'POST':
         return this.create(request, url)
@@ -262,7 +265,7 @@ export class FakeHypersona {
     this.subscriptionsMade += 1
     const url = `${NOTIFICATIONS}/${this.subscriptionsMade}`
     this.subscriptions.set(url, { topic, expires })
-    return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: url, topic, expires }), { status: 201, headers: { 'Content-Type': 'application/lws+json', 'Location': url } })
+    return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: url, topic, expires }), { status: 201, headers: { 'Content-Type': LWS_JSON, 'Location': url } })
   }
 
   private subscription(request: Request): Response {
@@ -280,9 +283,9 @@ export class FakeHypersona {
       }
       return new Response(null, { status: 204 })
     }
-    if (method === 'GET' && headers.get('Accept')?.includes('application/lws+json')) {
+    if (method === 'GET' && headers.get('Accept')?.includes(LWS_JSON)) {
       const { topic, expires } = this.subscriptions.get(url)!
-      return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: url, topic, expires }), { status: 200, headers: { 'Content-Type': 'application/lws+json' } })
+      return new Response(JSON.stringify({ type: 'EventStreamSubscription', subscription: url, topic, expires }), { status: 200, headers: { 'Content-Type': LWS_JSON } })
     }
     if (method !== 'GET' || headers.get('Accept') !== 'text/event-stream') {
       return problem(405)
@@ -325,7 +328,7 @@ export class FakeHypersona {
     const page = matches.slice(after, after + this.options.pageSize)
     const body = JSON.stringify({ type: 'ContainerPage', totalItems: matches.length, items: page.map(iri => this.item(iri)) })
     const etag = `"search-${after}-${page.map(iri => `${iri}@${this.resources.get(iri)!.version}`).join('|')}"`
-    const headers: Record<string, string> = { 'Content-Type': 'application/lws+json', 'ETag': etag }
+    const headers: Record<string, string> = { 'Content-Type': LWS_JSON, 'ETag': etag }
     if (after + this.options.pageSize < matches.length) {
       headers.Link = `<${SEARCH}?after=${after + this.options.pageSize}>; rel="next"`
     }

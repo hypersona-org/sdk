@@ -2,6 +2,19 @@ const CONTAINER_TYPE = 'https://www.w3.org/ns/lws#Container'
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 const QUERY_TYPE = 'application/lws-query+json'
 
+/** The LWS profile (LWS core, "LWS Media Type"), the `profile` parameter of the container and notification media type. */
+const LWS_PROFILE = 'https://www.w3.org/ns/lws/v1'
+/** Container listings, notifications and subscriptions: JSON-LD in the LWS profile. */
+const LWS_JSON = `application/ld+json; profile="${LWS_PROFILE}"`
+/** The storage description: a controlled identifier document. */
+const LWS_CID = 'application/cid'
+/**
+ * Asks for the LWS profile first, and still takes `application/lws+json`, the media type of the drafts before 23 Nov
+ * 2026, from a server that has not moved yet.
+ */
+const ACCEPT_LWS = `${LWS_JSON}, application/lws+json;q=0.9`
+const ACCEPT_CID = `${LWS_CID}, application/lws+cid;q=0.9, application/ld+json;q=0.8, application/json;q=0.7`
+
 export interface ServerViolation {
   path?: string
   kind?: string
@@ -134,7 +147,7 @@ export class Lws {
   }
 
   async storage(base: string, persona: string): Promise<Storage> {
-    const response = await this.request(`${base}/p/${encodeURIComponent(persona)}/storage`)
+    const response = await this.request(`${base}/p/${encodeURIComponent(persona)}/storage`, { headers: { Accept: ACCEPT_CID } })
     const description = await response.json() as { service?: Service[] }
     const service = (type: string) => description.service?.find(listed => serviceType(listed) === type)
     const root = serviceEndpoint(service('StorageRoot'))
@@ -151,7 +164,7 @@ export class Lws {
   async subscribe(endpoint: string, topic: string[], options: { expires?: string } = {}): Promise<Subscription> {
     const response = await this.request(endpoint, {
       method: 'POST',
-      headers: { 'Accept': 'application/lws+json', 'Content-Type': 'application/lws+json' },
+      headers: { 'Accept': ACCEPT_LWS, 'Content-Type': LWS_JSON },
       body: JSON.stringify({ type: EVENT_STREAM, topic, ...(options.expires === undefined ? {} : { expires: options.expires }) }),
     })
     const body = await response.json().catch(() => ({})) as { subscription?: unknown, topic?: unknown, expires?: unknown }
@@ -165,7 +178,7 @@ export class Lws {
    * ends. A subscription removed while this reads is left out.
    */
   async subscriptions(endpoint: string): Promise<Subscription[]> {
-    const response = await this.request(endpoint, { headers: { Accept: 'application/lws+json' } })
+    const response = await this.request(endpoint, { headers: { Accept: ACCEPT_LWS } })
     const body = await response.json().catch(() => ({})) as { items?: unknown }
     const listed = (Array.isArray(body.items) ? body.items : []).flatMap((item) => {
       const { id, type } = (item ?? {}) as { id?: unknown, type?: unknown }
@@ -173,7 +186,7 @@ export class Lws {
       return url !== undefined && types(type).some(named => named === EVENT_STREAM || named.endsWith(`#${EVENT_STREAM}`)) ? [url] : []
     })
     const read = await Promise.all(listed.map(async (url): Promise<Subscription[]> => {
-      const one = await this.request(url, { headers: { Accept: 'application/lws+json' } }, [404])
+      const one = await this.request(url, { headers: { Accept: ACCEPT_LWS } }, [404])
       if (one.status === 404) return []
       const held = await one.json().catch(() => ({})) as { topic?: unknown, expires?: unknown }
       const expires = text(held.expires)
@@ -227,15 +240,7 @@ export class Lws {
   }
 
   async list(container: string): Promise<ListingPage[]> {
-    const pages: ListingPage[] = []
-    let url: string | undefined = container
-    while (url) {
-      const response: Response = await this.request(url, { headers: { Accept: 'application/lws+json' } })
-      const body = await response.json() as { items?: unknown[] }
-      pages.push({ url, etag: response.headers.get('ETag') ?? '', items: members(body.items) })
-      url = links(response.headers, 'next')[0]
-    }
-    return pages
+    return this.pages(container, { headers: { Accept: ACCEPT_LWS } })
   }
 
   /**
@@ -244,22 +249,23 @@ export class Lws {
    */
   async search(endpoint: string, filter: Record<string, (string | string[])[]>): Promise<ListingPage[]> {
     const query = JSON.stringify(filter)
-    const pages: ListingPage[] = []
-    let url: string | undefined = endpoint
-    while (url) {
-      const response: Response = await this.request(url, searchInit(query))
-      const body = await response.json() as { items?: unknown[] }
-      pages.push({ url, etag: response.headers.get('ETag') ?? '', items: members(body.items), query })
-      url = links(response.headers, 'next')[0]
-    }
-    return pages
+    return this.pages(endpoint, searchInit(query), query)
+  }
+
+  /** This page and the ones its `Link: rel="next"` leads to, one after another: each names the next. */
+  private async pages(url: string | undefined, init: RequestInit, query?: string): Promise<ListingPage[]> {
+    if (!url) return []
+    const response = await this.request(url, init)
+    const body = await response.json() as { items?: unknown[] }
+    const page: ListingPage = { url, etag: response.headers.get('ETag') ?? '', items: members(body.items), ...(query === undefined ? {} : { query }) }
+    return [page, ...await this.pages(links(response.headers, 'next')[0], init, query)]
   }
 
   async changed(page: ListingPage): Promise<boolean> {
     const init = page.query === undefined ? { headers: {} } : searchInit(page.query)
     const response = await this.request(page.url, {
       ...init,
-      headers: { 'Accept': 'application/lws+json', ...init.headers, 'If-None-Match': page.etag },
+      headers: { 'Accept': ACCEPT_LWS, ...init.headers, 'If-None-Match': page.etag },
     }, [304])
     return response.status !== 304
   }
@@ -418,7 +424,7 @@ function serviceEndpoint(service: { serviceEndpoint?: unknown } | undefined): st
 
 /** A search goes as POST: some hosting front ends refuse the QUERY method, and the server answers both alike. */
 function searchInit(query: string): RequestInit & { headers: Record<string, string> } {
-  return { method: 'POST', headers: { 'Accept': 'application/lws+json', 'Content-Type': QUERY_TYPE }, body: query }
+  return { method: 'POST', headers: { 'Accept': ACCEPT_LWS, 'Content-Type': QUERY_TYPE }, body: query }
 }
 
 async function problem(response: Response): Promise<Problem> {
@@ -487,13 +493,27 @@ export function listingMember(raw: unknown): Member | null {
   if (!id) {
     return null
   }
-  const format = text(record.format)
+  const format = formatOf(record)
   return {
     id,
     type: types(record.type ?? record['@type']),
     modified: text(record.modified) ?? '',
     ...(format ? { format } : {}),
   }
+}
+
+/**
+ * The media type of a listed data resource. The LWS drafts since 23 Nov 2026 give it per representation, as `format`
+ * in each entry of `representations`, and the server lists the one the resource was last stored in first. Earlier
+ * drafts put `format` on the member itself, and a server that has not moved yet still does.
+ */
+function formatOf(record: Record<string, unknown>): string | undefined {
+  const listed = Array.isArray(record.representations) ? record.representations : []
+  for (const entry of listed) {
+    const format = entry !== null && typeof entry === 'object' ? text((entry as Record<string, unknown>).format) : undefined
+    if (format) return format
+  }
+  return text(record.format)
 }
 
 function types(value: unknown): string[] {
