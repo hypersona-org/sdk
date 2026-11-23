@@ -18,7 +18,7 @@ Node 22 or later, or a current browser. ESM with TypeScript types. Licence: Apac
 | `@hypersona/sdk/todo` | A typed binding for the `todo` 1.0.0 shape. |
 | `hypersona-typegen`, `hypersona shapes` (bins) | Generate a binding for another shape; start, check and publish a shape package. |
 
-A coding agent can read [`skill/SKILL.md`](./skill/SKILL.md) in the installed package: it says how to add Hypersona to an app, how to handle each refusal, and how to connect Claude, Claude Code and ChatGPT over MCP. [`skill/examples/`](./skill/examples/) has a plain-HTML Connect page and a Node program.
+A coding agent can read [`skill/SKILL.md`](./skill/SKILL.md) in the installed package: it says how to add Hypersona to an app, how to handle each refusal, and how to connect Claude, ChatGPT, VS Code and the other listed agents over MCP. [`skill/examples/`](./skill/examples/) has a plain-HTML Connect page and a Node program.
 
 ## Connect with Hypersona
 

@@ -1,6 +1,6 @@
 ---
 name: hypersona
-description: Add Hypersona to an app or connect an agent to it. Use when a person wants their app's data kept in their own Hypersona store, wants a "Connect with Hypersona" button, wants to read or write typed data (shapes) with @hypersona/sdk, or wants Claude, Claude Code or ChatGPT connected to Hypersona over MCP.
+description: Add Hypersona to an app or connect an agent to it. Use when a person wants their app's data kept in their own Hypersona store, wants a "Connect with Hypersona" button, wants to read or write typed data (shapes) with @hypersona/sdk, or wants Claude, ChatGPT, VS Code or another agent connected to Hypersona over MCP.
 ---
 
 # Add Hypersona to an app
@@ -210,7 +210,7 @@ In the SDK: a non-OK storage answer is `LwsError` (`status`, `problem`); a faile
 
 ## 8. Connect an agent over MCP
 
-The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Claude, Claude Code and ChatGPT are the clients Hypersona accepts today. The person connects, signs in, picks a persona and approves on the consent screen.
+The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Hypersona accepts these agents today, each by the client metadata document it publishes: Claude, Claude Code, ChatGPT, Codex, VS Code, Zed, goose and opencode. Any other agent gets `invalid_client`; Cursor and Gemini CLI cannot connect yet. The person connects, signs in, picks a persona and approves on the consent screen.
 
 - **Claude** (claude.ai or the desktop app): Settings, Connectors, Add custom connector. Name `Hypersona`, URL `{base}/mcp`. Then Connect.
 - **Claude Code**:
@@ -226,6 +226,9 @@ The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Claude, Claude Code 
   ```
 
 - **ChatGPT**: Settings, Apps and Connectors, Create (developer mode must be on). Name `Hypersona`, MCP server URL `{base}/mcp`, authentication OAuth.
+- **VS Code**: MCP: Add Server, HTTP, `{base}/mcp`, or `.vscode/mcp.json` with `{ "servers": { "hypersona": { "type": "http", "url": "{base}/mcp" } } }`.
+- **Zed**: Settings, AI, MCP Servers, Add Remote Server, URL `{base}/mcp`, no `Authorization` header.
+- **Codex, goose, opencode**: add `{base}/mcp` as a remote (Streamable HTTP) MCP server with OAuth.
 
 The agent usually starts with `whoami`, then `shapes` and `types` to learn what is there, then `find`, `browse` and `read`, and writes with `create_resource`, `replace_resource`, `update_facts` and `delete_resource`. A refused tool call carries the same codes as the table above, and an approval link to show the person.
 
