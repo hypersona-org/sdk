@@ -243,4 +243,4 @@ cd ../.. && git grep -lI '@hypersona-org/sdk' -- ':!CHANGELOG.md' ':!docs/plans'
 
 `test/package-name.test.ts` fails while any file in this package still names another `@…/sdk`.
 
-Publishing is an owner decision. The first version goes out by hand; every later one comes from `.github/workflows/npm-publish.yml` on a tag `sdk-vX.Y.Z` that Laurens creates. `npm publish` runs `scripts/prepublish-check.mjs` and `npm test` first; the check stops while `private` is set, `bugs` is missing, or the changelog does not name the version. Steps: [Release the SDK to npm](../../docs/engineering/how-to/release-the-sdk.md).
+Publishing is an owner decision. The first version goes out by hand; every later one comes from `.github/workflows/npm-publish.yml` on a tag `sdk-vX.Y.Z` that Laurens creates, which stages the version until he approves it on npm. `npm publish` runs `scripts/prepublish-check.mjs` and `npm test` first; the check stops while `private` is set, `bugs` is missing, or the changelog does not name the version. Steps: [Release the SDK to npm](../../docs/engineering/how-to/release-the-sdk.md).
