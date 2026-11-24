@@ -24,6 +24,7 @@ Five terms, used exactly:
 - Ask for the fewest kinds of data and actions the app needs, and say why in `purpose`. The person sees it.
 - Use made-up data in examples and tests.
 - A type is not validity and a shape is not permission. The server decides; handle its answer.
+- Access is given by shape, never by a bare `rdf:type`. Ask for shape IRIs, and store every document under a shape: the server refuses a request for anything else, and a document with no shape is one only the person can open.
 
 ## 1. Pick a shape before you write app code
 

@@ -94,7 +94,10 @@ export interface IssuerMetadata {
  * on different kinds, pass several: the actions of each apply to its own `datatypes` only.
  */
 export interface AccessRequest {
-  /** Shape or type IRIs, for example the IRI of a ShapeHub shape. */
+  /**
+   * Shape IRIs from ShapeHub. Access is asked for and given by shape only: the server refuses a
+   * request that names anything else, such as a bare `rdf:type`.
+   */
   datatypes: string[]
   actions: ('read' | 'create' | 'modify' | 'delete' | 'discover')[]
   /** Why the app asks, in words the person reads on the consent screen. */
