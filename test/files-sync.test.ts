@@ -272,6 +272,63 @@ describe('files of a kind, synced (fixture server)', () => {
     expect(fake.resources.get(resource)!.body).toBe('Third words')
   })
 
+  // Folio Slides lost a slide (THU-675): the browser went offline while the new deck or its rename was still being
+  // stored, and the slide added offline was then refused as a conflict. Each case names the request during which the
+  // browser goes offline, and whether that request still reached the server.
+  const cases: [string, boolean, (method: string, url: string) => boolean, boolean][] = [
+    ['the file\'s write of the rename, which reached the server', true, (method, url) => method === 'PUT' && !url.endsWith('/meta'), false],
+    ['the file\'s write of the rename, which did not reach the server', false, (method, url) => method === 'PUT' && !url.endsWith('/meta'), false],
+    ['the metadata write of the rename, which reached the server', true, (method, url) => method === 'PUT' && url.endsWith('/meta'), false],
+    ['the read of the metadata before the rename\'s metadata write', false, (method, url) => method === 'GET' && url.endsWith('/meta'), false],
+    ['the read back after the rename', true, (() => { let gets = 0; return (method: string) => method === 'GET' && ++gets === 2 })(), false],
+    ['the new deck\'s metadata write, with the rename made while the deck was stored', true, (method, url) => method === 'PUT' && url.endsWith('/meta'), true],
+    ['the new deck\'s read back, with the rename made while the deck was stored', true, (() => { let gets = 0; return (method: string) => method === 'GET' && ++gets === 2 })(), true],
+    ['the rename\'s file write, with the rename made while the deck was stored', true, (method, url) => method === 'PUT' && !url.endsWith('/meta'), true],
+  ]
+  for (const [during, reaches, cut, renameWhileStored] of cases) {
+    it(`keeps a change made offline when the browser went offline during ${during}`, async () => {
+      let offline = false
+      let watching = false
+      let lost = false
+      const flakyFetch: typeof fetch = async (input, init) => {
+        const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
+        const url = input instanceof Request ? input.url : String(input)
+        if (offline) throw new TypeError('Failed to fetch')
+        if (watching && cut(method, url)) {
+          watching = false
+          lost = true
+          if (reaches) await fake.fetch(input, init)
+          offline = true
+          throw new TypeError('Failed to fetch')
+        }
+        return fake.fetch(input, init)
+      }
+      client = createClient({ base: BASE, persona: PERSONA, fetch: flakyFetch })
+      const synced = pages()
+      await synced.ready
+      if (renameWhileStored) watching = true
+      const row = synced.insert({ body: '# Deck\n\n---\n\nOne', title: 'Deck' })
+      if (!renameWhileStored) {
+        await synced.flush()
+        watching = true
+      }
+      synced.update(row.key, { body: '# Plan\n\n---\n\nOne', title: 'Plan' })
+      for (let i = 0; i < 300 && !lost; i++) await new Promise(resolve => setTimeout(resolve, 10))
+      expect(lost).toBe(true)
+      synced.update(row.key, { body: '# Plan\n\n---\n\nOne\n\n---\n\nTwo' })
+      await new Promise(resolve => setTimeout(resolve, 50))
+
+      offline = false
+      synced.retryNow()
+      for (let i = 0; i < 500 && (synced.status(row.key) !== 'synced' || synced.pending() > 0); i++) await new Promise(resolve => setTimeout(resolve, 10))
+      expect(synced.status(row.key)).toBe('synced')
+      const resource = synced.rows.get(row.key)!.resource!
+      expect(fake.resources.get(resource)!.body).toBe('# Plan\n\n---\n\nOne\n\n---\n\nTwo')
+      expect(metadataOf(resource)).toContain('"Plan"')
+      expect(synced.rows.get(row.key)?.data).toMatchObject({ body: '# Plan\n\n---\n\nOne\n\n---\n\nTwo', title: 'Plan' })
+    })
+  }
+
   it('keeps the other statements in the metadata when it writes the title', async () => {
     const synced = pages()
     await synced.ready
