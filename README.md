@@ -1,21 +1,21 @@
-# @hypersona/sdk
+# @hypersona-org/sdk
 
 Connect an app to a person's [Hypersona](https://developer.staging.hypersona.org/) store, and read and write their typed data. Hypersona keeps the data with the person: your app asks for some kinds of data, the person approves on Hypersona's consent screen, and the server enforces that on every request.
 
 ```shell
-npm install @hypersona/sdk
+npm install @hypersona-org/sdk
 ```
 
 Node 22 or later, or a current browser. ESM with TypeScript types. Licence: Apache-2.0. Changes: [CHANGELOG.md](./CHANGELOG.md). Support: info@thundr.be.
 
 | Import | What it gives you |
 | --- | --- |
-| `@hypersona/sdk` | `createClient` and typed shape collections, `OAuthSession`, `Lws`, `LwsError`. Uses a bundler in the browser (it depends on `jsonld` and `n3`). |
-| `@hypersona/sdk/oauth` | The OAuth client alone, with no dependencies. |
-| `@hypersona/sdk/connect` | The `<hypersona-connect>` button element, with no dependencies. |
-| `@hypersona/sdk/connect-button.css`, `@hypersona/sdk/assets/connect-glyph-{brand,surface}.svg` | The same button as plain CSS and SVG. |
-| `@hypersona/sdk/validate` | An optional JSON Schema pre-check. |
-| `@hypersona/sdk/todo` | A typed binding for the `todo` 1.0.0 shape. |
+| `@hypersona-org/sdk` | `createClient` and typed shape collections, `OAuthSession`, `Lws`, `LwsError`. Uses a bundler in the browser (it depends on `jsonld` and `n3`). |
+| `@hypersona-org/sdk/oauth` | The OAuth client alone, with no dependencies. |
+| `@hypersona-org/sdk/connect` | The `<hypersona-connect>` button element, with no dependencies. |
+| `@hypersona-org/sdk/connect-button.css`, `@hypersona-org/sdk/assets/connect-glyph-{brand,surface}.svg` | The same button as plain CSS and SVG. |
+| `@hypersona-org/sdk/validate` | An optional JSON Schema pre-check. |
+| `@hypersona-org/sdk/todo` | A typed binding for the `todo` 1.0.0 shape. |
 | `hypersona-typegen`, `hypersona shapes` (bins) | Generate a binding for another shape; start, check and publish a shape package. |
 
 A coding agent can read [`skill/SKILL.md`](./skill/SKILL.md) in the installed package: it says how to add Hypersona to an app, how to handle each refusal, and how to connect Claude, ChatGPT, VS Code and the other listed agents over MCP. [`skill/examples/`](./skill/examples/) has a plain-HTML Connect page and a Node program.
@@ -25,8 +25,8 @@ A coding agent can read [`skill/SKILL.md`](./skill/SKILL.md) in the installed pa
 ```html
 <hypersona-connect></hypersona-connect>
 <script type="module">
-  import { OAuthSession } from '@hypersona/sdk/oauth'
-  import '@hypersona/sdk/connect'
+  import { OAuthSession } from '@hypersona-org/sdk/oauth'
+  import '@hypersona-org/sdk/connect'
 
   const session = new OAuthSession({
     issuer: 'https://hypersona.example',          // the Hypersona service, {base}
@@ -52,8 +52,8 @@ For a page without modules, link `assets/connect-button.css` and use the markup 
 ## Read and write a shape
 
 ```js
-import { createClient } from '@hypersona/sdk'
-import { todoShape } from '@hypersona/sdk/todo'
+import { createClient } from '@hypersona-org/sdk'
+import { todoShape } from '@hypersona-org/sdk/todo'
 
 const todos = await createClient({ base, persona, auth: session }).shape(todoShape)
 const created = await todos.create({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
@@ -65,12 +65,12 @@ console.log(first.data, first.raw.text) // typed data and the stored document, u
 
 ## Work offline
 
-`@hypersona/sdk/sync` keeps a copy of one shape on the device, so an app shows and changes data at once and the SDK stores the writes in the background. It is built on [TanStack DB](https://tanstack.com/db) and its offline transactions, which the app installs next to the SDK (`@tanstack/db` 1.0.0-rc.1.5 and `@tanstack/offline-transactions` 1.2.1).
+`@hypersona-org/sdk/sync` keeps a copy of one shape on the device, so an app shows and changes data at once and the SDK stores the writes in the background. It is built on [TanStack DB](https://tanstack.com/db) and its offline transactions, which the app installs next to the SDK (`@tanstack/db` 1.0.0-rc.1.5 and `@tanstack/offline-transactions` 1.2.1).
 
 ```js
-import { createClient } from '@hypersona/sdk'
-import { openSync } from '@hypersona/sdk/sync'
-import { todoShape } from '@hypersona/sdk/todo'
+import { createClient } from '@hypersona-org/sdk'
+import { openSync } from '@hypersona-org/sdk/sync'
+import { todoShape } from '@hypersona-org/sdk/todo'
 
 const todos = openSync(createClient({ base, persona, auth: session }), todoShape, { container: 'To-dos' })
 await todos.ready // the device copy, or else the first read
@@ -94,7 +94,7 @@ todos.update(row.key, { starred: true }) // shown at once, stored in the backgro
 `openFileSync(client, kind, options)` does the same for files whose body is not RDF, such as Markdown documents. A `FileKind` names the kind's shape IRI, which the file declares with `dcterms:conformsTo`, its media type, and the `details` its metadata may hold, such as a title and the people it mentions.
 
 ```js
-import { openFileSync } from '@hypersona/sdk/sync'
+import { openFileSync } from '@hypersona-org/sdk/sync'
 
 const pages = openFileSync(client, {
   iri: 'https://hypersona.org/shapehub/docs/1.0.0#Document',
@@ -112,7 +112,7 @@ pages.update(page.key, { title: 'Shed roof' }) // writes the metadata only
 - A row's data is `body` plus the details. A new body is written to the file with `If-Match`; new details are written to the file's metadata (its `describedby` resource) as Turtle about the file by its full IRI, never `<>`, and every other statement there is kept. A change writes only the part that changed. The two parts are two writes, each with its own `If-Match`, not one: when the body is stored and the metadata changed elsewhere meanwhile, the sync reads both again and merges per property, so the body change stays and nothing is lost.
 - A conflict is merged per property as above, the body counting as one property. A change to the metadata does not change the file's listing stamp, so each file is read with `If-None-Match` on every check.
 - A row the type search finds outside the home container and its folders has `elsewhere: true`, for a page another app keeps.
-- `fileCollection(client, kind, options)` from `@hypersona/sdk` gives the same reads and writes without the device copy.
+- `fileCollection(client, kind, options)` from `@hypersona-org/sdk` gives the same reads and writes without the device copy.
 
 ### Kinds other apps make
 
@@ -233,4 +233,14 @@ npm pack            # the tarball an outside developer would install
 
 `src/generated/todo.ts` and `src/generated/connect-assets.ts` are checked in, and CI fails if regenerating them changes them. `assets/connect-glyph-*.svg` are the same files as `docs/public/brand/` (a test checks it). `fixtures/` and `test/fake-*.ts` are labelled fixtures: passing tests are no evidence about a deployed server. `src/rdf.ts` and `test/fake-hypersona.ts` are copies of the demo's files.
 
-Publishing is an owner decision. `package.json` keeps `"private": true` until the publish pull request, so npm refuses any publish. That pull request removes it (`bugs` already names the support contact, info@thundr.be); `npm publish` then runs `scripts/prepublish-check.mjs`, which stops while `private` is set, `bugs` is missing, or the changelog does not name the version.
+The npm name is `@hypersona-org/sdk` (THU-581) and may change again before the beta ends. To rename it, replace the name everywhere in the repository (this also covers `package.json` and `package-lock.json`), then regenerate the API reference:
+
+```bash
+cd ../.. && git grep -lI '@hypersona-org/sdk' -- ':!CHANGELOG.md' ':!docs/plans' ':!docs/engineering/reference/decisions.md' \
+  | xargs sed -i 's#@hypersona-org/sdk#{new name}#g'
+(cd docs && npm run build)
+```
+
+`test/package-name.test.ts` fails while any file in this package still names another `@…/sdk`.
+
+Publishing is an owner decision. The first version goes out by hand; every later one comes from `.github/workflows/npm-publish.yml` on a tag `sdk-vX.Y.Z` that Laurens creates. `npm publish` runs `scripts/prepublish-check.mjs` and `npm test` first; the check stops while `private` is set, `bugs` is missing, or the changelog does not name the version. Steps: [Release the SDK to npm](../../docs/engineering/how-to/release-the-sdk.md).

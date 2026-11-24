@@ -1,6 +1,6 @@
 ---
 name: hypersona
-description: Add Hypersona to an app or connect an agent to it. Use when a person wants their app's data kept in their own Hypersona store, wants a "Connect with Hypersona" button, wants to read or write typed data (shapes) with @hypersona/sdk, or wants Claude, ChatGPT, VS Code or another agent connected to Hypersona over MCP.
+description: Add Hypersona to an app or connect an agent to it. Use when a person wants their app's data kept in their own Hypersona store, wants a "Connect with Hypersona" button, wants to read or write typed data (shapes) with @hypersona-org/sdk, or wants Claude, ChatGPT, VS Code or another agent connected to Hypersona over MCP.
 ---
 
 # Add Hypersona to an app
@@ -19,7 +19,7 @@ Five terms, used exactly:
 
 ## Rules
 
-- Use only `@hypersona/sdk` and the endpoints below. Do not scrape the consent screen or call `/api/admin/*` from an app.
+- Use only `@hypersona-org/sdk` and the endpoints below. Do not scrape the consent screen or call `/api/admin/*` from an app.
 - Keep tokens out of logs, URLs you print, and source control. `OAuthSession` keeps the token in memory, or in the `store` you pass.
 - Ask for the fewest kinds of data and actions the app needs, and say why in `purpose`. The person sees it.
 - Use made-up data in examples and tests.
@@ -43,11 +43,11 @@ Do this first, before you design any data model. The shape is the contract your 
 3. **Generate the binding** from that shape's schema and context, and code against the generated type:
 
    ```shell
-   npm install @hypersona/sdk
+   npm install @hypersona-org/sdk
    curl -s -o Thing.schema.json  '{schema address}'
    curl -s -o Thing.context.jsonld '{context address}'
    npx hypersona-typegen --schema Thing.schema.json --context Thing.context.jsonld \
-     --slug {slug} --version {version} --iri '{shape IRI}' --import @hypersona/sdk --out src/thing.ts
+     --slug {slug} --version {version} --iri '{shape IRI}' --import @hypersona-org/sdk --out src/thing.ts
    ```
 
 4. **Ask for that shape** in `access.datatypes` (step 5) and open it with `client.shape(...)` (step 6).
@@ -64,27 +64,27 @@ Propose a new package only when no listed shape describes the thing at all, not 
   curl -s -o Todo.schema.json  {base}/shapes/todo/1.2.0/Todo.schema.json
   curl -s -o Todo.context.jsonld {base}/shapes/todo/1.2.0/Todo.context.jsonld
   npx hypersona-typegen --schema Todo.schema.json --context Todo.context.jsonld \
-    --slug todo --version 1.2.0 --iri 'https://hypersona.org/shapehub/todo/1.2.0#Todo' --import @hypersona/sdk --out src/todo.ts
+    --slug todo --version 1.2.0 --iri 'https://hypersona.org/shapehub/todo/1.2.0#Todo' --import @hypersona-org/sdk --out src/todo.ts
   ```
 
 - `src/todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://hypersona.org/shapehub/todo/1.2.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
-- Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona/sdk/todo` is a ready binding for `todo` 1.0.0, which is the same kind; use it when the app needs none of the 1.2.0 fields.
+- Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona-org/sdk/todo` is a ready binding for `todo` 1.0.0, which is the same kind; use it when the app needs none of the 1.2.0 fields.
 
 ## 2. Install
 
 ```shell
-npm install @hypersona/sdk
+npm install @hypersona-org/sdk
 ```
 
 Node 22 or later, or any current browser. The package is ESM with TypeScript types.
 
 | Import | What it gives you |
 | --- | --- |
-| `@hypersona/sdk` | `createClient`, `OAuthSession`, `LwsError`, the LWS client. Needs a bundler in the browser (it depends on `jsonld` and `n3`). |
-| `@hypersona/sdk/oauth` | `OAuthSession` and discovery only, no dependencies. Works from a plain `<script type="module">`. |
-| `@hypersona/sdk/connect` | Defines the `<hypersona-connect>` button element. No dependencies. |
-| `@hypersona/sdk/connect-button.css`, `@hypersona/sdk/assets/connect-glyph-brand.svg`, `.../connect-glyph-surface.svg` | The same button as plain CSS and SVG, for a page with no JavaScript. |
-| `@hypersona/sdk/todo` | A ready binding for the `todo` 1.0.0 shape. |
+| `@hypersona-org/sdk` | `createClient`, `OAuthSession`, `LwsError`, the LWS client. Needs a bundler in the browser (it depends on `jsonld` and `n3`). |
+| `@hypersona-org/sdk/oauth` | `OAuthSession` and discovery only, no dependencies. Works from a plain `<script type="module">`. |
+| `@hypersona-org/sdk/connect` | Defines the `<hypersona-connect>` button element. No dependencies. |
+| `@hypersona-org/sdk/connect-button.css`, `@hypersona-org/sdk/assets/connect-glyph-brand.svg`, `.../connect-glyph-surface.svg` | The same button as plain CSS and SVG, for a page with no JavaScript. |
+| `@hypersona-org/sdk/todo` | A ready binding for the `todo` 1.0.0 shape. |
 | `hypersona-typegen` (bin) | Generates a typed binding for any other shape. |
 
 ## 3. Register the app
@@ -120,8 +120,8 @@ Put one **Connect with Hypersona** button where the person chooses to keep their
 ```
 
 ```js
-import { OAuthSession } from '@hypersona/sdk/oauth'
-import '@hypersona/sdk/connect'
+import { OAuthSession } from '@hypersona-org/sdk/oauth'
+import '@hypersona-org/sdk/connect'
 
 const session = new OAuthSession({
   issuer: BASE,                                  // {base}
@@ -168,7 +168,7 @@ Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (
 ## 6. Read and write a shape
 
 ```js
-import { createClient } from '@hypersona/sdk'
+import { createClient } from '@hypersona-org/sdk'
 import { todoShape } from './todo.js'            // generated in step 1
 
 const client = createClient({ base: BASE, persona: personaId, auth: session })

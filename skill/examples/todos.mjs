@@ -1,8 +1,8 @@
-// Store, list and complete to-dos with @hypersona/sdk from Node.
+// Store, list and complete to-dos with @hypersona-org/sdk from Node.
 // HYPERSONA_BASE is the service, HYPERSONA_PERSONA the persona id, HYPERSONA_TOKEN an access token for that
 // persona's storage. Never print the token.
-import { LwsError, createClient } from '@hypersona/sdk'
-import { todoShape } from '@hypersona/sdk/todo'
+import { LwsError, createClient } from '@hypersona-org/sdk'
+import { todoShape } from '@hypersona-org/sdk/todo'
 
 const client = createClient({
   base: process.env.HYPERSONA_BASE,

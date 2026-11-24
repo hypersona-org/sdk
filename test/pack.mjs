@@ -8,9 +8,10 @@ const [packed] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', 
 const files = new Set(packed.files.map(file => file.path))
 
 assert.equal(pkg.license, 'Apache-2.0')
-// `private` stays true until the publish pull request Laurens merges: npm itself then refuses a publish, even with
-// --ignore-scripts, which would skip the prepublish guard. That pull request flips this line with it.
-assert.equal(pkg.private, true, 'the package stays private until the publish pull request')
+// Publishable since THU-579. Only .github/workflows/npm-publish.yml can publish after the first version, and npm
+// matches `repository` against the repository that runs it, so it names this one exactly.
+assert.equal(pkg.private, undefined, 'the package is publishable')
+assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/thundr-be/hypersona-app.git', directory: 'packages/sdk' })
 for (const required of ['LICENSE', 'README.md', 'CHANGELOG.md', 'package.json', 'skill/SKILL.md', 'skill/examples/connect.html',
   'skill/examples/todos.mjs', 'skill/examples/client.json', 'assets/connect-button.css', 'assets/connect-glyph-brand.svg',
   'assets/connect-glyph-surface.svg', 'dist/index.js', 'dist/index.d.ts', 'dist/oauth.js', 'dist/connect.js', 'dist/connect.d.ts',

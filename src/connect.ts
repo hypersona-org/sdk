@@ -200,8 +200,8 @@ function makeElementClass(): ConnectElementClass {
  * ```html
  * <hypersona-connect></hypersona-connect>
  * <script type="module">
- *   import { OAuthSession } from '@hypersona/sdk'
- *   import '@hypersona/sdk/connect'
+ *   import { OAuthSession } from '@hypersona-org/sdk'
+ *   import '@hypersona-org/sdk/connect'
  *   document.querySelector('hypersona-connect').session = new OAuthSession({ ... })
  * </script>
  * ```

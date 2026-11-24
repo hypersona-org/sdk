@@ -17,7 +17,7 @@ export interface TypegenInput {
   concepts?: unknown
   /**
    * Module the generated file imports `ShapeBinding` from. Default `../shape.js`, which fits a file
-   * inside this package. A file generated into an app names the package, `@hypersona/sdk`.
+   * inside this package. A file generated into an app names the package, `@hypersona-org/sdk`.
    */
   bindingModule?: string
 }

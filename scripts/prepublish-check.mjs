@@ -13,6 +13,6 @@ const changelog = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf
 if (!changelog.includes(`## ${pkg.version}`)) missing.push(`CHANGELOG.md has no "## ${pkg.version}" entry`)
 
 if (missing.length > 0) {
-  console.error(`Not ready to publish @hypersona/sdk ${pkg.version}:\n- ${missing.join('\n- ')}`)
+  console.error(`Not ready to publish ${pkg.name} ${pkg.version}:\n- ${missing.join('\n- ')}`)
   process.exit(1)
 }

@@ -31,7 +31,7 @@ export interface ClientOptions {
 export interface ShapeOptions<T> {
   /** Title of the container that holds this shape's resources. Created when absent. Defaults to the shape name plus `s`. */
   container?: string
-  /** Optional client-side pre-check, for example from `@hypersona/sdk/validate`. Never replaces server validation. */
+  /** Optional client-side pre-check, for example from `@hypersona-org/sdk/validate`. Never replaces server validation. */
   validate?: (document: Record<string, unknown>) => Violation[]
   /**
    * Where to remember what `shape()` found, for example `localStorage`. With it, the next `shape()` for the same

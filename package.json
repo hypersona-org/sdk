@@ -1,10 +1,14 @@
 {
-  "name": "@hypersona/sdk",
+  "name": "@hypersona-org/sdk",
   "version": "0.1.0",
-  "private": true,
   "description": "TypeScript SDK for Hypersona: connect an app to a person's Hypersona store and read and write typed data. Includes the Connect with Hypersona button and an agent skill.",
   "license": "Apache-2.0",
   "homepage": "https://developer.staging.hypersona.org/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/thundr-be/hypersona-app.git",
+    "directory": "packages/sdk"
+  },
   "bugs": {
     "email": "info@thundr.be"
   },

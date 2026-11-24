@@ -55,7 +55,7 @@ describe('skill/SKILL.md', () => {
     })
     expect(run(local)).toBe(0)
     const generated = readFileSync(out, 'utf8')
-    expect(generated).toContain("import type { ShapeBinding } from '@hypersona/sdk'")
+    expect(generated).toContain("import type { ShapeBinding } from '@hypersona-org/sdk'")
     expect(generated).toContain('iri: "https://hypersona.org/shapehub/todo/1.2.0#Todo"')
     expect(generated).toContain('starred?: boolean')
   })
