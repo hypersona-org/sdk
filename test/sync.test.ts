@@ -1192,24 +1192,45 @@ describe('live updates over the event stream (fixture server)', () => {
 
   // A browser opens six connections to a host, and a stream keeps one: a stream per sync left a page's other requests
   // waiting (the scenarios of Docs and Tasks open side by side). One sync of the page holds the stream, as before.
-  it('holds one stream for all the syncs of a page', async () => {
-    // Web Locks as a browser grants them: a lock is held until its callback's promise settles.
+  /** Web Locks as a browser grants them: a lock is held until its callback's promise settles, and waiters queue. */
+  function webLocks() {
     const held = new Set<string>()
+    const waiting = new Map<string, Array<() => void>>()
     const locks = {
       request: async (name: string, ...rest: unknown[]) => {
         const callback = rest.at(-1) as (lock: unknown) => unknown
-        const options = (rest.length > 1 ? rest[0] : {}) as { ifAvailable?: boolean }
-        if (held.has(name)) return options.ifAvailable === true ? callback(null) : new Promise(() => undefined)
+        const options = (rest.length > 1 ? rest[0] : {}) as { ifAvailable?: boolean, signal?: AbortSignal }
+        // A browser answers a request in a later task, never in the call.
+        await new Promise(resolve => setTimeout(resolve, 0))
+        if (held.has(name)) {
+          if (options.ifAvailable === true) return callback(null)
+          await new Promise<void>((granted, refused) => {
+            const queue = waiting.get(name) ?? []
+            waiting.set(name, queue)
+            queue.push(granted)
+            options.signal?.addEventListener('abort', () => {
+              queue.splice(queue.indexOf(granted), 1)
+              refused(new DOMException('withdrawn', 'AbortError'))
+            })
+          })
+        }
         held.add(name)
         try {
           return await callback({ name })
         }
         finally {
-          held.delete(name)
+          const next = waiting.get(name)?.shift()
+          if (next === undefined) held.delete(name)
+          else next()
         }
       },
     }
     Object.defineProperty(navigator, 'locks', { value: locks, configurable: true })
+    return { waiting }
+  }
+
+  it('holds one stream for all the syncs of a page, and hands it over when its holder closes', async () => {
+    const { waiting } = webLocks()
     try {
       const tasks = sync({ leaderElection: undefined, broadcast: true })
       const lists = sync({ leaderElection: undefined, broadcast: true, container: 'Lists' })
@@ -1218,6 +1239,63 @@ describe('live updates over the event stream (fixture server)', () => {
       await new Promise(resolve => setTimeout(resolve, 150))
       expect([tasks.live, lists.live].filter(Boolean)).toHaveLength(1)
       expect(fake.open).toBe(1)
+
+      const [holder, other] = tasks.live ? [tasks, lists] : [lists, tasks]
+      holder.close()
+      await until(() => other.live, 'the other sync to take the stream')
+      other.close()
+      expect(waiting.get('hypersona event stream') ?? []).toHaveLength(0)
+    }
+    finally {
+      delete (navigator as { locks?: unknown }).locks
+    }
+  })
+
+  it('lets the stream lock go when it closes before the lock is granted', async () => {
+    webLocks()
+    try {
+      const early = sync({ leaderElection: undefined, broadcast: true })
+      early.close()
+      await early.ready.catch(() => undefined)
+      const later = sync({ leaderElection: undefined, broadcast: true, container: 'Lists' })
+      await later.ready
+      await until(() => later.live, 'the later sync to take the stream')
+      expect(early.live).toBe(false)
+      later.close()
+    }
+    finally {
+      delete (navigator as { locks?: unknown }).locks
+    }
+  })
+
+  it('streams as before where navigator.locks is null, as in happy-dom', async () => {
+    Object.defineProperty(navigator, 'locks', { value: null, configurable: true })
+    try {
+      const synced = sync({ leaderElection: undefined, broadcast: true })
+      await synced.ready
+      await until(() => synced.live, 'the stream to open')
+      expect(fake.open).toBe(1)
+      synced.close()
+    }
+    finally {
+      delete (navigator as { locks?: unknown }).locks
+    }
+  })
+
+  it('withdraws its place in line for the stream when it closes first', async () => {
+    const { waiting } = webLocks()
+    try {
+      const tasks = sync({ leaderElection: undefined, broadcast: true })
+      const lists = sync({ leaderElection: undefined, broadcast: true, container: 'Lists' })
+      await Promise.all([tasks.ready, lists.ready])
+      await until(() => tasks.live || lists.live, 'a stream to open')
+      const [holder, other] = tasks.live ? [tasks, lists] : [lists, tasks]
+      await until(() => (waiting.get('hypersona event stream') ?? []).length === 1, 'the other sync to wait in line')
+      other.close()
+      expect(waiting.get('hypersona event stream')).toHaveLength(0)
+      holder.close()
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(other.live).toBe(false)
     }
     finally {
       delete (navigator as { locks?: unknown }).locks

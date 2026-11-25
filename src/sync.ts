@@ -405,10 +405,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** Set by the live updates below; leadership can change before they are wired. */
   let leadershipChanged: (leader: boolean) => void = () => undefined
-  // Which sync of the page holds the event stream is elected apart from the outbox, and once for every sync: each
-  // stream keeps a connection open, and a browser opens six to one host, so a stream per sync left the page's other
-  // requests waiting for good. The others check every `refreshEvery`, as before.
-  const streams = options.leaderElection === undefined ? streamLock() : undefined
+  // Which sync holds the event stream is elected apart from the outbox, once for all the syncs of the app's origin, in
+  // every tab: each stream keeps a connection open, and a browser opens six to one host, so a stream per sync left the
+  // page's other requests waiting for good. The others check every `refreshEvery`, as before, until the stream is
+  // theirs. The lock is taken below, once the live updates are wired.
+  const ownStream = options.leaderElection === undefined && webLocks() !== undefined
   const executor: OfflineExecutor = startOfflineExecutor({
     collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
     mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => persist(transaction.mutations as PendingMutation[], idempotencyKey) },
@@ -420,7 +421,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
     onLeadershipChange: (leader) => {
-      if (streams === undefined) leadershipChanged(leader)
+      if (!ownStream) leadershipChanged(leader)
     },
   })
 
@@ -1266,7 +1267,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (stream === undefined && liveTimer === undefined) liveTimer = setTimeout(() => void listen(0), 0)
   }
   if (live) liveTimer = setTimeout(() => void listen(0), 0)
-  void streams?.held.then(leader => leadershipChanged(leader))
+  const streams = ownStream ? streamLock(leader => leadershipChanged(leader)) : undefined
   const onVisible = () => {
     if (visible()) void refresh().catch(() => undefined)
   }
@@ -1390,27 +1391,48 @@ function withLeader(election: LeaderElection | undefined): { leaderElection?: Le
   return election === undefined ? {} : { leaderElection: election }
 }
 
+/** The page's Web Locks, if it has them. Some environments, happy-dom among them, define `navigator.locks` as null. */
+function webLocks(): LockManager | undefined {
+  return typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { locks?: LockManager | null }).locks ?? undefined
+}
+
 /**
- * Takes the page's stream lock if no other sync holds it, and keeps it until released. Without Web Locks there is none,
- * and the outbox's leader holds the stream, as TanStack elects it.
+ * Takes the stream lock and keeps it until released. `changed(false)` comes at once when another sync holds it, and
+ * `changed(true)` when this one does, then or once the holder lets go: so the stream is handed over when the sync or
+ * tab that held it closes. Without Web Locks there is none, and the outbox's leader holds the stream, as TanStack
+ * elects it.
  */
-function streamLock(): { held: Promise<boolean>, release: () => void } | undefined {
-  const locks = typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { locks?: LockManager }).locks
+function streamLock(changed: (leader: boolean) => void): { release: () => void } | undefined {
+  const locks = webLocks()
   if (locks === undefined) return undefined
+  const stop = new AbortController()
   let release: () => void = () => undefined
-  const held = new Promise<boolean>((answer) => {
-    locks.request(STREAMS, { ifAvailable: true }, (lock) => {
-      answer(lock !== null)
-      return lock === null ? undefined : new Promise<void>((resolve) => { release = resolve })
-    }).catch(() => answer(false))
-  })
-  return { held, release: () => release() }
+  const hold = () => {
+    // A sync that closed before the lock came takes it only to let it go, or the lock would stay held for good.
+    if (stop.signal.aborted) return undefined
+    changed(true)
+    return new Promise<void>((resolve) => { release = resolve })
+  }
+  locks.request(STREAMS, { ifAvailable: true }, (lock) => {
+    if (lock !== null) return hold()
+    changed(false)
+    if (stop.signal.aborted) return undefined
+    // Waits in line for the lock; the request is withdrawn when this sync closes first.
+    locks.request(STREAMS, { signal: stop.signal }, () => hold()).catch(() => undefined)
+    return undefined
+  }).catch(() => changed(false))
+  return {
+    release: () => {
+      stop.abort()
+      release()
+    },
+  }
 }
 
 /** Elects a leading tab for this sync alone, under a lock or channel named after it. */
 function defaultLeader(scope: string): LeaderElection | undefined {
   const name = `hypersona-leader ${scope}`
-  if (WebLocksLeader.isSupported()) return new WebLocksLeader(name)
+  if (webLocks() !== undefined && WebLocksLeader.isSupported()) return new WebLocksLeader(name)
   if (BroadcastChannelLeader.isSupported()) return new BroadcastChannelLeader(name)
   return undefined
 }
