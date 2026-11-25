@@ -5,7 +5,7 @@ import type { ShapeBinding } from '../src/shape.js'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
 import { compileValidator } from '../src/validate.js'
-import { BASE, FakeHypersona, PERSONA } from './fake-hypersona.js'
+import { BASE, CONTEXT, FakeHypersona, PERSONA } from './fake-hypersona.js'
 import { readFileSync } from 'node:fs'
 
 // Every test here runs against test/fake-hypersona.ts: a fixture with no authentication,
@@ -145,6 +145,35 @@ describe('typed Todo collection (fixture server)', () => {
   it('names a missing shape version instead of guessing', async () => {
     const newer = { ...todoShape, package: { slug: 'todo', version: '9.9.9' } }
     await expect(createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(newer)).rejects.toThrow(/todo 9\.9\.9/)
+  })
+
+  it('finds a developer\'s own version that waits for review by its address, though the catalog does not list it yet', async () => {
+    const own = { ...todoShape, iri: `${BASE}/shapes/ada/todo/2.0.0#Todo`, package: { slug: 'todo', version: '2.0.0' } }
+    const context = `${BASE}/shapes/ada/todo/2.0.0/Todo.context.jsonld`
+    const asked: string[] = []
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      asked.push(String(input))
+      return fake.fetch(String(input) === context ? CONTEXT : input, init)
+    }
+    await createClient({ base: BASE, persona: PERSONA, fetch }).shape(own, { container: 'Own' })
+    expect(asked).toContain(context)
+    // A path that climbs out of the version is not taken for one.
+    const climbing = { ...todoShape, iri: `${BASE}/shapes/ada/../2.0.0#Todo`, package: { slug: 'todo', version: '2.0.0' } }
+    await expect(createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(climbing)).rejects.toThrow(/todo 2\.0\.0/)
+  })
+
+  it('takes the listed shape with the binding\'s IRI when two developers share a package name', async () => {
+    const listing = { packages: [
+      { slug: 'todo', version: '1.0.0', shapes: [{ iri: `${BASE}/shapes/bob/todo/1.0.0#Todo`, name: 'Todo', context: `${BASE}/shapes/bob/todo/1.0.0/Todo.context.jsonld` }] },
+      { slug: 'todo', version: '1.0.0', shapes: [{ iri: todoShape.iri, name: 'Todo', context: CONTEXT }] },
+    ] }
+    const asked: string[] = []
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      asked.push(String(input))
+      return String(input) === `${BASE}/shapes` ? new Response(JSON.stringify(listing), { headers: { 'Content-Type': 'application/json' } }) : fake.fetch(input, init)
+    }
+    await createClient({ base: BASE, persona: PERSONA, fetch }).shape(todoShape, { container: 'Mine' })
+    expect(asked.some(url => url.includes('/bob/'))).toBe(false)
   })
 })
 

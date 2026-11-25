@@ -203,16 +203,21 @@ export function createClient(options: ClientOptions): Client {
       }
       // The catalog and the storage description do not depend on each other: ask for both at once.
       const [listing, storage] = await Promise.all([json(`${base}/shapes`) as Promise<Listing>, lws.storage(base, persona)])
-      const published = listing.packages
+      const listed = listing.packages
         .filter(pkg => pkg.slug === binding.package.slug && pkg.version === binding.package.version)
         .flatMap(pkg => pkg.shapes)
-        .find(shape => shape.name === binding.name)
-      if (!published) {
+        .filter(shape => shape.name === binding.name)
+      // The shape IRI names the developer too, so it settles two developers' packages that share a slug. A version
+      // not listed yet, because it waits for review, is found by its own address.
+      const context = listed.find(shape => shape.iri === binding.iri)?.context
+        ?? ownContext(base, binding.iri, binding.name)
+        ?? listed[0]?.context
+      if (context === undefined) {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
       const container = shapeOptions.anywhere ? storage.root : await findOrCreateContainer(lws, storage.root, title, loadContext)
       const found: Found = {
-        context: published.context,
+        context,
         container,
         root: storage.root,
         ...(storage.search === undefined ? {} : { search: storage.search }),
@@ -227,6 +232,19 @@ export function createClient(options: ClientOptions): Client {
       return wire(found)
     },
   }
+}
+
+/**
+ * The context of a shape published on this server under a developer's name, from its IRI: the version at
+ * `{base}/shapes/{developer}/{package}/{version}` serves `{Name}.context.jsonld` beside it, reviewed or not. The catalog
+ * lists reviewed versions only, so a developer testing their own package before review finds it this way.
+ */
+function ownContext(base: string, iri: string, name: string): string | undefined {
+  const hash = iri.indexOf('#')
+  if (hash < 0 || iri.slice(hash + 1) !== name) return undefined
+  const version = iri.slice(0, hash)
+  const path = version.startsWith(`${base}/shapes/`) ? version.slice(`${base}/shapes/`.length).split('/') : []
+  return path.length === 3 && path.every(part => /^[A-Za-z0-9._-]+$/u.test(part) && !/^\.+$/u.test(part)) ? `${version}/${name}.context.jsonld` : undefined
 }
 
 /** What `shape()` looks up, and all that `remember` keeps: addresses, no data. */
