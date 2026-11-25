@@ -56,6 +56,13 @@ export interface Remembered {
   removeItem(key: string): void
 }
 
+/**
+ * What a document says about its node beyond the shape: properties the shape does not name and types besides its class,
+ * as expanded JSON-LD (full IRIs as keys, `@type` for the other types). Another app or agent may have stored them. The
+ * SDK keeps them as read and writes them back on `update`, so changing a document never drops what it does not know.
+ */
+export type Rest = Record<string, unknown[]>
+
 export interface Entity<T> {
   /** IRI of the stored resource. */
   resource: string
@@ -63,6 +70,8 @@ export interface Entity<T> {
   id: string
   etag: string
   data: T
+  /** What the document holds outside the shape, written back on `update`. Absent when it holds nothing else. */
+  rest?: Rest
   /** The document exactly as the server returned it. */
   raw: { text: string, mediaType: string }
 }
@@ -108,7 +117,8 @@ export interface Collection<T> {
    * Stores a new document. `id` is the document's `@id` (a new `urn:uuid:` by default). With `idempotencyKey`, sending
    * the same create again after a lost answer gives the resource the first one stored, not a second one.
    */
-  create(data: T, options?: { id?: string } & CreateOptions): Promise<Entity<T>>
+  create(data: T, options?: { id?: string, rest?: Rest } & CreateOptions): Promise<Entity<T>>
+  /** Replaces the document with `data`, keeping the entity's `rest`: what it holds outside the shape stays. */
   update(entity: Entity<T>, data: T): Promise<Entity<T>>
   remove(entity: Entity<T>): Promise<void>
   /** The resource's metadata document, as stored. */
@@ -308,9 +318,13 @@ function recall(memory: Remembered | undefined, key: string, base: string): Foun
 }
 
 function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Collection<T> {
-  const document = (data: T, id: string): Record<string, unknown> => {
+  const document = (data: T, id: string, rest: Rest | undefined): Record<string, unknown> => {
     const fields = data as Record<string, unknown>
-    const body: Record<string, unknown> = { '@context': wiring.context, '@id': id, '@type': binding.name }
+    const types = rest?.['@type'] ?? []
+    const body: Record<string, unknown> = { '@context': wiring.context, '@id': id, '@type': types.length === 0 ? binding.name : [binding.name, ...types] }
+    for (const [iri, values] of Object.entries(rest ?? {})) {
+      if (iri !== '@type') body[iri] = values
+    }
     for (const [name, property] of Object.entries(binding.properties)) {
       if (fields[name] !== undefined) {
         body[name] = property.kind === 'node' ? nodesOf(property, fields[name]) : fields[name]
@@ -319,8 +333,8 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     return body
   }
 
-  const write = (data: T, id: string): { text: string } => {
-    const body = document(data, id)
+  const write = (data: T, id: string, rest?: Rest): { text: string } => {
+    const body = document(data, id, rest)
     const violations = [...tooShort(binding, body), ...(wiring.validate?.(body) ?? [])]
     if (violations.length > 0) {
       throw new ClientViolationError(violations)
@@ -335,7 +349,12 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
       throw new ShapeMismatchError('not-this-shape', `${resource} holds no ${binding.targetClass} node`)
     }
     const data = readNode(triples, node, binding.properties, resource)
-    return { resource, id: node.value, etag: fetched.etag, data: data as T, raw: { text: fetched.text, mediaType: fetched.mediaType } }
+    const rest = restOf(triples, node, binding)
+    return {
+      resource, id: node.value, etag: fetched.etag, data: data as T,
+      ...(rest === undefined ? {} : { rest }),
+      raw: { text: fetched.text, mediaType: fetched.mediaType },
+    }
   }
 
   const read = async (resource: string) => parse(resource, await lws.read(resource))
@@ -373,15 +392,15 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     },
     async create(data, createOptions = {}) {
       const id = createOptions.id ?? `urn:uuid:${crypto.randomUUID()}`
-      const { text } = write(data, id)
+      const { text } = write(data, id, createOptions.rest)
       const created = await lws.create(wiring.container, text, JSON_LD, [binding.iri],
         createOptions.idempotencyKey === undefined ? {} : { idempotencyKey: createOptions.idempotencyKey })
-      return { resource: created.iri, id, etag: created.etag, data, raw: { text, mediaType: JSON_LD } }
+      return { resource: created.iri, id, etag: created.etag, data, ...kept(createOptions.rest), raw: { text, mediaType: JSON_LD } }
     },
     async update(entity, data) {
-      const { text } = write(data, entity.id)
+      const { text } = write(data, entity.id, entity.rest)
       const etag = await lws.replace(entity.resource, text, JSON_LD, entity.etag, [binding.iri])
-      return { resource: entity.resource, id: entity.id, etag, data, raw: { text, mediaType: JSON_LD } }
+      return { resource: entity.resource, id: entity.id, etag, data, ...kept(entity.rest), raw: { text, mediaType: JSON_LD } }
     },
     async remove(entity) {
       await lws.remove(entity.resource, entity.etag)
@@ -454,6 +473,51 @@ function readNode(triples: Triple[], node: Term, properties: Readonly<Record<str
     data[name] = property.many ? decoded : decoded[0]
   }
   return data
+}
+
+function kept(rest: Rest | undefined): { rest?: Rest } {
+  return rest === undefined || Object.keys(rest).length === 0 ? {} : { rest }
+}
+
+/**
+ * What `node` says beyond the shape, as expanded JSON-LD: the properties the shape does not name, and its types other
+ * than the shape's class. A blank node it points to is kept with everything it says, so nested data survives as well.
+ */
+function restOf<T>(triples: Triple[], node: Term, binding: ShapeBinding<T>): Rest | undefined {
+  const named = new Set(Object.values(binding.properties).map(property => property.iri))
+  const about = (subject: Term) => triples.filter(t => t.subject.kind === subject.kind && t.subject.value === subject.value)
+  const value = (object: Term, seen: Set<string>): unknown => {
+    switch (object.kind) {
+      case 'iri':
+        return { '@id': object.value }
+      case 'literal':
+        if (object.language !== undefined) return { '@value': object.value, '@language': object.language }
+        return object.datatype === `${XSD}string` ? { '@value': object.value } : { '@value': object.value, '@type': object.datatype }
+      case 'blank':
+        // A blank node that points back to one it is inside cannot be embedded; it is left out rather than looped on.
+        return seen.has(object.value) ? {} : described(object, new Set([...seen, object.value]), false)
+    }
+  }
+  const described = (subject: Term, seen: Set<string>, top: boolean): Rest => {
+    const out: Rest = {}
+    for (const t of about(subject)) {
+      if (top && named.has(t.predicate)) continue
+      if (t.predicate === RDF_TYPE && t.object.kind === 'iri') {
+        if (!(top && t.object.value === binding.targetClass)) {
+          const types = out['@type'] ?? []
+          types.push(t.object.value)
+          out['@type'] = types
+        }
+        continue
+      }
+      const values = out[t.predicate] ?? []
+      values.push(value(t.object, seen))
+      out[t.predicate] = values
+    }
+    return out
+  }
+  const rest = described(node, new Set(node.kind === 'blank' ? [node.value] : []), true)
+  return Object.keys(rest).length === 0 ? undefined : rest
 }
 
 /** The `minLength` a binding carries is checked here, so the constraint is not lost between the shape and the write. */

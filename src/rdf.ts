@@ -5,7 +5,7 @@ import { Parser } from 'n3'
 export type Term =
   | { kind: 'iri', value: string }
   | { kind: 'blank', value: string }
-  | { kind: 'literal', value: string, datatype: string }
+  | { kind: 'literal', value: string, datatype: string, language?: string }
 
 export interface Triple {
   subject: Term
@@ -47,6 +47,7 @@ interface RdfjsTerm {
   termType: string
   value: string
   datatype?: { value: string }
+  language?: string
 }
 
 interface RdfjsQuad {
@@ -66,7 +67,12 @@ function term(t: RdfjsTerm): Term {
     case 'BlankNode':
       return { kind: 'blank', value: t.value }
     default:
-      return { kind: 'literal', value: t.value, datatype: t.datatype?.value ?? 'http://www.w3.org/2001/XMLSchema#string' }
+      return {
+        kind: 'literal',
+        value: t.value,
+        datatype: t.datatype?.value ?? 'http://www.w3.org/2001/XMLSchema#string',
+        ...(t.language ? { language: t.language } : {}),
+      }
   }
 }
 

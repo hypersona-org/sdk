@@ -1,5 +1,5 @@
 export { ClientViolationError, createClient, findOrCreateContainer, inParallel } from './client.js'
-export type { Client, ClientOptions, Collection, Contents, Entity, Remembered, ShapeOptions, TitledContainer } from './client.js'
+export type { Client, ClientOptions, Collection, Contents, Entity, Remembered, Rest, ShapeOptions, TitledContainer } from './client.js'
 export { Lws, LwsError, links } from './lws.js'
 export type { CreateOptions, DenialCode, Fetched, ListenOptions, ListingPage, Member, Problem, ServerViolation, Storage, StorageNotification, Subscription } from './lws.js'
 export { fileCollection } from './files.js'

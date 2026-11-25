@@ -555,6 +555,69 @@ describe('offline-first sync (fixture server)', () => {
     expect(stored()).toHaveLength(1)
   })
 
+  // THU-481: a to-do another app stored with a property this shape does not name keeps it when it is ticked, renamed
+  // or moved, also when the other app changes it again while this device's change is on its way.
+  describe('what a document holds outside the shape', () => {
+    const MOOD = 'https://example.org/vocab#mood'
+    const elsewhere = (body: string, mood: string) => JSON.stringify({ ...JSON.parse(body) as Record<string, unknown>, [MOOD]: [{ '@value': mood }] })
+    const moodOf = (resource: string) => (JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>)[MOOD]
+
+    it('keeps it when a row is ticked and renamed', async () => {
+      const synced = sync()
+      await synced.ready
+      const row = synced.insert(milk)
+      await synced.flush()
+      const resource = synced.rows.get(row.key)!.resource!
+      fake.update(resource, elsewhere(fake.resources.get(resource)!.body, 'calm'))
+      await synced.refresh()
+
+      synced.update(row.key, { actionStatus: 'CompletedActionStatus' })
+      synced.update(row.key, { name: 'Buy oat milk' })
+      await synced.flush()
+
+      expect(synced.status(row.key)).toBe('synced')
+      expect(moodOf(resource)).toEqual([{ '@value': 'calm' }])
+      expect(JSON.parse(fake.resources.get(resource)!.body)).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
+    })
+
+    it('keeps what the other app stored since, in the merge after a refused If-Match', async () => {
+      const synced = sync()
+      await synced.ready
+      const row = synced.insert(milk)
+      await synced.flush()
+      const resource = synced.rows.get(row.key)!.resource!
+      // Not read by this device: its update is refused with 412, and the merge reads it.
+      fake.update(resource, elsewhere(fake.resources.get(resource)!.body, 'busy'))
+
+      synced.update(row.key, { name: 'Buy oat milk' })
+      await synced.flush()
+
+      expect(synced.status(row.key)).toBe('synced')
+      expect(moodOf(resource)).toEqual([{ '@value': 'busy' }])
+      expect(synced.rows.get(row.key)?.data.name).toBe('Buy oat milk')
+    })
+
+    it('keeps it in the copy when a row is moved with insert({ from })', async () => {
+      const synced = sync()
+      await synced.ready
+      const row = synced.insert(milk)
+      await synced.flush()
+      const resource = synced.rows.get(row.key)!.resource!
+      fake.update(resource, elsewhere(fake.resources.get(resource)!.body, 'calm'))
+      await synced.refresh()
+
+      let copy = ''
+      synced.batch(() => {
+        copy = synced.insert(synced.rows.get(row.key)!.data, { from: row.key }).key
+        synced.remove(row.key)
+      })
+      await synced.flush()
+
+      expect(fake.resources.has(resource)).toBe(false)
+      expect(moodOf(synced.rows.get(copy)!.resource!)).toEqual([{ '@value': 'calm' }])
+    })
+  })
+
   it('merges a change made elsewhere to another property without asking', async () => {
     const synced = sync()
     await synced.ready

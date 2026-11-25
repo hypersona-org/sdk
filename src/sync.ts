@@ -11,7 +11,7 @@ import { createCollection } from '@tanstack/db'
 import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
 import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
 import type { LeaderElection, OfflineExecutor, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
-import type { Client, Collection, Entity, Remembered, TitledContainer } from './client.js'
+import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
 import { ClientViolationError, inParallel } from './client.js'
 import { LwsError } from './lws.js'
 import type { Member, StorageNotification, Subscription } from './lws.js'
@@ -42,6 +42,8 @@ export interface Row<T> {
   /** Set on a row the type search found outside the home container and its folders, such as one another app made. */
   elsewhere?: true
   data: T
+  /** What the stored document holds outside the shape. The SDK writes it back with every change. */
+  rest?: Rest
 }
 
 /** A titled container inside the home container, such as a list in a to-do app. */
@@ -165,8 +167,11 @@ export interface Synced<T> {
   readonly fresh: boolean
   /** True while a live stream is open, so changes made elsewhere show within a moment. */
   readonly live: boolean
-  /** Adds a row and returns it at once. The server gets it in the background. */
-  insert(data: T, options?: { folder?: string }): Row<T>
+  /**
+   * Adds a row and returns it at once. The server gets it in the background. With `from`, the key of a stored row, the
+   * new row is a copy of it: it also gets what that row's document holds outside the shape, as a move needs.
+   */
+  insert(data: T, options?: { folder?: string, from?: string }): Row<T>
   /** Changes a row at once. A value of `undefined` takes the property out. */
   update(key: string, patch: Partial<Record<keyof T & string, unknown>>): void
   /** Deletes a row at once. */
@@ -212,6 +217,7 @@ interface Stored<T> {
   folder?: string
   elsewhere?: true
   data: T
+  rest?: Rest
 }
 
 /** A subscription as the device keeps it, with the home container it was made for. */
@@ -431,6 +437,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ...(entry.folder === undefined ? {} : { folder: entry.folder }),
     ...(entry.elsewhere ? { elsewhere: true as const } : {}),
     data: toKeys(entry.data),
+    ...(entry.rest === undefined ? {} : { rest: entry.rest }),
   })
 
   /** Reference values as the app sees them: the key of the row a stored address names. */
@@ -645,7 +652,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         throw error
       }
       if (entity === 'unchanged') return { ...known!, modified: stamp, folder, ...elsewhere }
-      return { key: known?.key ?? entity.id, resource, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data }
+      return { key: known?.key ?? entity.id, resource, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data, rest: entity.rest }
     })
     if (writes !== writesDone || running > 0) {
       // A write landed while this read ran, so the read may predate it. The next read shows what is stored.
@@ -795,8 +802,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     try {
       if (mutation.type === 'insert') {
         const row = mutation.modified
-        const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T, { id: key, idempotencyKey })
-        keep({ key, resource: entity.resource, etag: entity.etag, modified: '', folder: row.folder, data: entity.data })
+        const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
+          { id: key, idempotencyKey, ...(row.rest === undefined ? {} : { rest: row.rest }) })
+        keep({ key, resource: entity.resource, etag: entity.etag, modified: '', folder: row.folder, data: entity.data, rest: entity.rest })
         setStatus([key], 'synced')
         return
       }
@@ -884,7 +892,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         if (error instanceof LwsError && error.status === 412) {
           // Someone stored it first. Read what is there and merge again.
           const now = await home.read(latest.resource)
-          const next = { ...latest, etag: now.etag, modified: '', data: now.data }
+          const next = { ...latest, etag: now.etag, modified: '', data: now.data, rest: now.rest }
           keep(next)
           return attempt(next, left - 1)
         }
@@ -919,7 +927,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (error instanceof LwsError && error.status === 412) {
         // Changed elsewhere after this device saw it: the stored version stays and the person decides.
         const now = await home.read(latest.resource)
-        keep({ ...latest, etag: now.etag, modified: '', data: now.data })
+        keep({ ...latest, etag: now.etag, modified: '', data: now.data, rest: now.rest })
         conflicts.set(key, { key, kind: 'delete', mine: {} })
         setStatus([key], 'conflict')
         return
@@ -938,7 +946,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
-  const entityOf = (entry: Stored<T>): Entity<T> => ({ resource: entry.resource, id: entry.key, etag: entry.etag, data: entry.data, raw: { text: '', mediaType: '' } })
+  const entityOf = (entry: Stored<T>): Entity<T> => ({
+    resource: entry.resource, id: entry.key, etag: entry.etag, data: entry.data,
+    ...(entry.rest === undefined ? {} : { rest: entry.rest }),
+    raw: { text: '', mediaType: '' },
+  })
 
   /** The keys of a `batch` under way: its writes join its one transaction. */
   let batched: string[] | undefined
@@ -1018,9 +1030,15 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const addFolderAgain = (folder: Folder) => transact([folder.key], () => folders.insert(folder))
   const updateAgain = (key: string, patch: Partial<Record<keyof T & string, unknown>>) => update(key, patch)
 
-  const insert = (data: T, insertOptions: { folder?: string } = {}): Row<T> => {
+  const insert = (data: T, insertOptions: { folder?: string, from?: string } = {}): Row<T> => {
     if (options.anywhere) throw new Error(`This sync reads ${binding.name} wherever it is and has no home to add to`)
-    const row: Row<T> = { key: `urn:uuid:${crypto.randomUUID()}`, ...(insertOptions.folder === undefined ? {} : { folder: insertOptions.folder }), data }
+    const rest = insertOptions.from === undefined ? undefined : stored.get(insertOptions.from)?.rest
+    const row: Row<T> = {
+      key: `urn:uuid:${crypto.randomUUID()}`,
+      ...(insertOptions.folder === undefined ? {} : { folder: insertOptions.folder }),
+      data,
+      ...(rest === undefined ? {} : { rest }),
+    }
     insertAgain(row)
     return row
   }
@@ -1099,7 +1117,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       try {
         const entity = await home.readIfChanged(resource, known.etag)
         // The listing's stamp is unknown here; the next whole read fills it in with a conditional read.
-        return [resource, entity === 'unchanged' ? undefined : { ...known, etag: entity.etag, modified: '', data: entity.data }]
+        return [resource, entity === 'unchanged' ? undefined : { ...known, etag: entity.etag, modified: '', data: entity.data, rest: entity.rest }]
       }
       catch (error) {
         if (error instanceof ShapeMismatchError || (error instanceof LwsError && error.status === 404)) return [resource, 'gone']

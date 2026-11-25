@@ -116,6 +116,49 @@ describe('typed Todo collection (fixture server)', () => {
     expect(metadata.iri).toBe(`${created.resource}/meta`)
   })
 
+  // THU-481: another app stored more than this shape names. A change made with the SDK keeps all of it.
+  describe('what a document holds outside the shape', () => {
+    const EX = 'https://example.org/vocab#'
+    const outside = {
+      [`${EX}mood`]: [{ '@value': 'calm', '@language': 'en' }],
+      [`${EX}weight`]: [{ '@value': '2', '@type': 'http://www.w3.org/2001/XMLSchema#integer' }],
+      [`${EX}room`]: [{ '@id': 'https://example.org/rooms/kitchen' }],
+      [`${EX}place`]: [{ [`${EX}label`]: [{ '@value': 'Windowsill' }] }],
+    }
+    const storedElsewhere = async () => {
+      const created = await todos.create(open)
+      const body = { ...JSON.parse(created.raw.text) as Record<string, unknown>, '@type': ['Todo', `${EX}Chore`], ...outside }
+      fake.update(created.resource, JSON.stringify(body))
+      return todos.read(created.resource)
+    }
+
+    it('reads it into rest and leaves data as the shape says', async () => {
+      const read = await storedElsewhere()
+      expect(read.data).toEqual(open)
+      expect(read.rest).toEqual({ '@type': [`${EX}Chore`], ...outside })
+    })
+
+    it('writes it back on update', async () => {
+      const read = await storedElsewhere()
+      const updated = await todos.update(read, { ...read.data, name: 'Water the cactus', actionStatus: 'CompletedActionStatus' })
+      expect(updated.rest).toEqual(read.rest)
+      const again = await todos.read(read.resource)
+      expect(again.data).toMatchObject({ name: 'Water the cactus', actionStatus: 'CompletedActionStatus' })
+      expect(again.rest).toEqual({ '@type': [`${EX}Chore`], ...outside })
+    })
+
+    it('writes it into a copy made with rest', async () => {
+      const read = await storedElsewhere()
+      const copy = await todos.create(read.data, read.rest === undefined ? {} : { rest: read.rest })
+      expect((await todos.read(copy.resource)).rest).toEqual(read.rest)
+    })
+
+    it('has no rest for a document that holds only the shape', async () => {
+      const created = await todos.create(open)
+      expect((await todos.read(created.resource)).rest).toBeUndefined()
+    })
+  })
+
   it('maps a status outside the enumeration to a named failure', async () => {
     const created = await todos.create(open)
     fake.update(created.resource, JSON.stringify({ ...JSON.parse(created.raw.text), actionStatus: 'ActiveActionStatus' }))
