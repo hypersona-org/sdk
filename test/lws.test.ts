@@ -219,6 +219,39 @@ describe('notifications', () => {
     expect(JSON.parse(requests[0]!.body as string)).toEqual({ type: 'EventStreamSubscription', topic: ['http://s.example/r/1'] })
   })
 
+  it('names the notification service for webhooks when it offers them', async () => {
+    const lws = new Lws(responding({ service: [
+      { type: 'StorageRoot', serviceEndpoint: 'http://storage.example/root' },
+      { type: 'NotificationService', serviceEndpoint: 'http://storage.example/n', subscriptionType: 'WebhookSubscription' },
+    ] }))
+    await expect(lws.storage('http://storage.example', 'ada')).resolves.toMatchObject({ webhooks: 'http://storage.example/n' })
+  })
+
+  it('subscribes a webhook inbox, lists only webhook subscriptions, and removes one', async () => {
+    const requests: { url: string, init: RequestInit }[] = []
+    const lws = new Lws(async (input, init = {}) => {
+      const url = String(input)
+      requests.push({ url, init })
+      const answer = (body: unknown, status = 200) => new Response(JSON.stringify(body), { status, headers: { 'Content-Type': 'application/ld+json; profile="https://www.w3.org/ns/lws/v1"', 'Location': 'http://s.example/n/2' } })
+      if (init.method === 'POST') return answer({ type: 'WebhookSubscription', subscription: 'http://s.example/n/2', topic: ['http://s.example/r/1'], inbox: 'https://app.example/hooks', expires: '2026-11-25T07:00:00Z' }, 201)
+      if (init.method === 'DELETE') return new Response(null, { status: 204 })
+      if (url === 'http://s.example/n') return answer({ items: [{ id: 'http://s.example/n/1', type: 'EventStreamSubscription' }, { id: 'http://s.example/n/2', type: 'WebhookSubscription' }, { id: 'http://s.example/n/3', type: 'WebhookSubscription' }] })
+      if (url === 'http://s.example/n/2') return answer({ type: 'WebhookSubscription', topic: ['http://s.example/r/1'], inbox: 'https://app.example/hooks', expires: '2026-11-25T07:00:00Z' })
+      // Removed while the list was read.
+      return new Response(null, { status: 404 })
+    })
+    const made = await lws.subscribeWebhook('http://s.example/n', ['http://s.example/r/1'], 'https://app.example/hooks')
+    expect(made).toEqual({ url: 'http://s.example/n/2', topic: ['http://s.example/r/1'], inbox: 'https://app.example/hooks', expires: '2026-11-25T07:00:00Z' })
+    expect(JSON.parse(requests[0]!.init.body as string)).toEqual({ type: 'WebhookSubscription', topic: ['http://s.example/r/1'], inbox: 'https://app.example/hooks' })
+    expect(new Headers(requests[0]!.init.headers).get('Content-Type')).toBe('application/ld+json; profile="https://www.w3.org/ns/lws/v1"')
+
+    await expect(lws.webhooks('http://s.example/n')).resolves.toEqual([made])
+    expect(requests.some(({ url }) => url === 'http://s.example/n/1')).toBe(false)
+
+    await lws.unsubscribe(made.url)
+    expect(requests.at(-1)).toMatchObject({ url: 'http://s.example/n/2', init: { method: 'DELETE' } })
+  })
+
   it('treats a subscription already gone as removed', async () => {
     const lws = new Lws(async () => new Response(null, { status: 404 }))
     await expect(lws.unsubscribe('http://s.example/n/1')).resolves.toBeUndefined()

@@ -90,7 +90,8 @@ export class FakeHypersona {
   subscriptionLifetime = 24 * 60 * 60_000
   /** Subscriptions the app may hold, as the server's limit: one more is refused with 422. */
   maxSubscriptions = Number.POSITIVE_INFINITY
-  private subscriptionsMade = 0
+  /** How many subscriptions were made. */
+  subscriptionsMade = 0
   private readonly streams = new Map<ReadableStreamDefaultController<Uint8Array>, string>()
   private activities = 0
 

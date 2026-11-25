@@ -81,13 +81,34 @@ export interface Storage {
   search?: string
   /** The notification service, when it offers `EventStreamSubscription`. */
   notifications?: string
+  /** The notification service, when it offers `WebhookSubscription`. */
+  webhooks?: string
 }
 
-/** An `EventStreamSubscription`: its address, the topics it covers, and when the server removes it. */
+/** A subscription: its address, the topics it covers, and when the server removes it. */
 export interface Subscription {
   url: string
   topic: string[]
   expires?: string
+}
+
+/** A `WebhookSubscription`: a subscription whose notifications Hypersona posts, signed, to `inbox`. */
+export interface WebhookSubscription extends Subscription {
+  inbox: string
+}
+
+export interface FollowOptions {
+  /** Ends following: the stream closes, and the subscription `follow` made is removed. */
+  signal?: AbortSignal
+  /**
+   * Called each time a stream opens, the first time and after every reconnect. Nothing missed while no stream was
+   * open is sent again, so read what you show again here.
+   */
+  onOpen?: () => void
+  /** The first wait before opening the stream again after it failed, in milliseconds. Default 1 second. */
+  retry?: number
+  /** The longest wait between attempts, in milliseconds. Default 60 seconds. */
+  retryMax?: number
 }
 
 /** One event of a stream: an LWS notification. */
@@ -110,6 +131,20 @@ export interface ListenOptions {
 }
 
 const EVENT_STREAM = 'EventStreamSubscription'
+const WEBHOOK = 'WebhookSubscription'
+
+/** Waits `ms`, or less when `signal` aborts first. */
+function pause(ms: number, signal?: AbortSignal): Promise<void> {
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer)
+      signal?.removeEventListener('abort', done)
+      resolve()
+    }
+    const timer = setTimeout(done, ms)
+    signal?.addEventListener('abort', done)
+  })
+}
 
 export interface Fetched {
   text: string
@@ -157,7 +192,14 @@ export class Lws {
     const notifying = service('NotificationService')
     const streams = types(notifying?.subscriptionType).some(type => type === EVENT_STREAM || type.endsWith(`#${EVENT_STREAM}`))
     const notifications = streams ? serviceEndpoint(notifying) : undefined
-    return { root, search: serviceEndpoint(service('TypeSearchService')), ...(notifications ? { notifications } : {}) }
+    const hooks = types(notifying?.subscriptionType).some(type => type === WEBHOOK || type.endsWith(`#${WEBHOOK}`))
+    const webhooks = hooks ? serviceEndpoint(notifying) : undefined
+    return {
+      root,
+      search: serviceEndpoint(service('TypeSearchService')),
+      ...(notifications ? { notifications } : {}),
+      ...(webhooks ? { webhooks } : {}),
+    }
   }
 
   /** Subscribes to what happens in `topic`: containers cover everything below them. Read the events with `listen`. */
@@ -178,19 +220,44 @@ export class Lws {
    * ends. A subscription removed while this reads is left out.
    */
   async subscriptions(endpoint: string): Promise<Subscription[]> {
+    return (await this.held(endpoint, EVENT_STREAM)).map(({ url, topic, expires }) => ({ url, topic, ...(expires ? { expires } : {}) }))
+  }
+
+  /**
+   * Asks Hypersona to post what happens in `topic` to `inbox`, an `https` address on a public host. Each delivery is
+   * signed (RFC 9421, label `lws`) with the key in the storage description: verify it before trusting the body.
+   */
+  async subscribeWebhook(endpoint: string, topic: string[], inbox: string, options: { expires?: string } = {}): Promise<WebhookSubscription> {
+    const response = await this.request(endpoint, {
+      method: 'POST',
+      headers: { 'Accept': ACCEPT_LWS, 'Content-Type': LWS_JSON },
+      body: JSON.stringify({ type: WEBHOOK, topic, inbox, ...(options.expires === undefined ? {} : { expires: options.expires }) }),
+    })
+    const body = await response.json().catch(() => ({})) as { subscription?: unknown, topic?: unknown, expires?: unknown, inbox?: unknown }
+    const expires = text(body.expires)
+    return { url: text(body.subscription) ?? location(response), topic: types(body.topic ?? topic), inbox: text(body.inbox) ?? inbox, ...(expires ? { expires } : {}) }
+  }
+
+  /** The webhook subscriptions this client holds at the notification service. Remove one with `unsubscribe`. */
+  async webhooks(endpoint: string): Promise<WebhookSubscription[]> {
+    return (await this.held(endpoint, WEBHOOK)).flatMap(({ inbox, ...held }) => inbox === undefined ? [] : [{ ...held, inbox }])
+  }
+
+  private async held(endpoint: string, wanted: string): Promise<(Subscription & { inbox?: string })[]> {
     const response = await this.request(endpoint, { headers: { Accept: ACCEPT_LWS } })
     const body = await response.json().catch(() => ({})) as { items?: unknown }
     const listed = (Array.isArray(body.items) ? body.items : []).flatMap((item) => {
       const { id, type } = (item ?? {}) as { id?: unknown, type?: unknown }
       const url = text(id)
-      return url !== undefined && types(type).some(named => named === EVENT_STREAM || named.endsWith(`#${EVENT_STREAM}`)) ? [url] : []
+      return url !== undefined && types(type).some(named => named === wanted || named.endsWith(`#${wanted}`)) ? [url] : []
     })
-    const read = await Promise.all(listed.map(async (url): Promise<Subscription[]> => {
+    const read = await Promise.all(listed.map(async (url): Promise<(Subscription & { inbox?: string })[]> => {
       const one = await this.request(url, { headers: { Accept: ACCEPT_LWS } }, [404])
       if (one.status === 404) return []
-      const held = await one.json().catch(() => ({})) as { topic?: unknown, expires?: unknown }
-      const expires = text(held.expires)
-      return [{ url, topic: types(held.topic), ...(expires ? { expires } : {}) }]
+      const kept = await one.json().catch(() => ({})) as { topic?: unknown, expires?: unknown, inbox?: unknown }
+      const expires = text(kept.expires)
+      const inbox = text(kept.inbox)
+      return [{ url, topic: types(kept.topic), ...(expires ? { expires } : {}), ...(inbox ? { inbox } : {}) }]
     }))
     return read.flat()
   }
@@ -236,6 +303,23 @@ export class Lws {
     }
     finally {
       options.signal?.removeEventListener('abort', stop)
+    }
+  }
+
+  /**
+   * Follows what happens in `topic` until `signal` aborts: subscribes, reads the stream, and opens it again whenever it
+   * ends, as it does after an hour. A subscription that is gone or ended is made again. After a failure it waits, twice
+   * as long each time in a row, up to `retryMax`. Resolves once aborted, after removing its subscription. Rejects with
+   * `LwsError` when the server refuses the subscription itself (`422`: a topic it will not cover, or too many held), and
+   * with the error `onEvent` throws; either way it removes the subscription it made first.
+   */
+  async follow(endpoint: string, topic: string[], onEvent: (event: StorageNotification) => void, options: FollowOptions = {}): Promise<void> {
+    const following = new Following(this, endpoint, topic, onEvent, options)
+    try {
+      await following.run()
+    }
+    finally {
+      await following.close()
     }
   }
 
@@ -539,4 +623,110 @@ export function links(headers: Headers, rel: string): string[] {
   return [...header.matchAll(/<([^>]*)>\s*((?:;\s*[^;,]+)*)/g)]
     .filter(([, , params]) => /;\s*rel="?([^";]+)"?/i.exec(params ?? '')?.[1]?.split(/\s+/).includes(rel))
     .map(([, target]) => target!)
+}
+
+/** One `follow`: the subscription it holds, how long it waits before the next try, and how it ended. */
+class Following {
+  private held: Subscription | undefined
+  private wait = 0
+  private ended = false
+  // A throw of the app's own is not the network: it ends following instead of being retried.
+  private thrown: { error: unknown } | undefined
+  private readonly stopOnThrow = new AbortController()
+  private readonly listening: AbortSignal
+  private readonly first: number
+  private readonly most: number
+
+  private readonly lws: Lws
+  private readonly endpoint: string
+  private readonly topic: string[]
+  private readonly onEvent: (event: StorageNotification) => void
+  private readonly options: FollowOptions
+
+  constructor(lws: Lws, endpoint: string, topic: string[], onEvent: (event: StorageNotification) => void, options: FollowOptions) {
+    this.lws = lws
+    this.endpoint = endpoint
+    this.topic = topic
+    this.onEvent = onEvent
+    this.options = options
+    const { signal } = options
+    this.listening = signal === undefined ? this.stopOnThrow.signal : AbortSignal.any([signal, this.stopOnThrow.signal])
+    this.first = options.retry ?? 1000
+    this.most = Math.max(options.retryMax ?? 60_000, this.first)
+  }
+
+  private get aborted(): boolean {
+    return this.options.signal?.aborted === true
+  }
+
+  async run(): Promise<void> {
+    while (!this.aborted) {
+      if (this.wait > 0) await pause(this.wait, this.options.signal)
+      if (this.aborted) return
+      try {
+        await this.once()
+      }
+      catch (error) {
+        if (this.aborted) return
+        this.recover(error)
+      }
+    }
+  }
+
+  /** Removes the subscription once following stopped for good: aborted, refused, or the app's handler threw. */
+  async close(): Promise<void> {
+    if (this.held !== undefined && (this.aborted || this.ended || this.thrown)) {
+      await this.lws.unsubscribe(this.held.url).catch(() => undefined)
+    }
+  }
+
+  private async once(): Promise<void> {
+    this.held ??= await this.lws.subscribe(this.endpoint, this.topic, {})
+    const opened = Date.now()
+    const onOpen = this.options.onOpen
+    await this.lws.listen(this.held.url, event => this.heard(event), { signal: this.listening, ...(onOpen ? { onOpen } : {}) })
+    if (this.thrown) throw this.thrown.error
+    // A stream that held a while ended as streams do: open it again at once. One that ended at once may be cut short.
+    this.wait = Date.now() - opened > this.most ? 0 : this.longer(this.wait)
+  }
+
+  private heard(event: StorageNotification): void {
+    try {
+      this.onEvent(event)
+    }
+    catch (error) {
+      this.thrown ??= { error }
+      this.stopOnThrow.abort()
+    }
+  }
+
+  /**
+   * After a failed subscribe or listen: subscribe anew at once when the subscription held is gone or ended (404, 406),
+   * end on any other refusal of the request (a 4xx other than 408 and 429), and otherwise wait, twice as long as last
+   * time up to `retryMax`, and at least half of `retryMax` after a 429. The app's own throw ends it as it is.
+   */
+  private recover(error: unknown): void {
+    if (this.thrown) throw this.thrown.error
+    if (!(error instanceof LwsError)) {
+      this.wait = this.longer(this.wait)
+    }
+    else if (this.held !== undefined && (error.status === 404 || error.status === 406)) {
+      this.held = undefined
+      this.wait = 0
+    }
+    else if (error.status === 429) {
+      this.wait = this.longer(Math.max(this.wait, this.most / 2))
+    }
+    else if (error.status >= 400 && error.status < 500 && error.status !== 408) {
+      this.ended = true
+      throw error
+    }
+    else {
+      this.wait = this.longer(this.wait)
+    }
+  }
+
+  private longer(from: number): number {
+    return Math.min(Math.max(from * 2, this.first), this.most)
+  }
 }
