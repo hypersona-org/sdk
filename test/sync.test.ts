@@ -322,7 +322,8 @@ describe('offline-first sync (fixture server)', () => {
       const tasks = sync({ leaderElection: undefined })
       const lists = sync({ leaderElection: undefined, container: 'Lists' })
       await Promise.all([tasks.ready, lists.ready])
-      const distinct = [...new Set(names)]
+      // Besides the page's one lock for the event stream.
+      const distinct = [...new Set(names)].filter(name => name !== 'hypersona event stream')
       expect(distinct).toHaveLength(2)
       expect(distinct.every(name => name.startsWith('hypersona-leader '))).toBe(true)
     }
@@ -1187,6 +1188,40 @@ describe('live updates over the event stream (fixture server)', () => {
     await until(() => synced.live, 'the stream once it leads')
     tell(false)
     await until(() => !synced.live && fake.open === 0, 'the stream to stop when it no longer leads')
+  })
+
+  // A browser opens six connections to a host, and a stream keeps one: a stream per sync left a page's other requests
+  // waiting (the scenarios of Docs and Tasks open side by side). One sync of the page holds the stream, as before.
+  it('holds one stream for all the syncs of a page', async () => {
+    // Web Locks as a browser grants them: a lock is held until its callback's promise settles.
+    const held = new Set<string>()
+    const locks = {
+      request: async (name: string, ...rest: unknown[]) => {
+        const callback = rest.at(-1) as (lock: unknown) => unknown
+        const options = (rest.length > 1 ? rest[0] : {}) as { ifAvailable?: boolean }
+        if (held.has(name)) return options.ifAvailable === true ? callback(null) : new Promise(() => undefined)
+        held.add(name)
+        try {
+          return await callback({ name })
+        }
+        finally {
+          held.delete(name)
+        }
+      },
+    }
+    Object.defineProperty(navigator, 'locks', { value: locks, configurable: true })
+    try {
+      const tasks = sync({ leaderElection: undefined, broadcast: true })
+      const lists = sync({ leaderElection: undefined, broadcast: true, container: 'Lists' })
+      await Promise.all([tasks.ready, lists.ready])
+      await until(() => tasks.live || lists.live, 'a stream to open')
+      await new Promise(resolve => setTimeout(resolve, 150))
+      expect([tasks.live, lists.live].filter(Boolean)).toHaveLength(1)
+      expect(fake.open).toBe(1)
+    }
+    finally {
+      delete (navigator as { locks?: unknown }).locks
+    }
   })
 
   it('opens the stream again when it ends, and reads what changed while it was closed', async () => {

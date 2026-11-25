@@ -30,6 +30,8 @@ const LIVE_RETRY = 1_000
 const LIVE_RETRY_MAX = 60_000
 /** A subscription this close to its end is made anew rather than opened. */
 const LIVE_RENEW = 5 * 60_000
+/** The scope of the election of the one sync in a page that holds the event stream. */
+const STREAMS = 'hypersona event stream'
 
 /** One document of the shape, as the app reads it. */
 export interface Row<T> {
@@ -403,6 +405,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** Set by the live updates below; leadership can change before they are wired. */
   let leadershipChanged: (leader: boolean) => void = () => undefined
+  // Which sync of the page holds the event stream is elected apart from the outbox, and once for every sync: each
+  // stream keeps a connection open, and a browser opens six to one host, so a stream per sync left the page's other
+  // requests waiting for good. The others check every `refreshEvery`, as before.
+  const streams = options.leaderElection === undefined ? streamLock() : undefined
   const executor: OfflineExecutor = startOfflineExecutor({
     collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
     mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => persist(transaction.mutations as PendingMutation[], idempotencyKey) },
@@ -413,7 +419,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ...withLeader(options.leaderElection ?? defaultLeader(id)),
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
-    onLeadershipChange: leader => leadershipChanged(leader),
+    onLeadershipChange: (leader) => {
+      if (streams === undefined) leadershipChanged(leader)
+    },
   })
 
   const forgetHome = () => {
@@ -1258,6 +1266,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (stream === undefined && liveTimer === undefined) liveTimer = setTimeout(() => void listen(0), 0)
   }
   if (live) liveTimer = setTimeout(() => void listen(0), 0)
+  void streams?.held.then(leader => leadershipChanged(leader))
   const onVisible = () => {
     if (visible()) void refresh().catch(() => undefined)
   }
@@ -1288,6 +1297,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
     if (typeof window !== 'undefined') window.removeEventListener('online', onVisible)
     channel?.close()
+    streams?.release()
     unsubscribeRows.unsubscribe()
     unsubscribeFolders.unsubscribe()
     executor.dispose()
@@ -1378,6 +1388,23 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 /** The leader election to use, or none (TanStack's own pick, where neither Web Locks nor BroadcastChannel exists). */
 function withLeader(election: LeaderElection | undefined): { leaderElection?: LeaderElection } {
   return election === undefined ? {} : { leaderElection: election }
+}
+
+/**
+ * Takes the page's stream lock if no other sync holds it, and keeps it until released. Without Web Locks there is none,
+ * and the outbox's leader holds the stream, as TanStack elects it.
+ */
+function streamLock(): { held: Promise<boolean>, release: () => void } | undefined {
+  const locks = typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { locks?: LockManager }).locks
+  if (locks === undefined) return undefined
+  let release: () => void = () => undefined
+  const held = new Promise<boolean>((answer) => {
+    locks.request(STREAMS, { ifAvailable: true }, (lock) => {
+      answer(lock !== null)
+      return lock === null ? undefined : new Promise<void>((resolve) => { release = resolve })
+    }).catch(() => answer(false))
+  })
+  return { held, release: () => release() }
 }
 
 /** Elects a leading tab for this sync alone, under a lock or channel named after it. */
