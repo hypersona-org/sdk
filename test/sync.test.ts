@@ -44,6 +44,26 @@ const leader: LeaderElection = {
   onLeadershipChange: () => () => undefined,
 }
 
+/** Another tab leads: this one never does. */
+const follower: LeaderElection = {
+  requestLeadership: async () => false,
+  releaseLeadership: () => undefined,
+  isLeader: () => false,
+  onLeadershipChange: () => () => undefined,
+}
+
+/** Takes Web Locks out of the page (Node 24 has them natively, on the prototype), until restore() puts them back. */
+function withoutWebLocks(): { restore: () => void } {
+  const own = Object.getOwnPropertyDescriptor(globalThis, 'navigator')
+  Object.defineProperty(globalThis, 'navigator', { value: { onLine: true }, configurable: true, writable: true })
+  return {
+    restore: () => {
+      if (own === undefined) Reflect.deleteProperty(globalThis, 'navigator')
+      else Object.defineProperty(globalThis, 'navigator', own)
+    },
+  }
+}
+
 class Online implements OnlineDetector {
   private readonly listeners = new Set<() => void>()
   subscribe(callback: () => void) {
@@ -237,6 +257,124 @@ describe('offline-first sync (fixture server)', () => {
     const [, resource] = stored()[0]!
     expect(JSON.parse(resource.body)).toMatchObject({ name: 'Buy soy milk' })
     expect(synced.rows.get(row.key)?.data.name).toBe('Buy soy milk')
+  })
+
+  // An update made while the row's insert is still being stored (THU-547): the insert's answer must not undo it.
+  // A tab that does not lead gets no outbox, and its writes are plain transactions that TanStack runs at once: that is
+  // how a browser lost the change, where these tests had always led.
+  it.each([
+    ['a single insert', false, true, leader],
+    ['an insert inside batch()', true, true, leader],
+    ['a single insert, at once', false, false, leader],
+    ['a single insert, in a tab that does not lead', false, true, follower],
+    ['an insert inside batch(), in a tab that does not lead', true, true, follower],
+    ['an insert inside batch(), at once, in a tab that does not lead', true, false, follower],
+  ])('keeps a change made while %s is still being stored', async (_, inBatch, wait, election) => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>(resolve => { release = resolve })
+    let held = 0
+    const slowFetch: typeof fetch = async (input, init) => {
+      const method = (init?.method ?? (input instanceof Request ? input.method : 'GET')).toUpperCase()
+      if (method === 'POST' && String(init?.body ?? '').includes('Buy milk') && held++ === 0) {
+        const answer = await fake.fetch(input, init)
+        await gate
+        return answer
+      }
+      return fake.fetch(input, init)
+    }
+    client = createClient({ base: BASE, persona: PERSONA, fetch: slowFetch })
+    const synced = sync({ leaderElection: election })
+    await synced.ready
+    let key = ''
+    if (inBatch) {
+      synced.batch(() => {
+        key = synced.insert(milk).key
+        synced.insert({ ...milk, name: 'Buy bread' })
+      })
+    }
+    else {
+      key = synced.insert(milk).key
+    }
+    if (wait) await until(() => held === 1, 'the insert under way')
+    synced.update(key, { name: 'Buy oat milk' })
+    expect(synced.rows.get(key)?.data.name).toBe('Buy oat milk')
+    release()
+
+    await synced.flush()
+    await until(() => synced.status(key) === 'synced', 'synced')
+    const resource = stored().map(([, r]) => JSON.parse(r.body) as Record<string, unknown>).find(body => body['@id'] === key)
+    expect(resource).toMatchObject({ name: 'Buy oat milk' })
+    expect(synced.rows.get(key)?.data.name).toBe('Buy oat milk')
+  })
+
+  // TanStack's default lock is one per origin, so the second sync of a page never led (THU-547).
+  it('elects a leading tab per sync, not one per page', async () => {
+    const names: string[] = []
+    const locks = {
+      request: async (name: string, ...rest: unknown[]) => {
+        names.push(name)
+        const callback = rest.at(-1) as (lock: unknown) => unknown
+        return callback({ name })
+      },
+    }
+    Object.defineProperty(navigator, 'locks', { value: locks, configurable: true })
+    try {
+      const tasks = sync({ leaderElection: undefined })
+      const lists = sync({ leaderElection: undefined, container: 'Lists' })
+      await Promise.all([tasks.ready, lists.ready])
+      const distinct = [...new Set(names)]
+      expect(distinct).toHaveLength(2)
+      expect(distinct.every(name => name.startsWith('hypersona-leader '))).toBe(true)
+    }
+    finally {
+      delete (navigator as { locks?: unknown }).locks
+    }
+  })
+
+  // Where Web Locks are missing, tabs elect over a BroadcastChannel, again one channel per sync.
+  it('elects over a channel per sync where Web Locks are missing', async () => {
+    const names: string[] = []
+    class Channel {
+      constructor(name: string) { names.push(name) }
+      addEventListener() { /* no other tab speaks */ }
+      removeEventListener() { /* nothing to remove */ }
+      postMessage() { /* no other tab listens */ }
+      close() { /* nothing to close */ }
+    }
+    const original = globalThis.BroadcastChannel
+    const page = withoutWebLocks()
+    globalThis.BroadcastChannel = Channel as unknown as typeof BroadcastChannel
+    try {
+      const tasks = sync({ leaderElection: undefined })
+      const lists = sync({ leaderElection: undefined, container: 'Lists' })
+      await Promise.all([tasks.ready, lists.ready])
+      const distinct = [...new Set(names)]
+      expect(distinct).toHaveLength(2)
+      expect(distinct.every(name => name.startsWith('hypersona-leader '))).toBe(true)
+    }
+    finally {
+      globalThis.BroadcastChannel = original
+      page.restore()
+    }
+  })
+
+  // With neither, TanStack picks for itself, and the sync still stores what it is given.
+  it('still syncs where a page has neither Web Locks nor BroadcastChannel', async () => {
+    const original = globalThis.BroadcastChannel
+    const page = withoutWebLocks()
+    Reflect.deleteProperty(globalThis, 'BroadcastChannel')
+    try {
+      const synced = sync({ leaderElection: undefined })
+      await synced.ready
+      const key = synced.insert(milk).key
+      await synced.flush()
+      await until(() => synced.status(key) === 'synced', 'synced')
+      expect(stored().some(([, r]) => (JSON.parse(r.body) as Record<string, unknown>)['@id'] === key)).toBe(true)
+    }
+    finally {
+      globalThis.BroadcastChannel = original
+      page.restore()
+    }
   })
 
   it('shows a row as saving until the last of its quick changes is stored', async () => {

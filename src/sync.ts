@@ -9,7 +9,7 @@
  */
 import { createCollection } from '@tanstack/db'
 import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
-import { IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, startOfflineExecutor } from '@tanstack/offline-transactions'
+import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
 import type { LeaderElection, OfflineExecutor, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, TitledContainer } from './client.js'
 import { ClientViolationError, inParallel } from './client.js'
@@ -402,7 +402,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => persist(transaction.mutations as PendingMutation[], idempotencyKey) },
     // The outbox is scoped to this sync, so disconnecting one persona or shape leaves the others' writes alone.
     ...withOutbox(options.outbox ?? defaultOutbox(), id),
-    ...(options.leaderElection === undefined ? {} : { leaderElection: options.leaderElection }),
+    // One leader per sync, not one per page: TanStack's default lock name is shared by every executor of the origin, so
+    // a second sync in the same page never led, and its writes ran beside each other with no outbox (THU-547).
+    ...withLeader(options.leaderElection ?? defaultLeader(id)),
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
     onLeadershipChange: leader => leadershipChanged(leader),
@@ -712,7 +714,21 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     setStatus(keys, 'failed')
   }
 
-  const persist = async (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
+  /** The write before this one, so writes are stored one after the other even when no outbox orders them. */
+  let lastWrite: Promise<void> = Promise.resolve()
+
+  /**
+   * Stores one transaction, after every transaction before it. The outbox runs one at a time, but a tab that does not
+   * lead (or a sync whose outbox could not start) gets plain transactions, which run at once: an update could then be
+   * sent before the insert it changes was stored, find the row unknown and be dropped (THU-547).
+   */
+  const persist = (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
+    const turn = lastWrite.then(() => persistNow(mutations, idempotencyKey))
+    lastWrite = turn.catch(() => undefined)
+    return turn
+  }
+
+  const persistNow = async (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
     // Before counting as running: a read that finds a write running sets its result aside, and this waits for a read.
     await known
     running++
@@ -1339,6 +1355,19 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     },
     close,
   }
+}
+
+/** The leader election to use, or none (TanStack's own pick, where neither Web Locks nor BroadcastChannel exists). */
+function withLeader(election: LeaderElection | undefined): { leaderElection?: LeaderElection } {
+  return election === undefined ? {} : { leaderElection: election }
+}
+
+/** Elects a leading tab for this sync alone, under a lock or channel named after it. */
+function defaultLeader(scope: string): LeaderElection | undefined {
+  const name = `hypersona-leader ${scope}`
+  if (WebLocksLeader.isSupported()) return new WebLocksLeader(name)
+  if (BroadcastChannelLeader.isSupported()) return new BroadcastChannelLeader(name)
+  return undefined
 }
 
 /** The outbox to use, or none (TanStack's own pick), with its keys kept apart under this sync's id. */
