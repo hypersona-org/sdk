@@ -15,7 +15,7 @@ Five terms, used exactly:
 - **Client**: your app (it speaks LWS, Linked Web Storage) or an agent (it speaks MCP at `{base}/mcp`).
 - **Grant**: what one client may do with one persona's kinds of data. The person makes it on the consent screen.
 
-`{base}` is the address of the Hypersona service, for example `https://hypersona.example`. Ask the person for it if you do not have it. Never hard-code a persona id: the person picks the persona when they connect.
+`{base}` is the address of the Hypersona service: `https://app.hypersona.org` for the hosted service. Use it unless the person names another one. Never hard-code a persona id: the person picks the persona when they connect.
 
 ## Rules
 

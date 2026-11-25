@@ -1,6 +1,6 @@
 # @hypersona-org/sdk
 
-Connect an app to a person's [Hypersona](https://developer.staging.hypersona.org/) store, and read and write their typed data. Hypersona keeps the data with the person: your app asks for some kinds of data, the person approves on Hypersona's consent screen, and the server enforces that on every request.
+Connect an app to a person's [Hypersona](https://developer.hypersona.org/) store, and read and write their typed data. Hypersona keeps the data with the person: your app asks for some kinds of data, the person approves on Hypersona's consent screen, and the server enforces that on every request.
 
 ```shell
 npm install @hypersona-org/sdk
