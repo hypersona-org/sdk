@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { kindPlural } from '../src/plural.js'
 
 /** What the server sends since the LWS drafts of 23 Nov 2026. */
 const LWS_JSON = 'application/ld+json; profile="https://www.w3.org/ns/lws/v1"'
@@ -18,10 +19,12 @@ export const SHAPE = 'https://hypersona.org/shapehub/todo/1.0.0#Todo'
 export const CONTEXT = `${BASE}/shapes/todo/1.0.0/Todo.context.jsonld`
 const SCHEMA = `${BASE}/shapes/todo/1.0.0/Todo.schema.json`
 const SEARCH = `${BASE}/p/${PERSONA}/types/search`
+export const HOMES = `${BASE}/p/${PERSONA}/types/homes`
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 export const NOTIFICATIONS = `${BASE}/p/${PERSONA}/notifications`
 export const SUGGESTION = 'https://hypersona.org/shapehub/docs/1.0.0#Suggestion'
 export const DOCUMENT = 'https://hypersona.org/shapehub/docs/1.0.0#Document'
+const KIND_NAMES: Record<string, string> = { [SHAPE]: 'Todo', [SUGGESTION]: 'Suggestion', [DOCUMENT]: 'Document' }
 const SUGGESTION_CONTEXT = `${BASE}/shapes/docs/1.0.0/Suggestion.context.jsonld`
 const SUGGESTION_SCHEMA = `${BASE}/shapes/docs/1.0.0/Suggestion.schema.json`
 
@@ -40,6 +43,8 @@ export interface FakeOptions {
   pageSize?: number
   /** Lists a notification service that offers EventStreamSubscription. */
   notifications?: boolean
+  /** Answers `/types/homes` as the server does since THU-759; without it that address is not found. */
+  homes?: boolean
 }
 
 interface FakeSubscription {
@@ -75,6 +80,10 @@ export class FakeHypersona {
   stall: ((request: Request) => boolean) | undefined
   /** While true, a request reaches the fixture and is handled, but the answer is lost on the way back. */
   loseAnswers = false
+  /** Shape to its home folder, as the server records it (THU-759). */
+  readonly homes = new Map<string, string>()
+  /** Status for a home claim when the grant gives no CREATE on the shape. */
+  claimStatus: number | undefined
   /** Idempotency-Key to the Location the first create with it answered. */
   readonly keys = new Map<string, string>()
   private next = 0
@@ -96,7 +105,7 @@ export class FakeHypersona {
   private activities = 0
 
   constructor(options: FakeOptions = {}) {
-    this.options = { search: true, pageSize: 100, notifications: false, ...options }
+    this.options = { search: true, pageSize: 100, notifications: false, homes: false, ...options }
     this.root = this.add({ kind: 'container', body: '', mediaType: '' })
   }
 
@@ -144,6 +153,30 @@ export class FakeHypersona {
   endStreams(): void {
     for (const controller of this.streams.keys()) controller.close()
     this.streams.clear()
+  }
+
+  /** Makes a titled container in the root, as the server does for a home. */
+  folder(title: string, parent: string = this.root): string {
+    const iri = this.add({ kind: 'container', parent, body: '', mediaType: '' })
+    this.resources.get(`${iri}/meta`)!.body = `<${iri}> <http://purl.org/dc/terms/title> ${JSON.stringify(title)} .\n`
+    return iri
+  }
+
+  private home(request: Request): Response {
+    if (request.method === 'GET') {
+      const shape = new URL(request.url).searchParams.get('shape') ?? ''
+      const home = this.homes.get(shape)
+      return home === undefined ? problem(404) : json({ shape, container: home })
+    }
+    if (request.method !== 'POST') return problem(405)
+    if (this.claimStatus !== undefined) return problem(this.claimStatus)
+    const body = JSON.parse(request.body ?? '{}') as { shape: string }
+    const had = this.homes.get(body.shape)
+    if (had !== undefined) return json({ shape: body.shape, container: had })
+    // Like the server: a new empty folder, titled with the kind's plural. A folder from before never becomes the home.
+    const home = this.folder(kindPlural(KIND_NAMES[body.shape] ?? 'Thing'))
+    this.homes.set(body.shape, home)
+    return json({ shape: body.shape, container: home }, 201)
   }
 
   members(container: string): string[] {
@@ -200,6 +233,9 @@ export class FakeHypersona {
     }
     if (this.options.notifications && url.startsWith(`${NOTIFICATIONS}/`)) {
       return this.subscription(request)
+    }
+    if (this.options.homes && url.split('?')[0] === HOMES) {
+      return this.home(request)
     }
     if (url.split('?')[0] === SEARCH) {
       return this.search(request)

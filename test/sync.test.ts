@@ -6,7 +6,7 @@ import { openSync } from '../src/sync.js'
 import type { DeviceStore, Synced, SyncOptions } from '../src/sync.js'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
-import { BASE, FakeHypersona, NOTIFICATIONS, PERSONA } from './fake-hypersona.js'
+import { BASE, FakeHypersona, NOTIFICATIONS, PERSONA, SHAPE } from './fake-hypersona.js'
 
 // Every test here runs against test/fake-hypersona.ts: a fixture with no authentication, OAuth, tokens or consent.
 // Nothing below is evidence about real authorization.
@@ -782,6 +782,28 @@ describe('offline-first sync (fixture server)', () => {
     finally {
       synced.close()
     }
+  })
+
+  it('keeps showing the lists in the folder made before homes once the server home exists (THU-759)', async () => {
+    fake = new FakeHypersona({ homes: true })
+    client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+    const before = fake.folder('Todos')
+    const groceries = fake.folder('Groceries', before)
+    const home = fake.folder('Server home')
+    fake.homes.set(SHAPE, home)
+    const first = await (await client.shape(todoShape)).in(groceries).create(milk)
+
+    const synced = sync({ folders: true, container: undefined })
+    await synced.ready
+    await synced.refresh()
+
+    expect([...synced.folders.values()].map(folder => folder.title)).toEqual(['Groceries'])
+    const row = rows(synced).find(entry => entry.resource === first.resource)
+    expect(row?.folder).toBe([...synced.folders.values()][0]!.key)
+    const added = synced.insert(milk)
+    await synced.flush()
+    await until(() => synced.status(added.key) === 'synced', 'synced')
+    expect(fake.members(home)).toEqual([synced.rows.get(added.key)!.resource])
   })
 
   it('puts a row in a folder that is made in the same go', async () => {

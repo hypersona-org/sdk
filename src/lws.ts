@@ -83,6 +83,11 @@ export interface Storage {
   notifications?: string
   /** The notification service, when it offers `WebhookSubscription`. */
   webhooks?: string
+  /**
+   * Where the server answers the home folder of a shape, `{storage}/types/homes` (THU-759). A server without it answers
+   * `404` there, and the SDK falls back to the folder's title.
+   */
+  homes?: string
 }
 
 /** A subscription: its address, the topics it covers, and when the server removes it. */
@@ -196,6 +201,7 @@ export class Lws {
     const webhooks = hooks ? serviceEndpoint(notifying) : undefined
     return {
       root,
+      homes: `${base}/p/${encodeURIComponent(persona)}/types/homes`,
       search: serviceEndpoint(service('TypeSearchService')),
       ...(notifications ? { notifications } : {}),
       ...(webhooks ? { webhooks } : {}),
@@ -410,6 +416,26 @@ export class Lws {
 
   async remove(iri: string, ifMatch: string): Promise<void> {
     await this.request(iri, { method: 'DELETE', headers: { 'If-Match': ifMatch } })
+  }
+
+  /**
+   * The home folder of `shape` (THU-759): the container where the server and every app keep its documents by default.
+   * Undefined when the shape has none yet, when the grant does not give READ on it, or when the server keeps none.
+   */
+  async home(endpoint: string, shape: string): Promise<string | undefined> {
+    const response = await this.request(`${endpoint}?shape=${encodeURIComponent(shape)}`, { headers: { Accept: 'application/json' } }, [403, 404, 405])
+    return response.ok ? containerOf(await response.json()) : undefined
+  }
+
+  /**
+   * The home folder of `shape`, made now when it has none: `container`, a folder the app used before, becomes the home,
+   * or else the server makes one, titled `title` or after the shape's name. A shape that has a home keeps it.
+   * Needs CREATE on the shape. Undefined when the grant does not allow it or the server keeps no homes.
+   */
+  async claimHome(endpoint: string, shape: string): Promise<string | undefined> {
+    const body = JSON.stringify({ shape })
+    const response = await this.request(endpoint, { method: 'POST', headers: { 'Content-Type': 'application/json', 'Accept': 'application/json' }, body }, [403, 404, 405])
+    return response.ok ? containerOf(await response.json()) : undefined
   }
 
   private async request(url: string, init: RequestInit = {}, accepted: number[] = []): Promise<Response> {
@@ -729,4 +755,9 @@ class Following {
   private longer(from: number): number {
     return Math.min(Math.max(from * 2, this.first), this.most)
   }
+}
+
+function containerOf(body: unknown): string | undefined {
+  const container = (body as { container?: unknown } | null)?.container
+  return typeof container === 'string' ? container : undefined
 }

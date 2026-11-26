@@ -1,4 +1,5 @@
-import type { CreateOptions, Fetched, ListingPage, Member } from './lws.js'
+import { folderTitles } from './plural.js'
+import type { CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
 import type { PropertyBinding, ShapeBinding } from './shape.js'
 import type { Violation } from './validate.js'
 import { Lws, LwsError } from './lws.js'
@@ -29,7 +30,12 @@ export interface ClientOptions {
 }
 
 export interface ShapeOptions<T> {
-  /** Title of the container that holds this shape's resources. Created when absent. Defaults to the shape name plus `s`. */
+  /**
+   * Title of the folder this app kept the shape in before the server made homes. The shape's home folder, as the server
+   * records it, is where the app writes; that folder stays a plain collection whose documents and folders are still
+   * read (THU-759). Defaults to the kind's plural and the SDK 0.1.0 title, the shape name plus `s`. Against a server
+   * that keeps no homes, it is the folder used, made when absent.
+   */
   container?: string
   /** Optional client-side pre-check, for example from `@hypersona-org/sdk/validate`. Never replaces server validation. */
   validate?: (document: Record<string, unknown>) => Violation[]
@@ -89,6 +95,11 @@ export class ClientViolationError extends Error {
 
 export interface Collection<T> {
   readonly container: string
+  /**
+   * Folders this app made before the server made homes (THU-759), read as well: plain collections now, whose
+   * documents stay where they are. Empty for a collection made with `in`.
+   */
+  readonly also: readonly string[]
   /**
    * The persona's type search service, when the storage description names one. A collection made with `in` has none,
    * since a search is not limited to one container.
@@ -190,9 +201,9 @@ export function createClient(options: ClientOptions): Client {
       return { container: await createTitled(lws, parent, title, createOptions), title }
     },
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
-      const title = shapeOptions.container ?? `${binding.name}s`
+      const title = folderTitles(binding.name, shapeOptions.container)[0]!
       const memory = shapeOptions.remember
-      const key = `hypersona.shape ${JSON.stringify([base, persona, binding.iri, shapeOptions.anywhere ? '' : title])}`
+      const key = `hypersona.shape.home ${JSON.stringify([base, persona, binding.iri, shapeOptions.anywhere ? '' : title])}`
       const forget = () => {
         try {
           memory?.removeItem(key)
@@ -225,10 +236,12 @@ export function createClient(options: ClientOptions): Client {
       if (context === undefined) {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
-      const container = shapeOptions.anywhere ? storage.root : await findOrCreateContainer(lws, storage.root, title, loadContext)
+      const folder: HomeFolder = shapeOptions.anywhere ? { container: storage.root } : await homeContainer(lws, storage, binding.iri, folderTitles(binding.name, shapeOptions.container), loadContext)
       const found: Found = {
         context,
-        container,
+        container: folder.container,
+        ...(folder.adopt === undefined ? {} : { adopt: folder.adopt }),
+        ...(folder.also === undefined ? {} : { also: folder.also }),
         root: storage.root,
         ...(storage.search === undefined ? {} : { search: storage.search }),
         ...(storage.notifications === undefined ? {} : { notifications: storage.notifications }),
@@ -265,6 +278,10 @@ interface Found {
   /** Kept since 0.1.0 with the two below; an entry kept before has neither. */
   root?: string
   notifications?: string
+  /** Where to claim the shape's home before the first create, when `container` is a folder from before (THU-759). */
+  adopt?: string
+  /** Folders this app made before homes, read as well as the home: their documents and their folders. */
+  also?: string[]
 }
 
 interface Wiring extends Found {
@@ -301,13 +318,16 @@ function recall(memory: Remembered | undefined, key: string, base: string): Foun
     const optional = (address: unknown) => address === undefined || (typeof address === 'string' && under(base, address))
     if (typeof value.context === 'string' && typeof value.container === 'string'
       && under(base, value.context, true) && under(base, value.container)
-      && optional(value.search) && optional(value.root) && optional(value.notifications)) {
+      && optional(value.search) && optional(value.root) && optional(value.notifications) && optional(value.adopt)
+      && addresses(value.also, base)) {
       return {
         context: value.context,
         container: value.container,
         ...(value.search === undefined ? {} : { search: value.search }),
         ...(value.root === undefined ? {} : { root: value.root }),
         ...(value.notifications === undefined ? {} : { notifications: value.notifications }),
+        ...(value.adopt === undefined ? {} : { adopt: value.adopt }),
+        ...(value.also === undefined ? {} : { also: value.also }),
       }
     }
   }
@@ -317,7 +337,13 @@ function recall(memory: Remembered | undefined, key: string, base: string): Foun
   return undefined
 }
 
+/** True when `also` is absent or a list of addresses under `base`. */
+function addresses(also: unknown, base: string): boolean {
+  return also === undefined || (Array.isArray(also) && also.every(address => typeof address === 'string' && under(base, address)))
+}
+
 function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Collection<T> {
+  const adopted = adopting(lws, binding.iri, wiring.container, wiring.adopt, wiring.forget)
   const document = (data: T, id: string, rest: Rest | undefined): Record<string, unknown> => {
     const fields = data as Record<string, unknown>
     const types = rest?.['@type'] ?? []
@@ -361,11 +387,13 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
 
   return {
     container: wiring.container,
+    also: wiring.also ?? [],
     ...(wiring.search === undefined ? {} : { search: wiring.search }),
     ...(wiring.root === undefined ? {} : { root: wiring.root }),
     ...(wiring.notifications === undefined ? {} : { notifications: wiring.notifications }),
     in(container) {
-      return collection(lws, binding, { ...wiring, container, search: undefined })
+      const { adopt: _home, also: _before, ...elsewhere } = wiring
+      return collection(lws, binding, { ...elsewhere, container, search: undefined })
     },
     read,
     async readIfChanged(resource, etag) {
@@ -393,7 +421,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     async create(data, createOptions = {}) {
       const id = createOptions.id ?? `urn:uuid:${crypto.randomUUID()}`
       const { text } = write(data, id, createOptions.rest)
-      const created = await lws.create(wiring.container, text, JSON_LD, [binding.iri],
+      const created = await lws.create(await adopted(), text, JSON_LD, [binding.iri],
         createOptions.idempotencyKey === undefined ? {} : { idempotencyKey: createOptions.idempotencyKey })
       return { resource: created.iri, id, etag: created.etag, data, ...kept(createOptions.rest), raw: { text, mediaType: JSON_LD } }
     },
@@ -562,6 +590,65 @@ function decode(name: string, kind: string, values: Readonly<Record<string, stri
     }
     default:
       throw new Error(`${name} has unknown kind ${kind}`)
+  }
+}
+
+/** The folder an app keeps a shape in, and what it still owes the server before it writes there. */
+export interface HomeFolder {
+  container: string
+  /**
+   * The home-folder address to claim the shape's home at before the first document goes in. Set when the shape had no
+   * home yet and `container` is the app's own folder from before: opening writes nothing, the first create makes the
+   * server's home and writes there.
+   */
+  adopt?: string
+  /** The app's folders from before homes, other than `container`: plain collections, read as well. */
+  also?: string[]
+}
+
+/**
+ * The shape's home folder for this app (THU-759). The server's record wins, and only the server makes a home: an empty
+ * folder titled with the kind's plural. A folder this app made before, found once by one of `titles`, stays a plain
+ * collection that is still read. With no home yet, the app reads that folder and the first create claims the home.
+ * A grant without CREATE on the shape, or a server that keeps no homes, falls back to the folder titled `titles[0]`
+ * (or an earlier title), made when absent.
+ */
+export async function homeContainer(lws: Lws, storage: StorageDescription, shape: string, titles: string[], loadContext: ContextLoader): Promise<HomeFolder> {
+  const before = async (): Promise<string[]> => {
+    const containers = (await contents(lws, storage.root, loadContext)).containers
+    return titles.flatMap(title => containers.filter(container => container.title === title).map(container => container.container))
+  }
+  if (storage.homes === undefined) {
+    const found = await before()
+    return { container: found[0] ?? await createTitled(lws, storage.root, titles[0]!) }
+  }
+  const [home, earlier] = await Promise.all([lws.home(storage.homes, shape), before()])
+  if (home !== undefined) {
+    const also = earlier.filter(container => container !== home)
+    return { container: home, ...(also.length === 0 ? {} : { also }) }
+  }
+  if (earlier.length > 0) {
+    const [first, ...rest] = earlier
+    return { container: first!, adopt: storage.homes, ...(rest.length === 0 ? {} : { also: rest }) }
+  }
+  const claimed = await lws.claimHome(storage.homes, shape)
+  return { container: claimed ?? await createTitled(lws, storage.root, titles[0]!) }
+}
+
+/**
+ * Claims the shape's home once, before the first document goes in, and answers where that document goes: the home the
+ * server answers, or `container` when the claim is refused. `moved` hears of the new home, so a remembered entry is
+ * looked up again and the folder from before becomes one of the folders read as well.
+ */
+export function adopting(lws: Lws, shape: string, container: string, adopt: string | undefined, moved?: () => void): () => Promise<string> {
+  let claimed: Promise<string> | undefined
+  return () => {
+    if (adopt === undefined) return Promise.resolve(container)
+    claimed ??= lws.claimHome(adopt, shape).then(home => {
+      if (home !== undefined && home !== container) moved?.()
+      return home ?? container
+    }, () => container)
+    return claimed
   }
 }
 

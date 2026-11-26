@@ -391,8 +391,10 @@ describe('remembering what shape() found (fixture server)', () => {
     await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', remember })
     await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Errands', remember })
     expect(remember.kept.size).toBe(2)
+    expect([...remember.kept.values()].filter(value => 'adopt' in JSON.parse(value))).toHaveLength(1)
     for (const value of remember.kept.values()) {
-      expect(Object.keys(JSON.parse(value)).sort()).toEqual(['container', 'context', 'root', 'search'])
+      // `adopt`, kept for the folder the app made before: the address to claim it as the shape's home at (THU-759).
+      expect(Object.keys(JSON.parse(value)).filter(key => key !== 'adopt').sort()).toEqual(['container', 'context', 'root', 'search'])
     }
   })
 

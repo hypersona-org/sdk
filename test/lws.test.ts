@@ -21,6 +21,7 @@ describe('storage description', () => {
     }))
     await expect(lws.storage('http://storage.example', 'ada')).resolves.toEqual({
       root: 'http://storage.example/root',
+      homes: 'http://storage.example/p/ada/types/homes',
       search: undefined,
     })
   })
@@ -34,6 +35,7 @@ describe('storage description', () => {
     }))
     await expect(lws.storage('http://storage.example', 'ada')).resolves.toEqual({
       root: 'http://storage.example/root',
+      homes: 'http://storage.example/p/ada/types/homes',
       search: 'http://storage.example/search',
     })
   })

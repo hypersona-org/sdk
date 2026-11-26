@@ -258,7 +258,7 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
     iri: binding.iri,
     name: binding.name,
     open: title => client.shape(binding, {
-      container: title,
+      ...(title === undefined ? {} : { container: title }),
       ...(options.remember === undefined ? {} : { remember: options.remember }),
       ...(options.anywhere ? { anywhere: true } : {}),
     }),
@@ -275,7 +275,7 @@ export function openFileSync<D>(client: Client, kind: FileKind<D>, options: Omit
   return syncWith(client, {
     iri: kind.iri,
     name: kind.name,
-    open: title => fileCollection(client, kind, { container: title, ...(options.anywhere ? { anywhere: true } : {}) }),
+    open: title => fileCollection(client, kind, { ...(title === undefined ? {} : { container: title }), ...(options.anywhere ? { anywhere: true } : {}) }),
     // A listing's stamp is the file's; a change to its metadata leaves it as it was, so each file is asked.
     checkEach: true,
   }, options)
@@ -285,13 +285,14 @@ export function openFileSync<D>(client: Client, kind: FileKind<D>, options: Omit
 interface Source<T> {
   iri: string
   name: string
-  open: (title: string) => Promise<Collection<T>>
+  open: (title: string | undefined) => Promise<Collection<T>>
   /** Asks every row with `If-None-Match` on each read, rather than trusting an unchanged listing stamp. */
   checkEach: boolean
 }
 
 function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>): Synced<T> {
-  const title = options.container ?? `${binding.name}s`
+  // The device copy's key keeps the SDK 0.1.0 title, so an upgrade finds the copy and the writes it still holds.
+  const title = options.container ?? binding.name + 's'
   const id = `hypersona ${JSON.stringify([client.base, client.persona, binding.iri, title])}`
   const store = options.store ?? defaultStore()
   const references = new Set<string>(options.references ?? [])
@@ -430,7 +431,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   }
 
   const collection = (): Promise<Collection<T>> => {
-    home ??= binding.open(title)
+    home ??= binding.open(options.container)
       .catch(error => {
         home = undefined
         throw error
@@ -607,6 +608,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
+  // The home and the app's folders from before homes, read as one (THU-759): their documents, and their folders.
+  const readAll = async (containers: string[]): Promise<Awaited<ReturnType<Client['contents']>>> => {
+    const all = await inParallel(containers, container => client.contents(container))
+    return { containers: all.flatMap(one => one.containers), members: all.flatMap(one => one.members) }
+  }
+
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
     const home = await collection()
@@ -615,7 +622,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     let found: Member[]
     try {
       [contents, found] = await Promise.all([
-        options.anywhere ? Promise.resolve({ containers: [], members: [] }) : client.contents(home.container),
+        options.anywhere ? Promise.resolve({ containers: [], members: [] }) : readAll([home.container, ...home.also]),
         home.search === undefined ? Promise.resolve([] as Member[]) : search(home.search),
       ])
     }

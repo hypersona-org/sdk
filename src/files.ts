@@ -6,8 +6,8 @@
  */
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad, Quad_Object } from 'n3'
-import type { Client, Collection, Entity } from './client.js'
-import { findOrCreateContainer, inParallel } from './client.js'
+import { adopting, homeContainer, inParallel, type Client, type Collection, type Entity, type HomeFolder } from './client.js'
+import { folderTitles } from './plural.js'
 import type { CreateOptions, Fetched, Member } from './lws.js'
 import { LwsError } from './lws.js'
 import type { PropertyBinding } from './shape.js'
@@ -56,10 +56,11 @@ interface Versions {
 export async function fileCollection<D>(client: Client, kind: FileKind<D>, options: FileCollectionOptions = {}): Promise<Collection<FileData<D>>> {
   const { lws } = client
   const storage = await lws.storage(client.base, client.persona)
-  const title = options.container ?? `${kind.name}s`
-  const container = options.anywhere ? storage.root : await findOrCreateContainer(lws, storage.root, title, noContexts)
+  const folder: HomeFolder = options.anywhere ? { container: storage.root } : await homeContainer(lws, storage, kind.iri, folderTitles(kind.name, options.container), noContexts)
   return files(client, kind, {
-    container,
+    container: folder.container,
+    ...(folder.adopt === undefined ? {} : { adopt: folder.adopt }),
+    ...(folder.also === undefined ? {} : { also: folder.also }),
     ...(options.anywhere ? { anywhere: true } : {}),
     root: storage.root,
     ...(storage.search === undefined ? {} : { search: storage.search }),
@@ -69,6 +70,10 @@ export async function fileCollection<D>(client: Client, kind: FileKind<D>, optio
 
 interface Place {
   container: string
+  /** Where to claim the kind's home before the first create, when `container` is a folder from before (THU-759). */
+  adopt?: string
+  /** Folders from before homes, read as well. */
+  also?: string[]
   /** Read wherever the type search finds them: nothing is created. */
   anywhere?: boolean
   root: string
@@ -78,6 +83,7 @@ interface Place {
 
 function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<FileData<D>> {
   const { lws } = client
+  const adopted = adopting(lws, kind.iri, place.container, place.adopt)
   const details = Object.entries(kind.details ?? {}) as [string, PropertyBinding][]
   for (const [name, property] of details) {
     if (property.kind === 'node' || property.kind === 'enum') throw new RangeError(`${kind.name} detail ${name} is a ${property.kind}, which metadata does not carry here`)
@@ -131,11 +137,13 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
 
   return {
     container: place.container,
+    also: place.also ?? [],
     root: place.root,
     ...(place.search === undefined ? {} : { search: place.search }),
     ...(place.notifications === undefined ? {} : { notifications: place.notifications }),
     in(container) {
-      return files(client, kind, { ...place, container, search: undefined, anywhere: false })
+      const { adopt: _home, also: _before, ...elsewhere } = place
+      return files(client, kind, { ...elsewhere, container, search: undefined, anywhere: false })
     },
     read,
     async readIfChanged(resource, etag) {
@@ -166,7 +174,7 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
     async create(data, createOptions: { id?: string } & CreateOptions = {}) {
       if (place.anywhere) throw new RangeError(`${kind.name} files are read wherever they are, so they are not created here`)
       const fields = data as Record<string, unknown>
-      const created = await lws.create(place.container, bodyOf(fields), kind.mediaType, [kind.iri],
+      const created = await lws.create(await adopted(), bodyOf(fields), kind.mediaType, [kind.iri],
         createOptions.idempotencyKey === undefined ? {} : { idempotencyKey: createOptions.idempotencyKey })
       if (details.some(([name]) => fields[name] !== undefined)) {
         await writeDetails(created.iri, fields, await metadataOf(created.iri))
