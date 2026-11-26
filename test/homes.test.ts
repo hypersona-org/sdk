@@ -148,6 +148,30 @@ describe('the home folder of a shape (THU-759)', () => {
     expect(empty.members(empty.root)).toEqual([made.container])
   })
 
+  it('tells which folder is the home of which shape, as the server marks it (THU-761)', async () => {
+    const fake = new FakeHypersona({ homes: true })
+    const home = fake.folder('Todos')
+    const plain = fake.folder('Groceries')
+    fake.homes.set(SHAPE, home)
+
+    const containers = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).containers(fake.root)
+
+    expect(containers).toEqual(expect.arrayContaining([
+      { container: home, title: 'Todos', homeOf: [SHAPE] },
+      { container: plain, title: 'Groceries' },
+    ]))
+  })
+
+  it('uses the folder the server marks as the home when it offers no homes endpoint', async () => {
+    const fake = new FakeHypersona()
+    fake.folder('Todos')
+    const marked = fake.folder('Tasks')
+    fake.homes.set(SHAPE, marked)
+
+    expect((await open(fake)).container).toBe(marked)
+    expect(containerPosts(fake)).toHaveLength(0)
+  })
+
   it('keeps the titled folder against a server that keeps no homes', async () => {
     const fake = new FakeHypersona()
     const before = fake.folder('Todos')

@@ -246,6 +246,11 @@ export class FakeHypersona {
     }
     const etag = stored.kind === 'container' ? `"listing-${this.listingVersion(url)}"` : `"${stored.version}"`
     const links = stored.kind === 'metadata' ? [] : [`<${url}/meta>; rel="describedby"`]
+    // Like the server since THU-761: a home folder links each shape it is the home of.
+    if (stored.kind === 'container') {
+      [...this.homes].filter(([, home]) => home === url)
+        .forEach(([shape]) => links.push(`<${shape}>; rel="https://hypersona.org/ns#homeOf"`))
+    }
     const ifMatch = headers.get('If-Match')
     if (ifMatch && ifMatch !== etag) {
       return problem(412)

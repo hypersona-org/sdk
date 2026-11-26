@@ -146,6 +146,11 @@ interface Listing {
 export interface TitledContainer {
   container: string
   title?: string
+  /**
+   * The shapes this folder is the home of, as the server marks it (THU-761). Absent for a plain collection: a folder
+   * the person or an app made, or one from before homes.
+   */
+  homeOf?: string[]
 }
 
 /** What a container holds, read with one listing: its containers with their titles, and its other members. */
@@ -614,15 +619,19 @@ export interface HomeFolder {
  * (or an earlier title), made when absent.
  */
 export async function homeContainer(lws: Lws, storage: StorageDescription, shape: string, titles: string[], loadContext: ContextLoader): Promise<HomeFolder> {
-  const before = async (): Promise<string[]> => {
-    const containers = (await contents(lws, storage.root, loadContext)).containers
-    return titles.flatMap(title => containers.filter(container => container.title === title).map(container => container.container))
-  }
+  const before = (containers: TitledContainer[]): string[] =>
+    titles.flatMap(title => containers.filter(container => container.title === title).map(container => container.container))
+  // The folder the server marks as the home (THU-761): the home even where the homes endpoint does not answer.
+  const marked = (containers: TitledContainer[]): string | undefined =>
+    containers.find(container => container.homeOf?.includes(shape))?.container
+  const listing = contents(lws, storage.root, loadContext).then(found => found.containers)
   if (storage.homes === undefined) {
-    const found = await before()
-    return { container: found[0] ?? await createTitled(lws, storage.root, titles[0]!) }
+    const containers = await listing
+    return { container: marked(containers) ?? before(containers)[0] ?? await createTitled(lws, storage.root, titles[0]!) }
   }
-  const [home, earlier] = await Promise.all([lws.home(storage.homes, shape), before()])
+  const [answered, containers] = await Promise.all([lws.home(storage.homes, shape), listing])
+  const home = answered ?? marked(containers)
+  const earlier = before(containers)
   if (home !== undefined) {
     const also = earlier.filter(container => container !== home)
     return { container: home, ...(also.length === 0 ? {} : { also }) }
@@ -681,8 +690,13 @@ export async function inParallel<I, O>(items: readonly I[], map: (item: I) => Pr
 async function contents(lws: Lws, parent: string, loadContext: ContextLoader): Promise<Contents> {
   const items = (await lws.list(parent)).flatMap(page => page.items)
   const containers = await inParallel(items.filter(item => item.type.includes('Container')), async (member): Promise<TitledContainer> => {
-    const title = await titleOf(lws, member.id, loadContext)
-    return title === undefined ? { container: member.id } : { container: member.id, title }
+    const { describedBy, homeOf } = await lws.head(member.id)
+    const title = await titleOf(lws, member.id, describedBy, loadContext)
+    return {
+      container: member.id,
+      ...(title === undefined ? {} : { title }),
+      ...(homeOf.length === 0 ? {} : { homeOf }),
+    }
   })
   return { containers, members: items.filter(item => !item.type.includes('Container')) }
 }
@@ -695,8 +709,7 @@ async function createTitled(lws: Lws, parent: string, title: string, options: Cr
   return container
 }
 
-async function titleOf(lws: Lws, container: string, loadContext: ContextLoader): Promise<string | undefined> {
-  const metadata = await lws.describedBy(container)
+async function titleOf(lws: Lws, container: string, metadata: string, loadContext: ContextLoader): Promise<string | undefined> {
   const fetched = await lws.read(metadata)
   if (fetched.text.trim() === '') {
     return undefined
