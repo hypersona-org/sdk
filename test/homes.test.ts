@@ -162,6 +162,21 @@ describe('the home folder of a shape (THU-759)', () => {
     ]))
   })
 
+  it('reads every collection the server says holds the kind, whatever its title (THU-762)', async () => {
+    const fake = new FakeHypersona({ homes: true })
+    const home = fake.folder('Todos')
+    fake.homes.set(SHAPE, home)
+    const shelf = fake.folder('Errands')
+    const list = fake.folder('Saturday', shelf)
+    fake.add({ kind: 'data', parent: list, body: '{}', mediaType: 'application/ld+json', conformsTo: ['https://hypersona.org/shapehub/todo/1.2.0#Todo'] })
+    fake.folder('Recipes')
+
+    const todos = await open(fake)
+
+    expect(todos.container).toBe(home)
+    expect(todos.also).toEqual([shelf])
+  })
+
   it('uses the folder the server marks as the home when it offers no homes endpoint', async () => {
     const fake = new FakeHypersona()
     fake.folder('Todos')

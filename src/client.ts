@@ -151,6 +151,11 @@ export interface TitledContainer {
    * the person or an app made, or one from before homes.
    */
   homeOf?: string[]
+  /**
+   * The shapes the documents in this folder declare, at any depth below it, as the server lists them (THU-762). Absent
+   * when it holds none. It follows the server's index, so it can be a moment behind a write.
+   */
+  holds?: string[]
 }
 
 /** What a container holds, read with one listing: its containers with their titles, and its other members. */
@@ -619,8 +624,11 @@ export interface HomeFolder {
  * (or an earlier title), made when absent.
  */
 export async function homeContainer(lws: Lws, storage: StorageDescription, shape: string, titles: string[], loadContext: ContextLoader): Promise<HomeFolder> {
-  const before = (containers: TitledContainer[]): string[] =>
-    titles.flatMap(title => containers.filter(container => container.title === title).map(container => container.container))
+  // The folders from before: those titled as the app named them, and every collection the server says holds the kind.
+  const before = (containers: TitledContainer[]): string[] => [...new Set([
+    ...titles.flatMap(title => containers.filter(container => container.title === title).map(container => container.container)),
+    ...containers.filter(container => container.holds?.some(held => sameKind(held, shape))).map(container => container.container),
+  ])]
   // The folder the server marks as the home (THU-761): the home even where the homes endpoint does not answer.
   const marked = (containers: TitledContainer[]): string | undefined =>
     containers.find(container => container.homeOf?.includes(shape))?.container
@@ -642,6 +650,12 @@ export async function homeContainer(lws: Lws, storage: StorageDescription, shape
   }
   const claimed = await lws.claimHome(storage.homes, shape)
   return { container: claimed ?? await createTitled(lws, storage.root, titles[0]!) }
+}
+
+/** True when two shape IRIs name the same kind: the same IRI, or versions of one shape that share a major version. */
+function sameKind(one: string, other: string): boolean {
+  const major = (iri: string) => iri.replace(/\/(\d+)\.\d+\.\d+(?=#|$)/, '/$1')
+  return one === other || major(one) === major(other)
 }
 
 /**
@@ -690,12 +704,13 @@ export async function inParallel<I, O>(items: readonly I[], map: (item: I) => Pr
 async function contents(lws: Lws, parent: string, loadContext: ContextLoader): Promise<Contents> {
   const items = (await lws.list(parent)).flatMap(page => page.items)
   const containers = await inParallel(items.filter(item => item.type.includes('Container')), async (member): Promise<TitledContainer> => {
-    const { describedBy, homeOf } = await lws.head(member.id)
+    const { describedBy, homeOf, holds } = await lws.head(member.id)
     const title = await titleOf(lws, member.id, describedBy, loadContext)
     return {
       container: member.id,
       ...(title === undefined ? {} : { title }),
       ...(homeOf.length === 0 ? {} : { homeOf }),
+      ...(holds.length === 0 ? {} : { holds }),
     }
   })
   return { containers, members: items.filter(item => !item.type.includes('Container')) }

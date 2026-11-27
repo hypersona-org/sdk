@@ -2,6 +2,8 @@ const CONTAINER_TYPE = 'https://www.w3.org/ns/lws#Container'
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 /** The server-managed link from a home folder to each shape it is the home of (THU-761). */
 export const HOME_OF = 'https://hypersona.org/ns#homeOf'
+/** The server-managed link from a collection to each shape its documents declare, at any depth (THU-762). */
+export const HOLDS = 'https://hypersona.org/ns#holds'
 const QUERY_TYPE = 'application/lws-query+json'
 
 /** The LWS profile (LWS core, "LWS Media Type"), the `profile` parameter of the container and notification media type. */
@@ -378,15 +380,16 @@ export class Lws {
 
   /**
    * The resource's metadata and, for a container, the shapes it is the home folder of: the server-managed
-   * `Link: rel="https://hypersona.org/ns#homeOf"` (THU-761). A plain collection names none.
+   * `Link: rel="https://hypersona.org/ns#homeOf"` (THU-761), and the shapes its documents declare at any depth,
+   * `rel="https://hypersona.org/ns#holds"` (THU-762). A plain collection is the home of none.
    */
-  async head(iri: string): Promise<{ describedBy: string, homeOf: string[] }> {
+  async head(iri: string): Promise<{ describedBy: string, homeOf: string[], holds: string[] }> {
     const response = await this.request(iri, { method: 'HEAD' })
     const metadata = links(response.headers, 'describedby')[0]
     if (!metadata) {
       throw new LwsError({ status: response.status, detail: `${iri} links no describedby metadata` })
     }
-    return { describedBy: metadata, homeOf: links(response.headers, HOME_OF) }
+    return { describedBy: metadata, homeOf: links(response.headers, HOME_OF), holds: links(response.headers, HOLDS) }
   }
 
   /**

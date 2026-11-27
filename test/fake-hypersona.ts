@@ -179,6 +179,17 @@ export class FakeHypersona {
     return json({ shape: body.shape, container: home }, 201)
   }
 
+  /** The shapes the documents at any depth below `container` declare. */
+  held(container: string): string[] {
+    const shapes = new Set<string>()
+    for (const member of this.members(container)) {
+      const stored = this.resources.get(member)!
+      if (stored.kind === 'container') this.held(member).forEach(shape => shapes.add(shape))
+      else stored.conformsTo.forEach(shape => shapes.add(shape))
+    }
+    return [...shapes]
+  }
+
   members(container: string): string[] {
     return [...this.resources.entries()].filter(([, r]) => r.parent === container).map(([iri]) => iri)
   }
@@ -250,6 +261,10 @@ export class FakeHypersona {
     if (stored.kind === 'container') {
       [...this.homes].filter(([, home]) => home === url)
         .forEach(([shape]) => links.push(`<${shape}>; rel="https://hypersona.org/ns#homeOf"`))
+      // And, since THU-762, each shape its documents declare at any depth below it. The root lists none.
+      if (stored.parent !== undefined) {
+        this.held(url).forEach(shape => links.push(`<${shape}>; rel="https://hypersona.org/ns#holds"`))
+      }
     }
     const ifMatch = headers.get('If-Match')
     if (ifMatch && ifMatch !== etag) {
