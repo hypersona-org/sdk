@@ -94,7 +94,7 @@
     "n3": "^2.13.12"
   },
   "peerDependencies": {
-    "@tanstack/db": "1.0.0-rc.1.5",
+    "@tanstack/db": "1.0.0-rc.1.6",
     "@tanstack/offline-transactions": "^1.2.1"
   },
   "peerDependenciesMeta": {
@@ -106,7 +106,7 @@
     }
   },
   "devDependencies": {
-    "@tanstack/db": "1.0.0-rc.1.5",
+    "@tanstack/db": "1.0.0-rc.1.6",
     "@tanstack/offline-transactions": "1.2.1",
     "@types/jsonld": "^1.5.15",
     "@types/n3": "^1.26.0",
