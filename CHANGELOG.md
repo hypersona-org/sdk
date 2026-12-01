@@ -2,6 +2,14 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.2.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.1.1...sdk-v0.2.0) (2026-12-01)
+
+
+### Features
+
+* **sdk:** hypersona.json manifest v1 and hypersona shapes pull/build ([#692](https://github.com/thundr-be/hypersona-app/issues/692)) ([db18eff](https://github.com/thundr-be/hypersona-app/commit/db18eff018865b411314bb21aa3c0e06f6c57a4a))
+* **shapehub:** draft shape versions, publish --draft and release (THU-773) ([#698](https://github.com/thundr-be/hypersona-app/issues/698)) ([cfd9134](https://github.com/thundr-be/hypersona-app/commit/cfd9134c659f70f201b6eb6be2a88100247cdd72))
+
 ## 0.1.2 (unreleased)
 
 ### Added
