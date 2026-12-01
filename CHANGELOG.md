@@ -2,6 +2,14 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## 0.1.2 (unreleased)
+
+### Added
+
+- `hypersona.json`, manifest version 1: the package an app publishes (`publish`), the packages it depends on (`dependencies`) and the kinds it gets typed bindings for (`generate`, each written `package/Kind`). The JSON Schema for editors is at https://hypersona.org/schemas/hypersona.json/v1.json.
+- `hypersona shapes pull` writes the binding of each kind under `generate` from the JSON Schema and JSON-LD context ShapeHub serves. `--check` fails when a binding drifted.
+- `hypersona shapes build`, and `check` and `publish` without a file, build the package under `publish` from Turtle files with relative IRIs, for the address of the service and the developer name of the publish credential.
+
 ## 0.1.1 (unreleased)
 
 Home folders, the kinds a collection holds, change feeds and fixes to the offline copy.

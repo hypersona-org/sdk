@@ -141,6 +141,40 @@ A failed pre-check before sending is `ClientViolationError`, a stored document t
 
 `hypersona-typegen` derives a TypeScript interface and a runtime `ShapeBinding` from a ShapeHub JSON Schema plus JSON-LD context. An optional concept scheme (`--concepts`) adds `skos:prefLabel` and `skos:definition` as JSDoc on an enumeration.
 
+### The app manifest
+
+An app describes its kinds in `hypersona.json`, in three parts: the package it publishes, the packages it depends on, and the kinds it gets typed bindings for.
+
+```json
+{
+  "$schema": "https://hypersona.org/schemas/hypersona.json/v1.json",
+  "manifestVersion": 1,
+  "developer": "acme",
+  "publish": {
+    "name": "board", "version": "1.0.0", "title": "Board", "icon": "tasks",
+    "files": ["shape/board.ttl"]
+  },
+  "dependencies": {
+    "notes": "https://hypersona.org/shapehub/notes/1.1.0"
+  },
+  "generate": {
+    "folder": "src/kinds",
+    "kinds": { "Task": "board/Task", "Memory": "notes/Memory" }
+  }
+}
+```
+
+- `manifestVersion`: 1. An SDK refuses a version it does not know, and any field version 1 does not know.
+- `publish`: the one package the app owns. Its Turtle files write shapes and terms with relative IRIs, such as `<#Task>` and `@prefix bd: <vocab#>`. `hypersona shapes build`, `check` and `publish` resolve them against the version's address, `{base}/shapes/{developer}/{name}/{version}` (terms against `{base}/shapes/{developer}/{name}/vocab#`, the same for every version), and add the `hsd:Package` node from the manifest, which contains every shape and enumeration at that address. So the same files publish to staging and production. A file that declares its own `hsd:Package` is refused.
+- `developer`: the developer name the package goes under. `check` and `publish` ask the service which name the publish credential publishes under, and stop without sending the package when the manifest names another. `build` and `pull` take it from here or from `--developer`.
+- `dependencies`: the packages the app reuses, each a short name and the address of one version. A dependency is never published.
+- `generate.kinds`: each binding, by the file it goes to (`Task` writes `src/kinds/Task.ts`), and its kind written `package/Kind`, where `package` is the name under `publish` or a short name under `dependencies`. Two packages with a kind of the same name stay apart: `"Task": "board/Task", "OtherTask": "other/Task"`.
+- `npx hypersona shapes pull` writes each binding from the JSON Schema and JSON-LD context ShapeHub serves. A shared kind (`https://hypersona.org/shapehub/...`) is fetched from `service` (default `https://app.hypersona.org`, or `--base`); any other from its own address, which must be https. No credential is sent. `pull --check` writes nothing and exits 1 when a binding is not what ShapeHub serves, for CI.
+- `check` and `publish` take the service address only from `--base` or `HYPERSONA_BASE_URL`, never from the manifest, because they send the publish credential.
+- `$schema` is optional and only gives editors completion. The website serves the schema at that address; the CLI never reads it.
+
+Run `pull` before `dev` and `build`, for example as `"prebuild": "hypersona shapes pull"`.
+
 ## OAuth client
 
 `OAuthSession`, `discover`, `createAuthorizationMaterial`, `buildAuthorizationRequest`, `exchangeCode`, `parseCallback`, `bearerFetch` (`src/oauth.ts`). Flow: `discover` reads RFC 9728 protected-resource metadata (or the `resource_metadata` URL from a 401, see `resourceMetadataFromChallenge`), then the issuer's `oauth-authorization-server` (falling back to `openid-configuration`) document; `session.start()` returns an authorization request (code + PKCE S256, fresh verifier and `state` each time, `resource` parameter) for the host to navigate to; `session.complete(callbackUrl)` checks `state`, exchanges the code and holds the token in memory; `createClient({ ..., auth: session })` attaches it as `Authorization: Bearer` to requests to `base` only. Without `resource`, the session reads the issuer metadata directly, asks for `openid` with a nonce and sends no `resource`; after `complete`, `session.connection()` gives the persona's identifier (the ID token's `sub`) and its storage, which `findStorage` reads from the `lws#Storage` service of the identifier document. Both must be on the issuer's origin. The ID token's signature is not verified: it comes straight from the token endpoint. Its `nonce` is checked, its `iss` must be the issuer and its `aud` must hold the client id, and `sub` is then read. `connection().name` is the ID token's `name`, the persona's name, when the server gave a short one. It is text to show, not an identifier.

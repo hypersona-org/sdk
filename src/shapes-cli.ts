@@ -1,4 +1,7 @@
-import { existsSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
+import { dirname, join, resolve } from 'node:path'
+import { assemblePackage, parseManifest, resolveKind, withoutTrailingSlash, type Manifest } from './manifest.js'
+import { generateShapeModule } from './typegen.js'
 
 /** What the command reads and writes, so that a test can stand in for the network, the disk and the terminal. */
 export interface ShapesIo {
@@ -25,32 +28,66 @@ interface Problem { detail?: string, code?: string, errors?: Finding[], hints?: 
 
 const USAGE = `Usage:
   hypersona shapes init <file> --developer <name> --package <name> [--base <url>]
-  hypersona shapes check <file> [--base <url>]
-  hypersona shapes publish <file> [--base <url>]
+  hypersona shapes check [<file>] [--manifest <file>] [--base <url>]
+  hypersona shapes publish [<file>] [--manifest <file>] [--base <url>]
+  hypersona shapes build [--manifest <file>] [--developer <name>] [--base <url>] [--out <file>]
+  hypersona shapes pull [--manifest <file>] [--developer <name>] [--base <url>] [--check]
 
 check and publish read the service address from --base or HYPERSONA_BASE_URL,
-and the publish credential from HYPERSONA_PUBLISH_TOKEN.`
+and the publish credential from HYPERSONA_PUBLISH_TOKEN. Without <file>, they
+build the package under "publish" in hypersona.json (or --manifest): its files
+with relative IRIs resolved against the version's address, under the developer
+name of the credential.
+
+build writes that package's Turtle (to --out, or prints it) without sending it.
+
+pull writes a typed binding for each kind under "generate", from the JSON Schema
+and JSON-LD context ShapeHub serves, sending no credential. With --check it
+writes nothing and exits 1 when a binding is not what ShapeHub serves.`
+
+export type { Manifest } from './manifest.js'
+
+const DEFAULT_BASE = 'https://app.hypersona.org'
+const SHAPEHUB = 'https://hypersona.org/shapehub/'
 
 const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/
 
 /** Runs \`hypersona shapes ...\` and returns the process exit code: 0 when fine, 1 on errors, 2 on wrong usage. */
 export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
-  const [group, command, file, ...rest] = argv
-  if (group !== 'shapes' || !command || !['init', 'check', 'publish'].includes(command) || !file || file.startsWith('--')) {
+  const [group, command, ...args] = argv
+  const named = args[0] !== undefined && !args[0].startsWith('--') ? args[0] : undefined
+  const options = flags(named === undefined ? args : args.slice(1))
+  if (group !== 'shapes' || !command || !['init', 'check', 'publish', 'pull', 'build'].includes(command) || !options
+    || (command === 'init' && !named) || ((command === 'pull' || command === 'build') && named)) {
     io.err(USAGE)
     return 2
   }
-  const options = flags(rest)
-  if (!options) {
-    io.err(USAGE)
-    return 2
-  }
-  let base = options['base'] ?? io.env['HYPERSONA_BASE_URL'] ?? ''
-  while (base.endsWith('/')) {
-    base = base.slice(0, -1)
-  }
+  const base = withoutTrailingSlash(options['base'] ?? io.env['HYPERSONA_BASE_URL'] ?? '')
   if (command === 'init') {
-    return init(file, options, base, io)
+    return init(named!, options, base, io)
+  }
+  const manifestFile = options['manifest'] ?? 'hypersona.json'
+  if (command === 'pull') {
+    return pull(manifestFile, base, options['developer'], options['check'] === 'true', io)
+  }
+  if (command === 'build') {
+    return build(manifestFile, base, options['developer'], options['out'], io)
+  }
+  return send(command as 'check' | 'publish', named, manifestFile, base, io)
+}
+
+/** Checks or publishes the package in `file`, or the one the manifest describes when no file is given. */
+async function send(command: 'check' | 'publish', file: string | undefined, manifestFile: string, base: string, io: ShapesIo): Promise<number> {
+  // The address comes from --base or HYPERSONA_BASE_URL only, never from the manifest: check and publish send the
+  // publish credential, and a repository's hypersona.json must not decide where it goes.
+  let manifest: Manifest | undefined
+  if (file === undefined) {
+    manifest = readManifest(manifestFile, io)
+    if (!manifest) return 2
+    if (!manifest.publish) {
+      io.err(`Give the package file, or describe the package under "publish" in ${manifestFile}.`)
+      return 2
+    }
   }
   if (!base) {
     io.err('Give the service address with --base or HYPERSONA_BASE_URL.')
@@ -65,14 +102,13 @@ export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
     io.err('Set HYPERSONA_PUBLISH_TOKEN to a publish credential. Make one in the developer area.')
     return 2
   }
-  let turtle: string
-  try {
-    turtle = readFileSync(file, 'utf8')
-  }
-  catch {
-    io.err(`Cannot read ${file}.`)
-    return 2
-  }
+  const turtle = manifest ? await manifestTurtle(manifestFile, manifest, base, token, io) : fileTurtle(file!, io)
+  if (typeof turtle === 'number') return turtle
+  return post(command, base, token, turtle, io)
+}
+
+/** Sends the package to the service, with the credential, and prints what it answered. */
+async function post(command: 'check' | 'publish', base: string, token: string, turtle: string, io: ShapesIo): Promise<number> {
   let response: Response
   try {
     response = await io.fetch(`${base}/shapes${command === 'check' ? '/checks' : ''}`, {
@@ -92,6 +128,27 @@ export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
     return report(body as Report, command === 'publish', io)
   }
   return refused(body as Problem, response.status, io)
+}
+
+/** The manifest's package, built under the developer name of the publish credential, or the exit code. */
+async function manifestTurtle(manifestFile: string, manifest: Manifest, base: string, token: string, io: ShapesIo): Promise<string | number> {
+  const developer = await developerOf(base, token, io)
+  if (!developer) return 1
+  if (manifest.developer && manifest.developer !== developer) {
+    io.err(`${manifestFile} names the developer ${manifest.developer}, but this publish credential publishes under ${developer}. Nothing was sent.`)
+    return 2
+  }
+  return assemble(manifestFile, manifest, base, developer, io) ?? 2
+}
+
+function fileTurtle(file: string, io: ShapesIo): string | number {
+  try {
+    return readFileSync(file, 'utf8')
+  }
+  catch {
+    io.err(`Cannot read ${file}.`)
+    return 2
+  }
 }
 
 /** Prints why the service refused: its findings, or its sentence and code. */
@@ -207,13 +264,215 @@ function flags(rest: string[]): Record<string, string> | undefined {
   const values: Record<string, string> = {}
   for (let i = 0; i < rest.length; i += 2) {
     const key = rest[i]
+    if (key === '--check') {
+      values['check'] = 'true'
+      i -= 1
+      continue
+    }
     const value = rest[i + 1]
-    if (!key || !['--base', '--developer', '--package'].includes(key) || value === undefined) {
+    if (!key || !['--base', '--developer', '--package', '--manifest', '--out'].includes(key) || value === undefined) {
       return undefined
     }
     values[key.slice(2)] = value
   }
   return values
+}
+
+function readManifest(file: string, io: ShapesIo): Manifest | undefined {
+  let text: string
+  try {
+    text = readFileSync(file, 'utf8')
+  }
+  catch {
+    io.err(`Cannot read ${file}. It starts with {"manifestVersion": 1}, such as {"manifestVersion": 1, "dependencies": {"todo": "${SHAPEHUB}todo/1.4.0"}, "generate": {"kinds": {"Todo": "todo/Todo"}}}.`)
+    return undefined
+  }
+  try {
+    return parseManifest(text)
+  }
+  catch (error) {
+    io.err(`${file} is not a manifest: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+}
+
+/** Reads the package files, relative to the manifest, and builds the package for one service and developer. */
+function assemble(manifestFile: string, manifest: Manifest, base: string, developer: string, io: ShapesIo): string | undefined {
+  const pkg = manifest.publish!
+  const root = dirname(resolve(manifestFile))
+  const sources: { file: string, turtle: string }[] = []
+  for (const file of pkg.files) {
+    try {
+      sources.push({ file, turtle: readFileSync(join(root, file), 'utf8') })
+    }
+    catch {
+      io.err(`Cannot read ${file}, which ${manifestFile} lists under "publish.files".`)
+      return undefined
+    }
+  }
+  try {
+    return assemblePackage(pkg, sources, base, developer)
+  }
+  catch (error) {
+    io.err(error instanceof Error ? error.message : String(error))
+    return undefined
+  }
+}
+
+/** Asks the service which developer name the publish credential publishes under. A check of nothing names it. */
+async function developerOf(base: string, token: string, io: ShapesIo): Promise<string | undefined> {
+  let response: Response
+  try {
+    response = await io.fetch(`${base}/shapes/checks`, {
+      method: 'POST',
+      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'text/turtle', 'Accept': 'application/json' },
+      body: '',
+      redirect: 'error',
+    })
+  }
+  catch (error) {
+    io.err(`Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  const body = await json(response) as Report & Problem
+  if (response.status === 200 && typeof body.developer === 'string' && SLUG.test(body.developer)) return body.developer
+  refused(body, response.status, io)
+  return undefined
+}
+
+function build(manifestFile: string, given: string, developerFlag: string | undefined, out: string | undefined, io: ShapesIo): number {
+  const manifest = readManifest(manifestFile, io)
+  if (!manifest) return 2
+  if (!manifest.publish) {
+    io.err(`${manifestFile} has no "publish" package to build.`)
+    return 2
+  }
+  const developer = developerFlag ?? manifest.developer
+  if (!developer || !SLUG.test(developer)) {
+    io.err(`Name the developer with --developer or "developer" in ${manifestFile}: the package address holds it.`)
+    return 2
+  }
+  const base = given || withoutTrailingSlash(manifest.service ?? '') || DEFAULT_BASE
+  if (!safeAddress(base)) {
+    io.err(`The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
+    return 2
+  }
+  const turtle = assemble(manifestFile, manifest, base, developer, io)
+  if (turtle === undefined) return 2
+  if (out) {
+    mkdirSync(dirname(out), { recursive: true })
+    writeFileSync(out, turtle)
+    io.out(`Wrote ${out} for ${base}/shapes/${developer}/${manifest.publish.name}/${manifest.publish.version}`)
+  }
+  else {
+    io.out(turtle)
+  }
+  return 0
+}
+
+/** Where ShapeHub serves a shape, from its IRI: a shared kind under {base}/shapes, a developer's at its own address. */
+export function shapeAddress(iri: string, base: string): { address: string, slug: string, version: string, name: string } | undefined {
+  const hash = iri.indexOf('#')
+  if (hash < 0) return undefined
+  const name = iri.slice(hash + 1)
+  const path = iri.slice(0, hash)
+  const address = path.startsWith(SHAPEHUB) ? `${base}/shapes/${path.slice(SHAPEHUB.length)}` : path
+  const segments = new URL(address).pathname.split('/').filter(Boolean)
+  const [slug, version] = segments.slice(-2)
+  if (!name || !slug || !version || !/^\d+\.\d+\.\d+/.test(version)) return undefined
+  return { address, slug, version, name }
+}
+
+async function pull(file: string, given: string, developerFlag: string | undefined, check: boolean, io: ShapesIo): Promise<number> {
+  const manifest = readManifest(file, io)
+  if (!manifest) return 2
+  const base = given || withoutTrailingSlash(manifest.service ?? '') || DEFAULT_BASE
+  if (!safeAddress(base)) {
+    io.err(`The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
+    return 2
+  }
+  const kinds = Object.entries(manifest.generate?.kinds ?? {})
+  if (kinds.length === 0) {
+    io.err(`${file} lists no kinds under "generate".`)
+    return 2
+  }
+  const developer = developerFlag ?? manifest.developer
+  const folder = manifest.generate?.folder ?? 'src/kinds'
+  const targets: Target[] = []
+  for (const [name, kind] of kinds) {
+    const target = targetOf(name, kind, manifest, base, developer, join(dirname(file), folder, `${name}.ts`), io)
+    if (!target) return 2
+    targets.push(target)
+  }
+  // Every kind is fetched at once; what each gave is then written, or compared, in the manifest's order.
+  const modules = await Promise.all(targets.map((target) => moduleOf(target, io)))
+  let failed = 0
+  targets.forEach((target, i) => {
+    const generated = modules[i]
+    if (generated === undefined || !settle(target, generated, check, io)) failed++
+  })
+  if (check && failed === 0) io.out(`Every binding matches what ShapeHub serves.`)
+  return failed === 0 ? 0 : 1
+}
+
+interface Target { shape: string, out: string, where: NonNullable<ReturnType<typeof shapeAddress>> }
+
+/** Where one `generate.kinds` entry is served and where its binding goes, or undefined after saying what is wrong. */
+function targetOf(name: string, kind: string, manifest: Manifest, base: string, developer: string | undefined, out: string, io: ShapesIo): Target | undefined {
+  let shape: string
+  try {
+    shape = resolveKind(kind, manifest, base, developer)
+  }
+  catch (error) {
+    io.err(`"generate.kinds.${name}": ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+  const where = shapeAddress(shape, base)
+  if (!where) {
+    io.err(`"generate.kinds.${name}" is ${kind}, whose package address has no version.`)
+    return undefined
+  }
+  if (!safeAddress(where.address)) {
+    io.err(`${shape}: ShapeHub addresses must start with https://. Plain http is only for localhost and 127.0.0.1.`)
+    return undefined
+  }
+  return { shape, out, where }
+}
+
+/** The binding module of one kind, from the schema and context ShapeHub serves, or undefined after saying why not. */
+async function moduleOf({ shape, where }: Target, io: ShapesIo): Promise<string | undefined> {
+  try {
+    const [schema, context] = await Promise.all([
+      fetchJson(io, `${where.address}/${where.name}.schema.json`),
+      fetchJson(io, `${where.address}/${where.name}.context.jsonld`),
+    ])
+    return generateShapeModule({ schema, context, slug: where.slug, version: where.version, iri: shape, bindingModule: '@hypersona-org/sdk' })
+  }
+  catch (error) {
+    io.err(`${shape}: ${error instanceof Error ? error.message : String(error)}`)
+    return undefined
+  }
+}
+
+/** Writes the binding, or with --check compares it with the file. False when the file is not what ShapeHub serves. */
+function settle({ shape, out, where }: Target, generated: string, check: boolean, io: ShapesIo): boolean {
+  if (check) {
+    const current = existsSync(out) ? readFileSync(out, 'utf8') : undefined
+    if (current === generated) return true
+    io.err(`${out} is not what ShapeHub serves for ${shape}. Run: hypersona shapes pull`)
+    return false
+  }
+  mkdirSync(dirname(out), { recursive: true })
+  writeFileSync(out, generated)
+  io.out(`Wrote ${out} from ${where.address}`)
+  return true
+}
+
+async function fetchJson(io: ShapesIo, url: string): Promise<unknown> {
+  // No credential: ShapeHub serves shapes to anyone.
+  const response = await io.fetch(url, { headers: { Accept: 'application/json, application/ld+json, application/schema+json' }, redirect: 'error' })
+  if (!response.ok) throw new Error(`${url} answered ${response.status}`)
+  return response.json()
 }
 
 async function json(response: Response): Promise<unknown> {

@@ -1,8 +1,9 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
-import { join } from 'node:path'
+import { dirname, join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { runShapes, starter, type ShapesIo } from '../src/shapes-cli.js'
+import { runShapes, shapeAddress, starter, type ShapesIo } from '../src/shapes-cli.js'
+import { generateShapeModule } from '../src/typegen.js'
 
 const BASE = 'https://hypersona.example'
 const TOKEN = 'hsp_synthetic'
@@ -114,7 +115,7 @@ describe('hypersona shapes (fake service)', () => {
   })
 
   it('refuses wrong usage before it calls the service', async () => {
-    for (const argv of [[], ['shapes'], ['shapes', 'delete', 'x.ttl'], ['shapes', 'check'], ['shapes', 'check', '--base'], ['shapes', 'check', 'x.ttl', '--bogus', '1'], ['shapes', 'check', 'x.ttl', '--base']]) {
+    for (const argv of [[], ['shapes'], ['shapes', 'delete', 'x.ttl'], ['shapes', 'init'], ['shapes', 'pull', 'x.json'], ['shapes', 'pull', '--bogus'], ['shapes', 'check', '--base'], ['shapes', 'check', 'x.ttl', '--bogus', '1'], ['shapes', 'check', 'x.ttl', '--base']]) {
       const { fake, calls, err } = io(() => json(200, {}))
       expect(await runShapes(argv, fake)).toBe(2)
       expect(err[0]).toContain('Usage')
@@ -144,5 +145,197 @@ describe('hypersona shapes (fake service)', () => {
     expect(await runShapes(['shapes', 'init', file + '3', '--developer', 'ruben'], fake)).toBe(2)
     expect(await runShapes(['shapes', 'init', file + '4', '--developer', 'ruben', '--package', 'recipes'], { ...fake, env: {} })).toBe(2)
     expect(calls).toEqual([])
+  })
+
+  const BOARD = `@prefix hsd: <https://hypersona.org/sdk/domain#> .
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#> .
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#> .
+@prefix bd: <vocab#> .
+
+<#Task> a hsd:Shape ; hsd:name "Task" ; hsd:targetClass bd:Task ; hsd:property <#Task-status> .
+<#Task-status> a hsd:Property ; rdfs:label "status" ; hsd:path bd:status ; hsd:enumeration <#TaskStatus> ; hsd:minCount 1 ; hsd:maxCount 1 .
+<#TaskStatus> a hsd:Enumeration ; hsd:member bd:Open, bd:Done .
+`
+  function project(manifest: Record<string, unknown>, files: Record<string, string> = { 'shape/board.ttl': BOARD }): string {
+    const dir = mkdtempSync(join(tmpdir(), 'manifest-'))
+    for (const [file, text] of Object.entries(files)) {
+      mkdirSync(dirname(join(dir, file)), { recursive: true })
+      writeFileSync(join(dir, file), text)
+    }
+    writeFileSync(join(dir, 'hypersona.json'), JSON.stringify({ manifestVersion: 1, ...manifest }))
+    return join(dir, 'hypersona.json')
+  }
+  const PACKAGE = { name: 'board', version: '1.0.0', title: 'Board', icon: 'tasks', files: ['shape/board.ttl'] }
+  const ACCOUNT = (developer: string) => (call: Call) => (call.body === ''
+    ? json(200, { ok: false, developer, errors: [{ code: 'invalid_package', message: 'empty' }] })
+    : json(200, { ok: true, slug: 'board', version: '1.0.0', address: `${BASE}/shapes/${developer}/board/1.0.0` }))
+
+  it('check builds the package the manifest describes, under the credential\'s developer name', async () => {
+    const manifest = project({ publish: PACKAGE })
+    const { fake, calls, err } = io(ACCOUNT('ruben'))
+    expect(await runShapes(['shapes', 'check', '--manifest', manifest], fake)).toBe(0)
+    expect(err).toEqual([])
+    expect(calls.map(c => c.url)).toEqual([`${BASE}/shapes/checks`, `${BASE}/shapes/checks`])
+    expect(calls.every(c => c.authorization === `Bearer ${TOKEN}` && c.redirect === 'error')).toBe(true)
+    const sent = calls[1]!.body
+    const home = `${BASE}/shapes/ruben/board`
+    expect(sent).toContain(`<${home}> a hsd:Package`)
+    expect(sent).toContain('hsd:slug "board"')
+    expect(sent).toContain('hsd:packageVersion "1.0.0"')
+    expect(sent).toContain('hsd:icon "tasks"')
+    expect(sent).toContain(`@prefix : <${home}/1.0.0#>.`)
+    expect(sent).toContain(`@prefix bd: <${home}/vocab#>.`)
+    expect(sent).toContain('hsd:targetClass bd:Task')
+    expect(sent).not.toContain('<#')
+    expect(sent).toMatch(/hsd:contains :Task, :TaskStatus/)
+  })
+
+  it('stops when the manifest names another developer than the credential publishes under', async () => {
+    const manifest = project({ developer: 'laurens', publish: PACKAGE })
+    const { fake, calls, err } = io(ACCOUNT('ruben'))
+    expect(await runShapes(['shapes', 'publish', '--manifest', manifest], fake)).toBe(2)
+    expect(calls).toHaveLength(1)
+    expect(err.join('\n')).toContain('publishes under ruben')
+  })
+
+  it('build writes the package without sending anything', async () => {
+    const manifest = project({ developer: 'ruben', publish: PACKAGE })
+    const out = join(dirname(manifest), 'shape', 'built.ttl')
+    const { fake, calls } = io(() => json(500, {}), {})
+    expect(await runShapes(['shapes', 'build', '--manifest', manifest, '--out', out], fake)).toBe(0)
+    expect(calls).toEqual([])
+    expect(readFileSync(out, 'utf8')).toContain('<https://app.hypersona.org/shapes/ruben/board> a hsd:Package')
+    expect(await runShapes(['shapes', 'build', '--manifest', manifest, '--base', BASE, '--developer', 'ana', '--out', out], fake)).toBe(0)
+    expect(readFileSync(out, 'utf8')).toContain(`<${BASE}/shapes/ana/board> a hsd:Package`)
+  })
+
+  it('refuses a package file that declares its own package, or holds no shape', async () => {
+    const declared = project({ developer: 'ruben', publish: PACKAGE }, { 'shape/board.ttl': `${BOARD}<> a <https://hypersona.org/sdk/domain#Package> .\n` })
+    const empty = project({ developer: 'ruben', publish: PACKAGE }, { 'shape/board.ttl': '@prefix hsd: <https://hypersona.org/sdk/domain#> .\n' })
+    for (const manifest of [declared, empty]) {
+      const { fake, err } = io(() => json(500, {}), {})
+      expect(await runShapes(['shapes', 'build', '--manifest', manifest], fake)).toBe(2)
+      expect(err.join('\n')).toMatch(/hsd:Package|no hsd:Shape/)
+    }
+  })
+
+  it('refuses a manifest version it does not know, and unknown fields', async () => {
+    for (const manifest of [{ manifestVersion: 2 }, { manifestVersion: undefined }, { manifestVersion: 1, publishes: 'x.ttl' }, { manifestVersion: 1, publish: { ...PACKAGE, slug: 'x' } }, { manifestVersion: 1, uses: {} }, { manifestVersion: 1, generate: { kinds: { Todo: 'todo/Todo' } } }, { manifestVersion: 1, dependencies: { todo: 'https://hypersona.org/shapehub/todo/1.4.0#Todo' } }, { manifestVersion: 1, publish: PACKAGE, dependencies: { board: 'https://hypersona.org/shapehub/todo/1.4.0' } }]) {
+      const dir = mkdtempSync(join(tmpdir(), 'manifest-'))
+      writeFileSync(join(dir, 'hypersona.json'), JSON.stringify(manifest))
+      const { fake, calls, err } = io(() => json(200, {}))
+      expect(await runShapes(['shapes', 'check', '--manifest', join(dir, 'hypersona.json')], fake)).toBe(2)
+      expect(calls).toEqual([])
+      expect(err.join('\n')).toContain('is not a manifest')
+    }
+  })
+
+  it('check without a file and without a package in the manifest names what to give', async () => {
+    const manifest = project({ dependencies: { todo: 'https://hypersona.org/shapehub/todo/1.4.0' }, generate: { kinds: { Todo: 'todo/Todo' } } })
+    const { fake, calls, err } = io(() => json(200, {}))
+    expect(await runShapes(['shapes', 'check', '--manifest', manifest], fake)).toBe(2)
+    expect(calls).toEqual([])
+    expect(err.join('\n')).toContain('"publish"')
+  })
+
+  it('check never takes the address from the manifest, so the credential goes only where the caller says', async () => {
+    const manifest = project({ service: 'https://elsewhere.example', publish: PACKAGE })
+    const { fake, calls, err } = io(() => json(200, {}), { HYPERSONA_PUBLISH_TOKEN: TOKEN })
+    expect(await runShapes(['shapes', 'check', '--manifest', manifest], fake)).toBe(2)
+    expect(await runShapes(['shapes', 'publish', '--manifest', manifest], fake)).toBe(2)
+    expect(calls).toEqual([])
+    expect(err.join('\n')).toContain('--base or HYPERSONA_BASE_URL')
+  })
+})
+
+describe('hypersona shapes pull', () => {
+  const fixture = (file: string) => readFileSync(new URL(`../fixtures/todo-1.0.0/${file}`, import.meta.url), 'utf8')
+  const served = () => io(call => (call.url.endsWith('/Todo.schema.json') ? new Response(fixture('Todo.schema.json'))
+    : call.url.endsWith('/Todo.context.jsonld') ? new Response(fixture('Todo.context.jsonld'))
+    : new Response(null, { status: 404 })), {})
+  const TODO = 'https://hypersona.org/shapehub/todo/1.0.0'
+  const IRI = `${TODO}#Todo`
+  const expected = generateShapeModule({ schema: JSON.parse(fixture('Todo.schema.json')), context: JSON.parse(fixture('Todo.context.jsonld')), slug: 'todo', version: '1.0.0', iri: IRI, bindingModule: '@hypersona-org/sdk' })
+
+  function app(kinds?: Record<string, string>, extra: Record<string, unknown> = {}): { manifest: string, out: string } {
+    const dir = mkdtempSync(join(tmpdir(), 'pull-'))
+    const out = join(dir, 'src', 'kinds', 'Todo.ts')
+    const manifest = join(dir, 'hypersona.json')
+    writeFileSync(manifest, JSON.stringify({ manifestVersion: 1, service: BASE, dependencies: { todo: TODO }, generate: { kinds: kinds ?? { Todo: 'todo/Todo' } }, ...extra }))
+    return { manifest, out }
+  }
+
+  it('writes each binding from what ShapeHub serves, with no credential', async () => {
+    const { manifest, out } = app(undefined)
+    const { fake, calls, err } = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(0)
+    expect(err).toEqual([])
+    expect(calls.map(c => c.url)).toEqual([`${BASE}/shapes/todo/1.0.0/Todo.schema.json`, `${BASE}/shapes/todo/1.0.0/Todo.context.jsonld`])
+    expect(calls.every(c => c.authorization === null && c.redirect === 'error')).toBe(true)
+    expect(readFileSync(out, 'utf8')).toBe(expected)
+  })
+
+  it('--check writes nothing and fails when a binding drifted', async () => {
+    const { manifest, out } = app(undefined)
+    const missing = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest, '--check'], missing.fake)).toBe(1)
+    expect(missing.err.join('\n')).toContain('is not what ShapeHub serves')
+    await runShapes(['shapes', 'pull', '--manifest', manifest], served().fake)
+    const same = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest, '--check'], same.fake)).toBe(0)
+    writeFileSync(out, expected.replace('name: string', 'name: number'))
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest, '--check'], served().fake)).toBe(1)
+  })
+
+  it('says which kind ShapeHub does not serve, and exits 1', async () => {
+    const { manifest } = app({ Nothing: 'nothing/Nothing' }, { dependencies: { nothing: 'https://hypersona.org/shapehub/nothing/1.0.0' } })
+    const { fake, err } = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(1)
+    expect(err.join('\n')).toContain('answered 404')
+  })
+
+  it('keeps two kinds with the same name apart by their package', async () => {
+    const { manifest } = app({ Todo: 'todo/Todo', OtherTodo: 'other/Todo' }, { dependencies: { todo: TODO, other: `${BASE}/shapes/ruben/other/2.0.0` } })
+    const { fake, calls } = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(0)
+    expect(calls.map(c => c.url)).toContain(`${BASE}/shapes/ruben/other/2.0.0/Todo.schema.json`)
+    expect(readFileSync(join(dirname(manifest), 'src', 'kinds', 'Todo.ts'), 'utf8')).toBe(expected)
+    expect(readFileSync(join(dirname(manifest), 'src', 'kinds', 'OtherTodo.ts'), 'utf8')).toContain(`${BASE}/shapes/ruben/other/2.0.0#Todo`)
+  })
+
+  it('writes a kind of the app\'s own package from its address under the manifest\'s developer', async () => {
+    const board = { name: 'board', version: '1.0.0', files: ['shape/board.ttl'] }
+    const { manifest } = app({ Task: 'board/Task' }, { developer: 'ruben', publish: board })
+    const { fake, calls } = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(1)
+    expect(calls[0]?.url).toBe(`${BASE}/shapes/ruben/board/1.0.0/Task.schema.json`)
+    const { manifest: nameless } = app({ Task: 'board/Task' }, { publish: board })
+    const none = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', nameless], none.fake)).toBe(2)
+    expect(none.calls).toEqual([])
+  })
+
+  it('refuses a developer shape served over plain http', async () => {
+    const { manifest } = app({ Recipe: 'recipes/Recipe' }, { dependencies: { recipes: 'http://shapes.example/shapes/ruben/recipes/1.0.0' } })
+    const { fake, calls } = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(2)
+    expect(calls).toEqual([])
+  })
+
+  it('refuses kinds that are not package/Kind of a known package', async () => {
+    const refused: Record<string, string>[] = [{}, { 'not-a-name': 'todo/Todo' }, { Todo: '#Todo' }, { Todo: IRI }, { Task: 'board/Task' }]
+    for (const kinds of refused) {
+      const { manifest } = app(kinds)
+      const { fake, calls } = served()
+      expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(2)
+      expect(calls).toEqual([])
+    }
+  })
+
+  it('finds a shared kind under the service and a developer kind at its own address', () => {
+    expect(shapeAddress(IRI, BASE)).toEqual({ address: `${BASE}/shapes/todo/1.0.0`, slug: 'todo', version: '1.0.0', name: 'Todo' })
+    expect(shapeAddress(`${BASE}/shapes/ruben/recipes/1.0.0#Recipe`, 'https://other.example'))
+      .toEqual({ address: `${BASE}/shapes/ruben/recipes/1.0.0`, slug: 'recipes', version: '1.0.0', name: 'Recipe' })
+    expect(shapeAddress('https://hypersona.org/shapehub/todo/1.0.0', BASE)).toBeUndefined()
   })
 })

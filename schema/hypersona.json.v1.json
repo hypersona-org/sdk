@@ -1,0 +1,54 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://hypersona.org/schemas/hypersona.json/v1.json",
+  "title": "hypersona.json, manifest version 1",
+  "description": "What a Hypersona app publishes, which packages it depends on, and which kinds it generates typed bindings for. Read by the hypersona CLI of @hypersona-org/sdk.",
+  "type": "object",
+  "required": ["manifestVersion"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string", "description": "Only for editors. The CLI never reads it." },
+    "manifestVersion": { "const": 1, "description": "The version of this manifest format." },
+    "service": { "type": "string", "pattern": "^https?://", "description": "The Hypersona whose ShapeHub pull reads. Default https://app.hypersona.org. check and publish never use it." },
+    "developer": { "$ref": "#/$defs/name", "description": "The developer name the package is published under. The publish credential decides; a different name stops the publish." },
+    "publish": {
+      "type": "object",
+      "description": "The one package the app owns and publishes.",
+      "required": ["name", "version", "files"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "$ref": "#/$defs/name", "description": "The package name, the last segment of its address." },
+        "version": { "type": "string", "pattern": "^\\d+\\.\\d+\\.\\d+$", "description": "MAJOR.MINOR.PATCH. A published version never changes." },
+        "title": { "type": "string" },
+        "description": { "type": "string" },
+        "icon": { "type": "string", "description": "The name of an icon from the catalog's set, such as tasks." },
+        "files": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 }, "description": "The Turtle files with the package's shapes and enumerations, relative to the manifest. Write shapes as <#Name>." }
+      }
+    },
+    "dependencies": {
+      "type": "object",
+      "description": "The packages the app reuses: a short name and the address of one version, such as https://hypersona.org/shapehub/todo/1.4.0. Never published.",
+      "propertyNames": { "$ref": "#/$defs/name" },
+      "additionalProperties": { "type": "string", "pattern": "^https?://[^#?]+/[a-z0-9]+(-[a-z0-9]+)*/\\d+\\.\\d+\\.\\d+/?$" }
+    },
+    "generate": {
+      "type": "object",
+      "description": "The kinds the app gets typed bindings for.",
+      "required": ["kinds"],
+      "additionalProperties": false,
+      "properties": {
+        "folder": { "type": "string", "minLength": 1, "description": "The folder the bindings go to, relative to the manifest. Default src/kinds." },
+        "kinds": {
+          "type": "object",
+          "minProperties": 1,
+          "description": "Binding file name to kind, written package/Kind: the name under publish or a short name under dependencies.",
+          "propertyNames": { "pattern": "^[A-Za-z_$][\\w$]*$" },
+          "additionalProperties": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*/[A-Za-z_][\\w-]*$" }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "name": { "type": "string", "pattern": "^[a-z0-9]+(-[a-z0-9]+)*$" }
+  }
+}
