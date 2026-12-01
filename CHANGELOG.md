@@ -2,7 +2,35 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
-## 0.1.0 (unreleased)
+## 0.1.1 (unreleased)
+
+Home folders, the kinds a collection holds, change feeds and fixes to the offline copy.
+
+### Added
+
+- `Lws.follow(endpoint, topic, onEvent, options)` follows what happens in a topic until its signal aborts, and opens the stream again when it ends. `Lws.subscribeWebhook` and `Lws.webhooks` make and list webhook subscriptions. New types `FollowOptions` and `WebhookSubscription`, and `Storage.webhooks` (#627).
+- `Lws.head(resource)` reads a resource's server-managed links without its body (#669).
+- `TitledContainer.homeOf` names the kinds a folder is the home of, from the server-managed `hs:homeOf` link (#669, THU-761).
+- `TitledContainer.holds` names the kinds a collection holds, from the server-managed `hs:holds` link (#671, THU-762).
+- `Collection.also` lists the other folders that hold documents of the kind, so documents in an older folder still show (#668).
+- `Entity.rest` and the `Rest` type: what a document holds outside its shape, language tags included, kept when the SDK writes the document back (#613).
+
+### Changed
+
+- A collection finds its kind's home through the server's homes endpoint and the Type Index, not by folder title. The server makes the home, titled with the proper plural (People, Memories, Todos), and `Lws.claimHome` asks it to when no home exists yet (#668, THU-759).
+- A collection reads every folder of its kind: the home, the folders marked as holding the kind, and the folders with the kind's old title (#671).
+- `openSync` keeps one event stream per page, shared by every sync on it, and hands it over when the sync holding it closes (#637, #641).
+- The optional peer dependency `@tanstack/db` is now `1.0.0-rc.1.6` (was `1.0.0-rc.1.5`). Apps that use `@hypersona-org/sdk/sync` install that version (#685).
+
+### Fixed
+
+- A change made while the row's insert is still being stored is kept (#611).
+- A document is no longer stripped of the facts outside its shape when the SDK writes it (#613).
+- An unlisted version of your own package is found by its shape address before review (#626).
+
+The offline copy keeps its device key (the shape name plus "s"), so writes made offline with 0.1.0 are stored after the upgrade.
+
+## 0.1.0 (24 Nov 2026)
 
 The first version for developers outside the Hypersona team.
 
