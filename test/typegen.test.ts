@@ -271,14 +271,14 @@ describe('typegen carries SHACL property hints', () => {
   })
 })
 
-describe('README SHACL feature table', () => {
+describe('shape feature table in the docs reference', () => {
   it('matches the typegen feature list', () => {
-    const readmeUrl = new URL('../README.md', import.meta.url)
-    const readme = readFileSync(readmeUrl, 'utf8')
-    const next = withShapeFeatureTable(readme)
-    if (process.env.GENERATE_SUPPORT === '1' && next !== readme) {
-      writeFileSync(readmeUrl, next)
+    const pageUrl = new URL('../../../docs/src/content/docs/reference/typescript-sdk.md', import.meta.url)
+    const page = readFileSync(pageUrl, 'utf8')
+    const next = withShapeFeatureTable(page)
+    if (process.env.GENERATE_SUPPORT === '1' && next !== page) {
+      writeFileSync(pageUrl, next)
     }
-    expect(readFileSync(readmeUrl, 'utf8')).toBe(next)
+    expect(readFileSync(pageUrl, 'utf8')).toBe(next)
   })
 })

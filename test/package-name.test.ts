@@ -17,6 +17,7 @@ function files(dir: string): string[] {
 
 const sources = [
   join(root, 'README.md'),
+  join(root, 'DEVELOPING.md'),
   join(root, 'CHANGELOG.md'),
   join(root, 'scripts', 'prepublish-check.mjs'),
   ...files(join(root, 'skill')),

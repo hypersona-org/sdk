@@ -1,4 +1,4 @@
-// Source for the typegen tests and for the SHACL feature table in README.md.
+// Source for the typegen tests and for the shape feature table in docs/src/content/docs/reference/typescript-sdk.md.
 // Add a construct here. The test runs it. npm run generate:support rewrites the table.
 
 export const SHAPE_FEATURE_START = '<!-- generated:typegen-shape-features -->'
@@ -308,7 +308,7 @@ export function withShapeFeatureTable(readme: string, table = renderShapeFeature
   const start = readme.indexOf(SHAPE_FEATURE_START)
   const end = readme.indexOf(SHAPE_FEATURE_END)
   if (start < 0 || end < start) {
-    throw new Error(`README is missing the ${SHAPE_FEATURE_START} markers`)
+    throw new Error(`The page is missing the ${SHAPE_FEATURE_START} markers`)
   }
   return `${readme.slice(0, start + SHAPE_FEATURE_START.length)}\n${table}\n${readme.slice(end)}`
 }
