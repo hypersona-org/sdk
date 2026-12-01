@@ -413,6 +413,24 @@ describe('asking for kinds of data at Connect (fake OP)', () => {
     expect(op.requests.some(r => r.url === `${BASE}/par`)).toBe(false)
   })
 
+  it('refuses two different purposes before pushing anything, as the server would', async () => {
+    const ENTRY = 'https://hypersona.org/shapehub/journal/1.0.0#Entry'
+    const twice = new FakeOp({ par: true })
+    const refused = new OAuthSession({
+      issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: twice.fetch,
+      access: [{ datatypes: [TODO], actions: ['read'], purpose: 'Keep your to-dos' }, { datatypes: [ENTRY], actions: ['read'], purpose: 'Write the day\'s entry' }],
+    })
+    await expect(refused.start()).rejects.toThrow(/more than one purpose/)
+    expect(twice.requests.some(r => r.url === `${BASE}/par`)).toBe(false)
+    const same = new FakeOp({ par: true })
+    const fine = new OAuthSession({
+      issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: same.fetch,
+      access: [{ datatypes: [TODO], actions: ['read'], purpose: 'Keep your days' }, { datatypes: [ENTRY], actions: ['read'], purpose: 'Keep your days' }],
+    })
+    await fine.start()
+    expect(same.requests.some(r => r.url === `${BASE}/par`)).toBe(true)
+  })
+
   it('starts nothing when the server names no endpoint, names one elsewhere, or refuses', async () => {
     for (const [options, code] of [
       [{}, 'discovery_failed'],

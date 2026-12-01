@@ -1,6 +1,8 @@
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { assemblePackage, parseManifest, resolveKind, withoutTrailingSlash, type Manifest } from './manifest.js'
+import { Parser } from 'n3'
+import type { Quad, Term } from 'n3'
 import { generateShapeModule } from './typegen.js'
 
 /** What the command reads and writes, so that a test can stand in for the network, the disk and the terminal. */
@@ -9,6 +11,8 @@ export interface ShapesIo {
   env: Record<string, string | undefined>
   out: (line: string) => void
   err: (line: string) => void
+  /** Waits before a retry. Default: a timer. */
+  sleep?: (ms: number) => Promise<void>
 }
 
 interface Finding { code: string, message: string }
@@ -23,13 +27,20 @@ interface Report {
   errors?: Finding[]
   hints?: Finding[]
   changes?: Change[]
+  /** True when the call stores, or would store, a draft. */
+  draft?: boolean
+  /** True when a draft of the caller is at the address, which the call replaces. */
+  replacesDraft?: boolean
 }
+/** A version as the service lists it after a release. */
+interface Released { address?: string, status?: string, review?: string }
 interface Problem { detail?: string, code?: string, errors?: Finding[], hints?: Finding[] }
 
 const USAGE = `Usage:
   hypersona shapes init <file> --developer <name> --package <name> [--base <url>]
-  hypersona shapes check [<file>] [--manifest <file>] [--base <url>]
-  hypersona shapes publish [<file>] [--manifest <file>] [--base <url>]
+  hypersona shapes check [<file>] [--manifest <file>] [--base <url>] [--draft]
+  hypersona shapes publish [<file>] [--manifest <file>] [--base <url>] [--draft]
+  hypersona shapes release [--manifest <file>] [--package <name> --version <version>] [--base <url>]
   hypersona shapes build [--manifest <file>] [--developer <name>] [--base <url>] [--out <file>]
   hypersona shapes pull [--manifest <file>] [--developer <name>] [--base <url>] [--check]
 
@@ -38,6 +49,13 @@ and the publish credential from HYPERSONA_PUBLISH_TOKEN. Without <file>, they
 build the package under "publish" in hypersona.json (or --manifest): its files
 with relative IRIs resolved against the version's address, under the developer
 name of the credential.
+
+publish --draft saves the package as a draft at the address of its version. Only
+your own account can use a draft, and publishing it again replaces it. release
+fixes the draft as the published version, which never changes: the package and
+version under "publish" in the manifest, or --package and --version. publish
+without --draft publishes at once, and fixes a draft that is at that version
+with the package it sends.
 
 build writes that package's Turtle (to --out, or prints it) without sending it.
 
@@ -57,8 +75,10 @@ export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
   const [group, command, ...args] = argv
   const named = args[0] !== undefined && !args[0].startsWith('--') ? args[0] : undefined
   const options = flags(named === undefined ? args : args.slice(1))
-  if (group !== 'shapes' || !command || !['init', 'check', 'publish', 'pull', 'build'].includes(command) || !options
-    || (command === 'init' && !named) || ((command === 'pull' || command === 'build') && named)) {
+  if (group !== 'shapes' || !command || !['init', 'check', 'publish', 'release', 'pull', 'build'].includes(command) || !options
+    || (command === 'init' && !named) || (['pull', 'build', 'release'].includes(command) && named)
+    || (options['draft'] && command !== 'check' && command !== 'publish')
+    || (options['version'] !== undefined && command !== 'release')) {
     io.err(USAGE)
     return 2
   }
@@ -73,22 +93,14 @@ export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
   if (command === 'build') {
     return build(manifestFile, base, options['developer'], options['out'], io)
   }
-  return send(command as 'check' | 'publish', named, manifestFile, base, io)
+  if (command === 'release') {
+    return release(manifestFile, options['package'], options['version'], base, io)
+  }
+  return send(command as 'check' | 'publish', options['draft'] === 'true', named, manifestFile, base, io)
 }
 
-/** Checks or publishes the package in `file`, or the one the manifest describes when no file is given. */
-async function send(command: 'check' | 'publish', file: string | undefined, manifestFile: string, base: string, io: ShapesIo): Promise<number> {
-  // The address comes from --base or HYPERSONA_BASE_URL only, never from the manifest: check and publish send the
-  // publish credential, and a repository's hypersona.json must not decide where it goes.
-  let manifest: Manifest | undefined
-  if (file === undefined) {
-    manifest = readManifest(manifestFile, io)
-    if (!manifest) return 2
-    if (!manifest.publish) {
-      io.err(`Give the package file, or describe the package under "publish" in ${manifestFile}.`)
-      return 2
-    }
-  }
+/** The address to send the publish credential to and the credential, or the exit code after saying what is missing. */
+function destination(base: string, io: ShapesIo): { token: string } | number {
   if (!base) {
     io.err('Give the service address with --base or HYPERSONA_BASE_URL.')
     return 2
@@ -102,20 +114,38 @@ async function send(command: 'check' | 'publish', file: string | undefined, mani
     io.err('Set HYPERSONA_PUBLISH_TOKEN to a publish credential. Make one in the developer area.')
     return 2
   }
-  const turtle = manifest ? await manifestTurtle(manifestFile, manifest, base, token, io) : fileTurtle(file!, io)
-  if (typeof turtle === 'number') return turtle
-  return post(command, base, token, turtle, io)
+  return { token }
 }
 
-/** Sends the package to the service, with the credential, and prints what it answered. */
-async function post(command: 'check' | 'publish', base: string, token: string, turtle: string, io: ShapesIo): Promise<number> {
+/** Fixes a draft as the published version: the manifest's package and version, or the ones named. */
+async function release(manifestFile: string, named: string | undefined, version: string | undefined, base: string, io: ShapesIo): Promise<number> {
+  if ((named === undefined) !== (version === undefined)) {
+    io.err('Give both --package and --version, or neither to release the package under "publish" in the manifest.')
+    return 2
+  }
+  let slug = named
+  if (slug === undefined) {
+    // As for check and publish, the manifest names the package and never the address the credential goes to.
+    const manifest = readManifest(manifestFile, io)
+    if (!manifest) return 2
+    if (!manifest.publish) {
+      io.err(`Give --package and --version, or describe the package under "publish" in ${manifestFile}.`)
+      return 2
+    }
+    slug = manifest.publish.name
+    version = manifest.publish.version
+  }
+  const to = destination(base, io)
+  if (typeof to === 'number') return to
+  // The version's address holds the developer name, which the service tells for the publish credential.
+  const developer = await developerOf(base, to.token, io)
+  if (!developer) return 1
   let response: Response
   try {
-    response = await io.fetch(`${base}/shapes${command === 'check' ? '/checks' : ''}`, {
-      method: 'POST',
-      headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'text/turtle', 'Accept': 'application/json' },
-      body: turtle,
-      // The credential goes to the address that was given and nowhere else.
+    response = await io.fetch(`${base}/shapes/${encodeURIComponent(developer)}/${encodeURIComponent(slug)}/${encodeURIComponent(version!)}`, {
+      method: 'PATCH',
+      headers: { 'Authorization': `Bearer ${to.token}`, 'Content-Type': 'application/merge-patch+json', 'Accept': 'application/json' },
+      body: JSON.stringify({ status: 'published' }),
       redirect: 'error',
     })
   }
@@ -123,11 +153,146 @@ async function post(command: 'check' | 'publish', base: string, token: string, t
     io.err(`Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
     return 1
   }
-  const body = await json(response)
-  if (response.status === 200 || response.status === 201) {
-    return report(body as Report, command === 'publish', io)
+  const body = await json(response) as Released & Problem
+  if (response.status !== 200) {
+    return refused(body, response.status, io)
   }
-  return refused(body as Problem, response.status, io)
+  io.out(`Released ${body.address}`)
+  io.out(body.review === 'reviewed'
+    ? 'It never changes from here. Hypersona reviewed it, so it is listed for everyone.'
+    : 'It never changes from here. Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.')
+  return 0
+}
+
+/** Checks or publishes the package in `file`, or the one the manifest describes when no file is given. */
+async function send(command: 'check' | 'publish', draft: boolean, file: string | undefined, manifestFile: string, base: string, io: ShapesIo): Promise<number> {
+  // The address comes from --base or HYPERSONA_BASE_URL only, never from the manifest: check and publish send the
+  // publish credential, and a repository's hypersona.json must not decide where it goes.
+  let manifest: Manifest | undefined
+  if (file === undefined) {
+    manifest = readManifest(manifestFile, io)
+    if (!manifest) return 2
+    if (!manifest.publish) {
+      io.err(`Give the package file, or describe the package under "publish" in ${manifestFile}.`)
+      return 2
+    }
+  }
+  const to = destination(base, io)
+  if (typeof to === 'number') return to
+  const turtle = manifest ? await manifestTurtle(manifestFile, manifest, base, to.token, io) : fileTurtle(file!, io)
+  if (typeof turtle === 'number') return turtle
+  return post(command, draft, base, to.token, turtle, io)
+}
+
+/**
+ * Sends the package to the service, with the credential, and prints what it answered. A check and a publish are a
+ * POST. A draft is a PUT to the address of its version, which a check names first.
+ */
+async function post(command: 'check' | 'publish', draft: boolean, base: string, token: string, turtle: string, io: ShapesIo): Promise<number> {
+  const saves = command === 'publish' && draft
+  let response: Response
+  let body: Report & Problem
+  try {
+    response = await deliver(`${base}/shapes${saves || command === 'check' ? '/checks' : ''}`, 'POST', token, turtle, io)
+    body = await json(response) as Report & Problem
+    if (saves && response.status === 200 && body.ok) {
+      const address = body.address
+      if (typeof address !== 'string' || !address.startsWith(`${base}/shapes/`)) {
+        io.err(`The service named no address under ${base}/shapes/ for this version. Nothing was saved.`)
+        return 1
+      }
+      response = await deliver(address, 'PUT', token, turtle, io)
+      body = await json(response) as Report & Problem
+    }
+  }
+  catch (error) {
+    io.err(`Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
+    return 1
+  }
+  if (onlyVersionExists(body)) {
+    return (await alreadyPublished(turtle, base, io)) ?? refused(body, response.status, io)
+  }
+  if (response.status === 200 || response.status === 201) {
+    // The words are those of what was asked: a check never stores, so the service does not say draft for one.
+    return report({ ...body, draft }, command === 'publish', io)
+  }
+  return refused(body, response.status, io)
+}
+
+function deliver(url: string, method: 'POST' | 'PUT', token: string, turtle: string, io: ShapesIo): Promise<Response> {
+  return io.fetch(url, {
+    method,
+    headers: { 'Authorization': `Bearer ${token}`, 'Content-Type': 'text/turtle', 'Accept': 'application/json' },
+    body: turtle,
+    // The credential goes to the address that was given and nowhere else.
+    redirect: 'error',
+  })
+}
+
+/** True when the one thing the service holds against the package is that its version is already published. */
+function onlyVersionExists(body: Report & Problem): boolean {
+  const errors = body.errors ?? []
+  return errors.length === 0 ? body.code === 'version_exists' : errors.length === 1 && errors[0]!.code === 'version_exists'
+}
+
+/**
+ * A version that is already published is fine when it holds the same statements as the package: running check or
+ * publish again then does nothing. Undefined when that cannot be told, so the service's refusal is printed.
+ */
+async function alreadyPublished(turtle: string, base: string, io: ShapesIo): Promise<number | undefined> {
+  const local = statements(turtle)
+  const address = local && versionAddress(local)
+  if (!local || !address?.startsWith(`${base}/shapes/`)) return undefined
+  let served: Set<string> | undefined
+  try {
+    // No credential: a published version is public.
+    const response = await io.fetch(address, { headers: { Accept: 'text/turtle' }, redirect: 'error' })
+    served = response.ok ? statements(await response.text()) : undefined
+  }
+  catch {
+    served = undefined
+  }
+  if (!served) return undefined
+  if (served.size === local.size && [...local].every((statement) => served.has(statement))) {
+    io.out(`${address} is already published with the same package. Nothing to do.`)
+    return 0
+  }
+  io.err(`${address} is already published, and this package differs from it. A published version never changes: raise the version.`)
+  return 1
+}
+
+/** The statements of a Turtle document, one string each, or undefined when it has blank nodes or does not parse. */
+function statements(turtle: string): Set<string> | undefined {
+  let quads: Quad[]
+  try {
+    quads = new Parser({ format: 'text/turtle' }).parse(turtle)
+  }
+  catch {
+    return undefined
+  }
+  const term = (t: Term): string | undefined => {
+    if (t.termType === 'NamedNode') return `<${t.value}>`
+    if (t.termType === 'Literal') return `${JSON.stringify(t.value)}^^<${t.datatype.value}>@${t.language}`
+    return undefined
+  }
+  const keys = new Set<string>()
+  for (const q of quads) {
+    const parts = [term(q.subject), term(q.predicate), term(q.object)]
+    if (parts.includes(undefined)) return undefined
+    keys.add(parts.join(' '))
+  }
+  return keys
+}
+
+/** The address of the version a package describes: its hsd:Package node and hsd:packageVersion. */
+function versionAddress(keys: Set<string>): string | undefined {
+  const PACKAGE = ' <http://www.w3.org/1999/02/22-rdf-syntax-ns#type> <https://hypersona.org/sdk/domain#Package>'
+  const homes = [...keys].filter((k) => k.endsWith(PACKAGE)).map((k) => k.slice(1, k.indexOf('>')))
+  if (homes.length !== 1) return undefined
+  const prefix = `<${homes[0]}> <https://hypersona.org/sdk/domain#packageVersion> "`
+  const version = [...keys].find((k) => k.startsWith(prefix))
+  if (!version) return undefined
+  return `${homes[0]}/${JSON.parse(version.slice(prefix.length - 1, version.indexOf('^^')))}`
 }
 
 /** The manifest's package, built under the developer name of the publish credential, or the exit code. */
@@ -182,10 +347,7 @@ function report(result: Report, published: boolean, io: ShapesIo): number {
   if (!result.ok) {
     return 1
   }
-  io.out(published ? `Published ${result.address}` : `${result.slug} ${result.version} is fine. It would be published at ${result.address}`)
-  if (published) {
-    io.out('Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.')
-  }
+  for (const line of outcome(result, published)) io.out(line)
   const changes = result.changes ?? []
   if (result.previous) {
     io.out(changes.length === 0 ? `No changes against ${result.previous}.` : `Changes against ${result.previous}:`)
@@ -196,6 +358,26 @@ function report(result: Report, published: boolean, io: ShapesIo): number {
     io.out(`  ${change.change} ${what}${detail}`)
   }
   return 0
+}
+
+/** What a check would do, or what a publish did, in the words of a draft or of a published version. */
+function outcome(result: Report, published: boolean): string[] {
+  const { address, draft, replacesDraft } = result
+  if (!published) {
+    const fine = `${result.slug} ${result.version} is fine.`
+    if (draft) return [`${fine} It would ${replacesDraft ? 'replace your draft' : 'be saved as a draft'} at ${address}`]
+    return [`${fine} It would be published at ${address}${replacesDraft ? ', in place of your draft there' : ''}`]
+  }
+  if (draft) {
+    return [
+      `${replacesDraft ? 'Replaced' : 'Saved'} the draft ${address}`,
+      'Only your own account can use it. Publish it with --draft again to replace it, or fix it with: hypersona shapes release',
+    ]
+  }
+  return [
+    `Published ${address}${replacesDraft ? ', in place of your draft there' : ''}`,
+    'Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.',
+  ]
 }
 
 function findings(errors: Finding[], hints: Finding[], io: ShapesIo): void {
@@ -264,13 +446,13 @@ function flags(rest: string[]): Record<string, string> | undefined {
   const values: Record<string, string> = {}
   for (let i = 0; i < rest.length; i += 2) {
     const key = rest[i]
-    if (key === '--check') {
-      values['check'] = 'true'
+    if (key === '--check' || key === '--draft') {
+      values[key.slice(2)] = 'true'
       i -= 1
       continue
     }
     const value = rest[i + 1]
-    if (!key || !['--base', '--developer', '--package', '--manifest', '--out'].includes(key) || value === undefined) {
+    if (!key || !['--base', '--developer', '--package', '--manifest', '--out', '--version'].includes(key) || value === undefined) {
       return undefined
     }
     values[key.slice(2)] = value
@@ -468,11 +650,17 @@ function settle({ shape, out, where }: Target, generated: string, check: boolean
   return true
 }
 
-async function fetchJson(io: ShapesIo, url: string): Promise<unknown> {
+/** Waits before each retry of a shape file that answered 404: a version published a moment ago can still be on its way. */
+const RETRIES_MS = [2000, 4000, 8000]
+
+async function fetchJson(io: ShapesIo, url: string, attempt = 0): Promise<unknown> {
   // No credential: ShapeHub serves shapes to anyone.
   const response = await io.fetch(url, { headers: { Accept: 'application/json, application/ld+json, application/schema+json' }, redirect: 'error' })
-  if (!response.ok) throw new Error(`${url} answered ${response.status}`)
-  return response.json()
+  if (response.ok) return response.json()
+  const wait = RETRIES_MS[attempt]
+  if (response.status !== 404 || wait === undefined) throw new Error(`${url} answered ${response.status}`)
+  await (io.sleep ?? ((ms: number) => new Promise<void>((done) => setTimeout(done, ms))))(wait)
+  return fetchJson(io, url, attempt + 1)
 }
 
 async function json(response: Response): Promise<unknown> {

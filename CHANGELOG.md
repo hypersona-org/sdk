@@ -9,6 +9,10 @@ All notable changes to `@hypersona-org/sdk`. The package follows [semantic versi
 - `hypersona.json`, manifest version 1: the package an app publishes (`publish`), the packages it depends on (`dependencies`) and the kinds it gets typed bindings for (`generate`, each written `package/Kind`). The JSON Schema for editors is at https://hypersona.org/schemas/hypersona.json/v1.json.
 - `hypersona shapes pull` writes the binding of each kind under `generate` from the JSON Schema and JSON-LD context ShapeHub serves. `--check` fails when a binding drifted.
 - `hypersona shapes build`, and `check` and `publish` without a file, build the package under `publish` from Turtle files with relative IRIs, for the address of the service and the developer name of the publish credential.
+- `hypersona shapes check` and `publish` of a version that is already published succeed when the published package is the same, and say to raise the version when it differs.
+- `OAuthSession.start` refuses `access` with two different purposes before it sends anything, as the server would.
+- `hypersona shapes pull` retries a shape file that answers 404 for a few seconds.
+- `hypersona shapes publish --draft` saves a version as a draft that only your own account can use and that the next `publish --draft` replaces, and `hypersona shapes release` fixes it as the published version. `check --draft` checks a package as a draft.
 
 ## 0.1.1 (unreleased)
 

@@ -909,6 +909,10 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
   if (asked.length === 0) {
     throw new TypeError('access names no kinds of data: leave it out to ask for none')
   }
+  // The consent page shows one purpose for the whole request, and the server refuses two different ones.
+  if (new Set(asked.map(item => item.purpose).filter(p => p !== undefined)).size > 1) {
+    throw new TypeError('access gives more than one purpose: give the purpose on one entry, or the same purpose on each')
+  }
   body.set('authorization_details', JSON.stringify(asked.map(item => ({
     type: PERSONA_DATA,
     datatypes: item.datatypes,
