@@ -10,7 +10,9 @@ if (pkg.license !== 'Apache-2.0') missing.push('licence is not Apache-2.0')
 // (an email or a public tracker) before the first publish.
 if (pkg.bugs === undefined) missing.push('no support contact: set "bugs" to a public URL or email')
 const changelog = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8')
-if (!changelog.includes(`## ${pkg.version}`)) missing.push(`CHANGELOG.md has no "## ${pkg.version}" entry`)
+// release-please writes `## [X.Y.Z](compare link) (date)`; a section written by hand reads `## X.Y.Z`.
+if (!changelog.includes(`## ${pkg.version}`) && !changelog.includes(`## [${pkg.version}]`))
+  missing.push(`CHANGELOG.md has no "## ${pkg.version}" entry`)
 
 if (missing.length > 0) {
   console.error(`Not ready to publish ${pkg.name} ${pkg.version}:\n- ${missing.join('\n- ')}`)

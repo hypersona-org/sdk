@@ -31,7 +31,9 @@ for (const [entry, target] of Object.entries(pkg.exports)) {
 }
 for (const bin of Object.values(pkg.bin)) assert.ok(files.has(bin.replace(/^\.\//u, '')), `bin ${bin} is not packed`)
 // The changelog names the version that installs.
-assert.ok(readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8').includes(`## ${pkg.version}`), 'CHANGELOG.md does not name this version')
+// release-please writes `## [X.Y.Z](compare link) (date)`; a section written by hand reads `## X.Y.Z`.
+const changelog = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf8')
+assert.ok(changelog.includes(`## ${pkg.version}`) || changelog.includes(`## [${pkg.version}]`), 'CHANGELOG.md does not name this version')
 // The Connect and OAuth entries load with no dependency, for a page without a bundler.
 for (const entry of ['dist/oauth.js', 'dist/connect.js', 'dist/generated/connect-assets.js']) {
   const source = readFileSync(new URL(`../${entry}`, import.meta.url), 'utf8')
