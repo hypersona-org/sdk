@@ -27,9 +27,23 @@
     },
     "dependencies": {
       "type": "object",
-      "description": "The packages the app reuses: a short name and the address of one version, such as https://hypersona.org/shapehub/todo/1.4.0. Never published.",
+      "description": "The packages the app reuses, by short name: the address of one version, such as https://hypersona.org/shapehub/todo/1.4.0, or a package and a range of versions, which hypersona.lock.json pins to one version. Never published.",
       "propertyNames": { "$ref": "#/$defs/name" },
-      "additionalProperties": { "type": "string", "pattern": "^https?://[^#?]+/[a-z0-9]+(-[a-z0-9]+)*/\\d+\\.\\d+\\.\\d+/?$" }
+      "additionalProperties": {
+        "oneOf": [
+          { "type": "string", "pattern": "^https?://[^#?]+/[a-z0-9]+(-[a-z0-9]+)*/\\d+\\.\\d+\\.\\d+/?$", "description": "The address of one version." },
+          {
+            "type": "object",
+            "description": "A package and the versions the app takes.",
+            "required": ["package", "version"],
+            "additionalProperties": false,
+            "properties": {
+              "package": { "type": "string", "pattern": "^https?://[^#?]+/[a-z0-9]+(-[a-z0-9]+)*/?$", "description": "The package's address without a version, such as https://hypersona.org/shapehub/todo." },
+              "version": { "type": "string", "pattern": "^(latest|\\*|x|[\\^~]?\\d+(\\.(\\d+|x|\\*))?(\\.(\\d+|x|\\*))?)$", "description": "A version or a range, as npm reads it: 1.4.0, ^1.4.0, ~1.4.2, 1.x or latest." }
+            }
+          }
+        ]
+      }
     },
     "generate": {
       "type": "object",

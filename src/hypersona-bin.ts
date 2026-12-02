@@ -1,7 +1,7 @@
 #!/usr/bin/env node
-import { runShapes } from './shapes-cli.js'
+import { runCli } from './project-cli.js'
 
-process.exitCode = await runShapes(process.argv.slice(2), {
+process.exitCode = await runCli(process.argv.slice(2), {
   fetch,
   env: process.env,
   out: line => console.log(line),

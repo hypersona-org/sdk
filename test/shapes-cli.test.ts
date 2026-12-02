@@ -159,7 +159,7 @@ describe('hypersona shapes (fake service)', () => {
     const written = readFileSync(file, 'utf8')
     expect(written).toContain(`<${BASE}/shapes/ruben/recipes> a hsd:Package`)
     expect(written).toContain(`@prefix :       <${BASE}/shapes/ruben/recipes/0.1.0#> .`)
-    expect(out[0]).toContain('hypersona shapes check')
+    expect(out[0]).toContain('hypersona check')
     expect(await runShapes(['shapes', 'init', file, '--developer', 'ruben', '--package', 'recipes'], fake)).toBe(1)
     expect(readFileSync(file, 'utf8')).toBe(written)
     expect(await runShapes(['shapes', 'init', file + '2', '--developer', 'Ruben', '--package', 'recipes'], fake)).toBe(2)

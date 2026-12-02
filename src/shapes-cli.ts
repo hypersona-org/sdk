@@ -4,6 +4,7 @@ import { assemblePackage, parseManifest, resolveKind, withoutTrailingSlash, type
 import { Parser } from 'n3'
 import type { Quad, Term } from 'n3'
 import { generateShapeModule } from './typegen.js'
+import { LOCK_FILE, lockFileOf, majorMove, readLock, resolveDependencies, writeLock } from './resolve.js'
 
 /** What the command reads and writes, so that a test can stand in for the network, the disk and the terminal. */
 export interface ShapesIo {
@@ -36,13 +37,52 @@ interface Report {
 interface Released { address?: string, status?: string, review?: string }
 interface Problem { detail?: string, code?: string, errors?: Finding[], hints?: Finding[] }
 
-const USAGE = `Usage:
-  hypersona shapes init <file> --developer <name> --package <name> [--base <url>]
-  hypersona shapes check [<file>] [--manifest <file>] [--base <url>] [--draft]
-  hypersona shapes publish [<file>] [--manifest <file>] [--base <url>] [--draft]
-  hypersona shapes release [--manifest <file>] [--package <name> --version <version>] [--base <url>]
-  hypersona shapes build [--manifest <file>] [--developer <name>] [--base <url>] [--out <file>]
-  hypersona shapes pull [--manifest <file>] [--developer <name>] [--base <url>] [--check]
+export const USAGE = `Usage:
+  hypersona init [--publish <package>] [--developer <name>] [--base <url>] [--manifest <file>]
+  hypersona search [<words>...] [--base <url>] [--limit <n>]
+  hypersona add <package>[@<version>] [<Kind>...] [--as <name>] [--exact] [--manifest <file>] [--base <url>] [--no-pull]
+  hypersona update [<name>[@<version>]...] [--manifest <file>] [--base <url>] [--no-pull]
+  hypersona pull [--manifest <file>] [--developer <name>] [--base <url>] [--check]
+  hypersona check [<file>] [--manifest <file>] [--base <url>] [--draft]
+  hypersona publish [<file>] [--manifest <file>] [--base <url>] [--draft]
+  hypersona release [--manifest <file>] [--package <name> --version <version>] [--base <url>]
+  hypersona build [--manifest <file>] [--developer <name>] [--base <url>] [--out <file>]
+
+Every command takes --json: it then prints one JSON object, also when it fails.
+The exit code is 0 when fine, 1 when refused or failed, 2 on wrong usage.
+
+init writes hypersona.json, and with --publish a package of your own with one
+shape to start from. It never asks anything and never overwrites a file.
+
+search lists the packages ShapeHub lists for everyone whose name, title,
+description or kinds match every word, with each package's newest version, its
+kinds and the add command for it. Without words it lists them all.
+
+add puts a package under "dependencies" in hypersona.json (it writes the file
+when there is none), its kinds under "generate", and then pulls their bindings.
+<package> is a name, such as todo, a developer's package, such as acme/recipes,
+or the address of one version or one kind. A name is written as the package's
+address and a range of versions, as npm reads it: the one given after @ (1.4.0,
+^1.4, ~1.4.2, 1.x), or ^ and the newest version. --exact writes the newest
+version that matches as one version. hypersona.lock.json pins the version each
+range resolved to; commit it. An address is written as that exact address, also
+for a draft. Name kinds to add only those; without, every kind of the package is
+added, except kinds of file, which you read and write with fileCollection.
+Adding a package again changes its range.
+
+update resolves each range, or the ones named, again to the newest version the
+range takes, and pulls again. <name>@<version> sets a new range first, and turns
+a dependency pinned to one address into a range; such a dependency is otherwise
+kept. Moving to another major version means other kinds for consent, and says so.
+
+pull writes a typed binding for each kind under "generate", from the JSON Schema
+and JSON-LD context ShapeHub serves, sending no credential, at the versions
+hypersona.lock.json pins (it pins a range that is not pinned yet). With --check
+it writes nothing and exits 1 when a binding is not what ShapeHub serves or a
+range is not pinned.
+
+search, add, update and pull read the service from --base, HYPERSONA_BASE_URL or
+"service" in the manifest, default https://app.hypersona.org.
 
 check and publish read the service address from --base or HYPERSONA_BASE_URL,
 and the publish credential from HYPERSONA_PUBLISH_TOKEN. Without <file>, they
@@ -59,13 +99,11 @@ with the package it sends.
 
 build writes that package's Turtle (to --out, or prints it) without sending it.
 
-pull writes a typed binding for each kind under "generate", from the JSON Schema
-and JSON-LD context ShapeHub serves, sending no credential. With --check it
-writes nothing and exits 1 when a binding is not what ShapeHub serves.`
+The older spelling hypersona shapes <command> still works.`
 
 export type { Manifest } from './manifest.js'
 
-const DEFAULT_BASE = 'https://app.hypersona.org'
+export const DEFAULT_BASE = 'https://app.hypersona.org'
 const SHAPEHUB = 'https://hypersona.org/shapehub/'
 
 const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/
@@ -328,7 +366,7 @@ function refused(problem: Problem, status: number, io: ShapesIo): number {
 }
 
 /** The publish credential travels in a header, so the address is https, or http on this computer. */
-function safeAddress(base: string): boolean {
+export function safeAddress(base: string): boolean {
   let url: URL
   try {
     url = new URL(base)
@@ -405,7 +443,7 @@ function init(file: string, options: Record<string, string>, base: string, io: S
     return 1
   }
   writeFileSync(file, starter(base, developer, slug))
-  io.out(`Wrote ${file}. Edit it, then run: hypersona shapes check ${file}`)
+  io.out(`Wrote ${file}. Edit it, then run: hypersona check ${file}`)
   return 0
 }
 
@@ -565,7 +603,12 @@ export function shapeAddress(iri: string, base: string): { address: string, slug
   return { address, slug, version, name }
 }
 
-async function pull(file: string, given: string, developerFlag: string | undefined, check: boolean, io: ShapesIo): Promise<number> {
+/**
+ * Writes, or with check compares, the binding of each kind under "generate". `only` keeps the bindings named, so
+ * add and update pull what they changed and nothing else. `written` collects the files written.
+ */
+export async function pull(file: string, given: string, developerFlag: string | undefined, check: boolean, io: ShapesIo,
+  only?: string[], written?: string[]): Promise<number> {
   const manifest = readManifest(file, io)
   if (!manifest) return 2
   const base = given || withoutTrailingSlash(manifest.service ?? '') || DEFAULT_BASE
@@ -573,16 +616,19 @@ async function pull(file: string, given: string, developerFlag: string | undefin
     io.err(`The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
     return 2
   }
-  const kinds = Object.entries(manifest.generate?.kinds ?? {})
+  const kinds = Object.entries(manifest.generate?.kinds ?? {}).filter(([name]) => !only || only.includes(name))
   if (kinds.length === 0) {
+    if (only) return 0
     io.err(`${file} lists no kinds under "generate".`)
     return 2
   }
   const developer = developerFlag ?? manifest.developer
   const folder = manifest.generate?.folder ?? 'src/kinds'
+  const resolved = await pinned(file, manifest, base, check, io)
+  if (!resolved) return check ? 1 : 2
   const targets: Target[] = []
   for (const [name, kind] of kinds) {
-    const target = targetOf(name, kind, manifest, base, developer, join(dirname(file), folder, `${name}.ts`), io)
+    const target = targetOf(name, kind, { manifest, base, developer, resolved }, join(dirname(file), folder, `${name}.ts`), io)
     if (!target) return 2
     targets.push(target)
   }
@@ -592,6 +638,7 @@ async function pull(file: string, given: string, developerFlag: string | undefin
   targets.forEach((target, i) => {
     const generated = modules[i]
     if (generated === undefined || !settle(target, generated, check, io)) failed++
+    else if (!check) written?.push(target.out)
   })
   if (check && failed === 0) io.out(`Every binding matches what ShapeHub serves.`)
   return failed === 0 ? 0 : 1
@@ -599,11 +646,41 @@ async function pull(file: string, given: string, developerFlag: string | undefin
 
 interface Target { shape: string, out: string, where: NonNullable<ReturnType<typeof shapeAddress>> }
 
+/**
+ * The version each dependency with a range resolves to, from hypersona.lock.json, which it writes when a range is not
+ * pinned yet. With check it writes nothing and fails when the lock does not pin every range.
+ */
+async function pinned(file: string, manifest: Manifest, base: string, check: boolean, io: ShapesIo): Promise<Record<string, string> | undefined> {
+  const lockFile = lockFileOf(file)
+  try {
+    const lock = readLock(lockFile)
+    const resolution = await resolveDependencies(manifest, lock, base, io, { frozen: check })
+    if (resolution.changed && check) {
+      io.err(`${lockFile} pins dependencies the manifest no longer asks for. Run hypersona pull, and commit ${LOCK_FILE}.`)
+      return undefined
+    }
+    if (resolution.changed) {
+      writeLock(lockFile, resolution.lock)
+      io.out(`Wrote ${lockFile}`)
+    }
+    for (const move of resolution.majors) io.err(majorMove(move.name, move.from, move.to)!)
+    return resolution.resolved
+  }
+  catch (error) {
+    io.err(error instanceof Error ? error.message : String(error))
+    return undefined
+  }
+}
+
 /** Where one `generate.kinds` entry is served and where its binding goes, or undefined after saying what is wrong. */
-function targetOf(name: string, kind: string, manifest: Manifest, base: string, developer: string | undefined, out: string, io: ShapesIo): Target | undefined {
+/** What a kind of the manifest is read against: the manifest, the service, the developer and the resolved ranges. */
+interface KindContext { manifest: Manifest, base: string, developer: string | undefined, resolved: Record<string, string> }
+
+function targetOf(name: string, kind: string, { manifest, base, developer, resolved }: KindContext, out: string,
+  io: ShapesIo): Target | undefined {
   let shape: string
   try {
-    shape = resolveKind(kind, manifest, base, developer)
+    shape = resolveKind(kind, manifest, base, developer, resolved)
   }
   catch (error) {
     io.err(`"generate.kinds.${name}": ${error instanceof Error ? error.message : String(error)}`)
@@ -641,7 +718,7 @@ function settle({ shape, out, where }: Target, generated: string, check: boolean
   if (check) {
     const current = existsSync(out) ? readFileSync(out, 'utf8') : undefined
     if (current === generated) return true
-    io.err(`${out} is not what ShapeHub serves for ${shape}. Run: hypersona shapes pull`)
+    io.err(`${out} is not what ShapeHub serves for ${shape}. Run: hypersona pull`)
     return false
   }
   mkdirSync(dirname(out), { recursive: true })

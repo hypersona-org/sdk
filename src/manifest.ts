@@ -3,6 +3,7 @@
 // writes the hsd:Package node from the manifest, so the same files publish to staging and production.
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad } from 'n3'
+import { matcher } from './versions.js'
 
 /** The manifest versions this SDK reads. A newer SDK may read more; an older one refuses a version it does not know. */
 export const MANIFEST_VERSIONS = [1] as const
@@ -21,8 +22,11 @@ export interface Manifest {
   developer?: string
   /** The one package the app owns and publishes, if any. */
   publish?: PackageSpec
-  /** The packages the app reuses: a short name and the address of one version. Never published. */
-  dependencies?: Record<string, string>
+  /**
+   * The packages the app reuses, by short name: the address of one version, or a package and a range of versions,
+   * which hypersona.lock.json pins to one version. Never published.
+   */
+  dependencies?: Record<string, Dependency>
   /** The kinds the app gets typed bindings for. */
   generate?: GenerateSpec
 }
@@ -38,6 +42,16 @@ export interface PackageSpec {
   icon?: string
   /** The Turtle files that hold the package's shapes and enumerations, relative to the manifest. */
   files: string[]
+}
+
+/** A dependency: the address of one version, or a package's address without a version and a range, such as ^1.4.0. */
+export type Dependency = string | RangeDependency
+
+export interface RangeDependency {
+  /** The package's address without a version, such as https://hypersona.org/shapehub/todo. */
+  package: string
+  /** The versions the app takes, as npm reads a range: 1.4.0, ^1.4.0, ~1.4.2, 1.x or latest. */
+  version: string
 }
 
 export interface GenerateSpec {
@@ -110,13 +124,29 @@ function checkPublish(pkg: unknown): void {
 }
 
 function checkDependencies(deps: unknown, publishName: string | undefined): void {
-  if (!isObject(deps)) throw new Error('"dependencies" is not an object of short names and package addresses')
-  for (const [name, address] of Object.entries(deps)) {
+  if (!isObject(deps)) throw new Error('"dependencies" is not an object of short names and packages')
+  for (const [name, dependency] of Object.entries(deps)) {
     if (!SLUG.test(name)) throw new Error(`"dependencies" has the name "${name}". Use lowercase letters, digits and dashes`)
     if (name === publishName) throw new Error(`"dependencies.${name}" has the name of the package under "publish". Give it another short name`)
-    if (typeof address !== 'string' || !dependencyAddress(address)) {
-      throw new Error(`"dependencies.${name}" needs the address of one version of a package, such as https://hypersona.org/shapehub/todo/1.4.0`)
+    checkDependency(name, dependency)
+  }
+}
+
+/** One dependency: the address of one version, or a package and a range. */
+function checkDependency(name: string, dependency: unknown): void {
+  if (typeof dependency === 'string') {
+    if (!dependencyAddress(dependency)) {
+      throw new Error(`"dependencies.${name}" needs the address of one version of a package, such as https://hypersona.org/shapehub/todo/1.4.0, or {"package": "https://hypersona.org/shapehub/todo", "version": "^1.4.0"}`)
     }
+    return
+  }
+  if (!isObject(dependency)) throw new Error(`"dependencies.${name}" is neither the address of a version nor {"package", "version"}`)
+  unknownKeys(dependency, ['package', 'version'], `"dependencies.${name}"`)
+  if (typeof dependency['package'] !== 'string' || !packageIri(dependency['package'])) {
+    throw new Error(`"dependencies.${name}.package" needs the address of a package without a version, such as https://hypersona.org/shapehub/todo`)
+  }
+  if (typeof dependency['version'] !== 'string' || !matcher(dependency['version'])) {
+    throw new Error(`"dependencies.${name}.version" needs a version or a range, such as 1.4.0, ^1.4.0, ~1.4.2 or 1.x`)
   }
 }
 
@@ -133,6 +163,18 @@ function checkGenerate(gen: unknown, packages: string[]): void {
     if (!packages.includes(match[1]!)) {
       throw new Error(`"generate.kinds.${name}" is ${kind}, but "${match[1]}" is neither the package under "publish" nor a name under "dependencies"`)
     }
+  }
+}
+
+/** A package's address without a version: http(s), no fragment or query, ending in its name. */
+function packageIri(address: string): boolean {
+  if (!/^https?:\/\//.test(address) || address.includes('#') || address.includes('?')) return false
+  try {
+    const segments = new URL(address).pathname.split('/').filter(Boolean)
+    return segments.length >= 1 && SLUG.test(segments.at(-1)!) && !VERSION.test(segments.at(-1)!)
+  }
+  catch {
+    return false
   }
 }
 
@@ -162,16 +204,23 @@ export function packageAddress(service: string, developer: string, pkg: Pick<Pac
 }
 
 /**
- * The shape IRI of a `package/Kind` entry of `generate.kinds`: the dependency's address with `#Kind`, or, for the
- * package under `publish`, its address on `service` under `developer`.
+ * The shape IRI of a `package/Kind` entry of `generate.kinds`: the address of the dependency's version with `#Kind`, or,
+ * for the package under `publish`, its address on `service` under `developer`. A dependency with a range takes the
+ * version `resolved` names for it, which hypersona.lock.json pins.
  */
-export function resolveKind(kind: string, manifest: Manifest, service: string, developer: string | undefined): string {
+export function resolveKind(kind: string, manifest: Manifest, service: string, developer: string | undefined,
+  resolved: Record<string, string> = {}): string {
   const match = KIND.exec(kind)
   if (!match) throw new Error(`${kind} is not written package/Kind`)
   const name = match[1]!
   const shape = match[2]!
-  const dependency = manifest.dependencies?.[name]
-  if (dependency !== undefined) return `${withoutTrailingSlash(dependency)}#${shape}`
+  const dependency = manifest.dependencies && Object.hasOwn(manifest.dependencies, name) ? manifest.dependencies[name] : undefined
+  if (typeof dependency === 'string') return `${withoutTrailingSlash(dependency)}#${shape}`
+  if (dependency !== undefined) {
+    const version = Object.hasOwn(resolved, name) ? resolved[name] : undefined
+    if (!version) throw new Error(`${kind}: "dependencies.${name}" is the range ${dependency.version}, which hypersona.lock.json does not pin yet. Run: hypersona pull`)
+    return `${withoutTrailingSlash(version)}#${shape}`
+  }
   const own = manifest.publish
   if (own?.name !== name) throw new Error(`${kind}: "${name}" is neither the package under "publish" nor a dependency`)
   if (!developer) throw new Error(`${kind} is a kind of the app's own package: name the developer in "developer" or with --developer`)

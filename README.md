@@ -14,9 +14,9 @@ Node 22 or later, or a current browser. ESM with TypeScript types. Apache-2.0.
 | --- | --- | --- |
 | **Connect and sign in** | The Connect with Hypersona button and an OAuth session (PKCE, pushed requests, refresh tokens) that signs the person in and keeps them connected. | `@hypersona-org/sdk/oauth`, `@hypersona-org/sdk/connect` |
 | **Typed data** | A client that lists, reads, creates, updates and removes documents of one shape as typed objects. | `@hypersona-org/sdk` |
-| **Bindings from shapes** | TypeScript types and a runtime binding for any shape on ShapeHub, generated from its JSON Schema and JSON-LD context. A binding for the `todo` shape ships ready to use. | `hypersona shapes pull`, `hypersona-typegen`, `@hypersona-org/sdk/todo` |
+| **Bindings from shapes** | TypeScript types and a runtime binding for any shape on ShapeHub, generated from its JSON Schema and JSON-LD context. A binding for the `todo` shape ships ready to use. | `hypersona add`, `hypersona pull`, `hypersona-typegen`, `@hypersona-org/sdk/todo` |
 | **Offline sync** | A copy of one kind on the device: changes show at once, are stored in the background, wait while offline, and changes made elsewhere arrive as they happen. Built on TanStack DB. | `@hypersona-org/sdk/sync` |
-| **Shapes command line** | `hypersona shapes` starts, builds, checks and publishes your own shape package, and pulls bindings, all from one `hypersona.json` manifest. | `npx hypersona shapes` |
+| **Command line** | `hypersona` starts a `hypersona.json` manifest, searches ShapeHub, adds packages with a version range pinned in `hypersona.lock.json`, pulls bindings, and builds, checks and publishes your own shape package. Every command takes `--json`. | `npx hypersona help` |
 | **Agent skills** | `skills/hypersona/` tells a coding agent how to add Hypersona to an app and how to connect agents over MCP; `skills/hypersona-shapes/` how to write a shape package. | `npx skills sync` links them from the installed package; `npx skills add https://developer.hypersona.org` installs them without it |
 
 ## Get started
@@ -77,7 +77,13 @@ await todos.ready
 todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 ```
 
-For a kind of your own, describe it in a `hypersona.json` manifest and run `npx hypersona shapes pull` to write its binding.
+For any other kind, let the command line set up the manifest and write the bindings:
+
+```sh
+npx hypersona init
+npx hypersona search recipe
+npx hypersona add todo        # todo at ^ its newest version, pinned in hypersona.lock.json, then pull
+```
 
 ## Guides
 
@@ -88,7 +94,7 @@ The developer documentation at [developer.hypersona.org](https://developer.hyper
 - [Connect with Hypersona](https://developer.hypersona.org/apps/connect/) and [Let people choose a persona](https://developer.hypersona.org/apps/choose-a-persona/): the button, the session and the consent screen.
 - [Read and write typed data](https://developer.hypersona.org/apps/read-and-write/): collections, containers and what the store refuses.
 - [React to changes](https://developer.hypersona.org/apps/notifications/): live updates and offline sync.
-- [Make your first shape package](https://developer.hypersona.org/shapes/first-package/) and [Publish a shape package](https://developer.hypersona.org/shapes/publish/): your own kinds of data, the manifest and the `hypersona shapes` commands.
+- [Make your first shape package](https://developer.hypersona.org/shapes/first-package/) and [Publish a shape package](https://developer.hypersona.org/shapes/publish/): your own kinds of data, the manifest and the `hypersona` commands.
 - [Give your coding agent the Hypersona skill](https://developer.hypersona.org/agents/skill/): the skill in this package.
 - [TypeScript SDK reference](https://developer.hypersona.org/reference/typescript-sdk/) and the [TypeScript API](https://developer.hypersona.org/reference/api/): every option, the errors and the limits.
 
