@@ -72,6 +72,7 @@
     "dist",
     "assets",
     "skill",
+    "skills",
     "CHANGELOG.md"
   ],
   "publishConfig": {

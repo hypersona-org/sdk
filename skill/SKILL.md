@@ -237,6 +237,8 @@ The agent usually starts with `whoami`, then `shapes` and `types` to learn what 
 
 When the person needs data that no shape covers, an agent can publish a new kind for them. Reuse first, as in step 1: data of a shared kind works with more apps. Draft a new kind only when no listed shape fits, even loosely.
 
+For a package with descriptions, named examples and skills, written in the app's `hypersona.json` and tried as a draft before release, follow the shape skill instead: `skills/hypersona-shapes/SKILL.md` in this package. The steps below publish a small kind over MCP.
+
 1. The person needs a developer name. Without one, `check_package` answers with a link to the developer area; give it to them and wait.
 2. Draft the package. The package IRI is `{base}/shapes/{developer}/{slug}` and every shape IRI is `{base}/shapes/{developer}/{slug}/{version}#{Name}`.
 3. Call `check_package` with the Turtle until `ok` is true. Fix each error it names; hints are advice.
