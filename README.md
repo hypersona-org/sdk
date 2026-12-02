@@ -17,7 +17,7 @@ Node 22 or later, or a current browser. ESM with TypeScript types. Apache-2.0.
 | **Bindings from shapes** | TypeScript types and a runtime binding for any shape on ShapeHub, generated from its JSON Schema and JSON-LD context. A binding for the `todo` shape ships ready to use. | `hypersona shapes pull`, `hypersona-typegen`, `@hypersona-org/sdk/todo` |
 | **Offline sync** | A copy of one kind on the device: changes show at once, are stored in the background, wait while offline, and changes made elsewhere arrive as they happen. Built on TanStack DB. | `@hypersona-org/sdk/sync` |
 | **Shapes command line** | `hypersona shapes` starts, builds, checks and publishes your own shape package, and pulls bindings, all from one `hypersona.json` manifest. | `npx hypersona shapes` |
-| **Agent skill** | `skill/SKILL.md` tells a coding agent how to add Hypersona to an app and how to connect agents over MCP. | in the installed package |
+| **Agent skills** | `skills/hypersona/` tells a coding agent how to add Hypersona to an app and how to connect agents over MCP; `skills/hypersona-shapes/` how to write a shape package. | `npx skills sync` links them from the installed package; `npx skills add https://developer.hypersona.org` installs them without it |
 
 ## Get started
 

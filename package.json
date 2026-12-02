@@ -85,7 +85,7 @@
     "generate:support": "GENERATE_SUPPORT=1 vitest run test/typegen.test.ts",
     "test": "npm run typecheck && npm run build && vitest run --coverage && node test/plain-js.mjs && node test/pack.mjs",
     "coverage": "vitest run --coverage",
-    "prepack": "npm run build",
+    "prepack": "npm run build && node scripts/legacy-skill.mjs",
     "prepublishOnly": "node scripts/prepublish-check.mjs && npm test"
   },
   "dependencies": {

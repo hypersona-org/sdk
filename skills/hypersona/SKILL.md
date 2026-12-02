@@ -40,15 +40,23 @@ Do this first, before you design any data model. The shape is the contract your 
 
 2. **Pick the shape that fits what the app stores.** Match on `name` and `targetClass` first, then read the `schema` to compare fields. A shape that fits loosely is still the right pick: leave out what you do not need and keep app-only state (window size, sort order) outside the person's data. Of several versions of one package, take the newest. Versions with the same first number are one kind of data, and a grant on one covers them all.
 
-3. **Generate the binding** from that shape's schema and context, and code against the generated type:
+3. **Name it in `hypersona.json` and pull its binding.** The manifest at the root of the app says which packages the app reuses and which kinds it codes against:
+
+   ```json
+   {
+     "$schema": "https://hypersona.org/schemas/hypersona.json/v1.json",
+     "manifestVersion": 1,
+     "dependencies": { "{slug}": "https://hypersona.org/shapehub/{slug}/{version}" },
+     "generate": { "kinds": { "{Name}": "{slug}/{Name}" } }
+   }
+   ```
 
    ```shell
    npm install @hypersona-org/sdk
-   curl -s -o Thing.schema.json  '{schema address}'
-   curl -s -o Thing.context.jsonld '{context address}'
-   npx hypersona-typegen --schema Thing.schema.json --context Thing.context.jsonld \
-     --slug {slug} --version {version} --iri '{shape IRI}' --import @hypersona-org/sdk --out src/thing.ts
+   npx hypersona shapes pull
    ```
+
+   `pull` reads each kind's schema and context from ShapeHub and writes a typed binding to `src/kinds/{Name}.ts` (set `generate.folder` for another folder). It sends no credential. Code against the generated type, commit the binding, and run `npx hypersona shapes pull --check` in CI: it writes nothing and fails when a binding is not what ShapeHub serves. For a shape outside a manifest, `npx hypersona-typegen` does the same from a downloaded schema and context.
 
 4. **Ask for that shape** in `access.datatypes` (step 5) and open it with `client.shape(...)` (step 6).
 
@@ -58,16 +66,22 @@ Propose a new package only when no listed shape describes the thing at all, not 
 
 - `GET {base}/shapes` lists package `todo` in versions 1.0.0, 1.1.0, 1.2.0, 1.3.0 and 1.4.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do. 1.3.0 adds a `Status` shape for lists with statuses of their own; a plain to-do app does not need it. 1.4.0 adds optional `tags` (strings) to a to-do.
 - The pick is `todo` 1.2.0, shape IRI `https://hypersona.org/shapehub/todo/1.2.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional `due`, `starred`, `description` and `stepOf` a to-do list shows.
-- Generate it:
+- Name it in `hypersona.json` and pull:
 
-  ```shell
-  curl -s -o Todo.schema.json  {base}/shapes/todo/1.2.0/Todo.schema.json
-  curl -s -o Todo.context.jsonld {base}/shapes/todo/1.2.0/Todo.context.jsonld
-  npx hypersona-typegen --schema Todo.schema.json --context Todo.context.jsonld \
-    --slug todo --version 1.2.0 --iri 'https://hypersona.org/shapehub/todo/1.2.0#Todo' --import @hypersona-org/sdk --out src/todo.ts
+  ```json
+  {
+    "$schema": "https://hypersona.org/schemas/hypersona.json/v1.json",
+    "manifestVersion": 1,
+    "dependencies": { "todo": "https://hypersona.org/shapehub/todo/1.2.0" },
+    "generate": { "kinds": { "Todo": "todo/Todo" } }
+  }
   ```
 
-- `src/todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://hypersona.org/shapehub/todo/1.2.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
+  ```shell
+  npx hypersona shapes pull
+  ```
+
+- `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://hypersona.org/shapehub/todo/1.2.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
 - Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona-org/sdk/todo` is a ready binding for `todo` 1.0.0, which is the same kind; use it when the app needs none of the 1.2.0 fields.
 
 ## 2. Install
@@ -84,8 +98,10 @@ Node 22 or later, or any current browser. The package is ESM with TypeScript typ
 | `@hypersona-org/sdk/oauth` | `OAuthSession` and discovery only, no dependencies. Works from a plain `<script type="module">`. |
 | `@hypersona-org/sdk/connect` | Defines the `<hypersona-connect>` button element. No dependencies. |
 | `@hypersona-org/sdk/connect-button.css`, `@hypersona-org/sdk/assets/connect-glyph-brand.svg`, `.../connect-glyph-surface.svg` | The same button as plain CSS and SVG, for a page with no JavaScript. |
+| `@hypersona-org/sdk/sync` | `openSync`: a copy of one kind on the device that works offline (step 6). Needs `@tanstack/db` and `@tanstack/offline-transactions` installed next to the SDK. |
 | `@hypersona-org/sdk/todo` | A ready binding for the `todo` 1.0.0 shape. |
-| `hypersona-typegen` (bin) | Generates a typed binding for any other shape. |
+| `hypersona` (bin) | `hypersona shapes pull` writes bindings from `hypersona.json`; `init`, `build`, `check`, `publish` and `release` make your own package ([Add a kind](#9-add-a-kind)). |
+| `hypersona-typegen` (bin) | Generates a typed binding from one downloaded schema and context. |
 
 ## 3. Register the app
 
@@ -169,7 +185,7 @@ Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (
 
 ```js
 import { createClient } from '@hypersona-org/sdk'
-import { todoShape } from './todo.js'            // generated in step 1
+import { todoShape } from './kinds/Todo.js'      // pulled in step 1
 
 const client = createClient({ base: BASE, persona: personaId, auth: session })
 const todos = await client.shape(todoShape)      // finds or creates the container for this shape
@@ -180,9 +196,26 @@ const done = await todos.update(created, { ...created.data, actionStatus: 'Compl
 await todos.remove(done)
 ```
 
-For any other shape, or a newer version, use the binding you generated in step 1 the same way.
+For any other shape, or a newer version, use the binding you pulled in step 1 the same way.
 
 Typegen refuses shape features it cannot map (unions, arrays, nested objects and some constraints) with `UnsupportedShapeError`; it never drops a constraint silently. `examples/todos.mjs` is a complete Node program.
+
+**Work offline.** A browser app that should show changes at once and keep working without a network opens the kind with `openSync` instead. Install `@tanstack/db` and `@tanstack/offline-transactions` next to the SDK.
+
+```js
+import { openSync } from '@hypersona-org/sdk/sync'
+
+const todos = openSync(client, todoShape, { container: 'To-dos' })
+await todos.ready                                // the device copy, or else the first read
+const row = todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
+todos.update(row.key, { starred: true })         // shown at once, stored in the background
+```
+
+- `todos.rows` is a TanStack DB collection: render it with `useLiveQuery` or any other query. A row's `key` stays the same from the moment it is added.
+- Writes wait in an outbox while the device is offline and are retried; a create never stores twice. Show `status(key)` (`synced`, `saving`, `waiting`, `failed`, `conflict`) where it helps the person.
+- When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail`: show it, then `retry(key)` or `dismiss(key)`.
+- Changes made elsewhere arrive on their own. When the token is no longer accepted, `onAuthRequired` is called and the writes wait: connect again, then call `retryNow()`.
+- On disconnect or a persona switch, call `todos.disconnect()`: it removes this device copy and its outbox. The copy holds the person's data, never a token.
 
 ## 7. Handle every refusal
 

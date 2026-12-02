@@ -1,17 +1,17 @@
-import { mkdtempSync, readFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
-import { run } from '../src/cli.js'
+import { runShapes } from '../src/shapes-cli.js'
 
 // Lints the agent skill that ships in the package, so that a coding agent reading it gets valid instructions.
-const skill = readFileSync(new URL('../skill/SKILL.md', import.meta.url), 'utf8')
+const skill = readFileSync(new URL('../skills/hypersona/SKILL.md', import.meta.url), 'utf8')
 const [, frontmatter = '', body = ''] = /^---\n([\s\S]*?)\n---\n([\s\S]*)$/.exec(skill) ?? []
 const field = (name: string) => new RegExp(`^${name}: (.+)$`, 'm').exec(frontmatter)?.[1] ?? ''
 const headings = [...body.matchAll(/^## (.+)$/gm)].map(match => match[1] ?? '')
 const anchor = (heading: string) => heading.toLowerCase().replace(/[^a-z0-9 -]/g, '').replace(/ /g, '-')
 
-describe('skill/SKILL.md', () => {
+describe('skills/hypersona/SKILL.md', () => {
   it('has the frontmatter the Agent Skills format asks for', () => {
     expect(frontmatter).not.toBe('')
     expect(field('name')).toMatch(/^[a-z0-9]+(-[a-z0-9]+)*$/)
@@ -41,22 +41,29 @@ describe('skill/SKILL.md', () => {
     expect(headings).toContain('6. Read and write a shape')
   })
 
-  it('has a to-do example whose typegen command works on the todo 1.2.0 shape', () => {
-    const command = /npx hypersona-typegen (--schema Todo[\s\S]*?--out \S+)/.exec(body)?.[1]
-    expect(command).toBeDefined()
-    const args = (command ?? '').replace(/\\\n\s*/g, ' ').split(/\s+/).map(arg => arg.replace(/^'(.*)'$/, '$1'))
-    const out = join(mkdtempSync(join(tmpdir(), 'skill-')), 'todo.ts')
-    const fixture = (name: string) => new URL(`../fixtures/todo-1.2.0/${name}`, import.meta.url).pathname
-    const local = args.map((arg, index) => {
-      if (args[index - 1] === '--schema') return fixture('Todo.schema.json')
-      if (args[index - 1] === '--context') return fixture('Todo.context.jsonld')
-      if (args[index - 1] === '--out') return out
-      return arg
-    })
-    expect(run(local)).toBe(0)
-    const generated = readFileSync(out, 'utf8')
+  it('has a to-do manifest whose pull writes the todo 1.2.0 binding', async () => {
+    const manifest = /```json\n(\s*\{[^`]*"todo": "https:\/\/hypersona\.org\/shapehub\/todo\/1\.2\.0"[^`]*\})\n\s*```/.exec(body)?.[1]
+    expect(manifest).toBeDefined()
+    expect(body).toContain('npx hypersona shapes pull')
+    const dir = mkdtempSync(join(tmpdir(), 'skill-'))
+    writeFileSync(join(dir, 'hypersona.json'), manifest ?? '')
+    const fixture = (name: string) => readFileSync(new URL(`../fixtures/todo-1.2.0/${name}`, import.meta.url), 'utf8')
+    const urls: string[] = []
+    const fetch = (async (input: string | URL | Request) => {
+      const url = String(input)
+      urls.push(url)
+      const name = /\/shapes\/todo\/1\.2\.0\/(Todo\.(schema\.json|context\.jsonld))$/.exec(url)?.[1]
+      return name ? new Response(fixture(name), { status: 200 }) : new Response('', { status: 404 })
+    }) as typeof globalThis.fetch
+    const err: string[] = []
+    const code = await runShapes(['shapes', 'pull', '--manifest', join(dir, 'hypersona.json')], { fetch, env: {}, out: () => {}, err: line => err.push(line) })
+    expect(err).toEqual([])
+    expect(code).toBe(0)
+    expect(urls).toHaveLength(2)
+    const generated = readFileSync(join(dir, 'src/kinds/Todo.ts'), 'utf8')
     expect(generated).toContain("import type { ShapeBinding } from '@hypersona-org/sdk'")
     expect(generated).toContain('iri: "https://hypersona.org/shapehub/todo/1.2.0#Todo"')
     expect(generated).toContain('starred?: boolean')
+    expect(generated).toContain('export const todoShape')
   })
 })

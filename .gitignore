@@ -1,3 +1,5 @@
 dist/
 node_modules/
 coverage/
+# Made at pack time from skills/hypersona/ (scripts/legacy-skill.mjs).
+/skill/

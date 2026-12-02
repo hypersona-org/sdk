@@ -20,7 +20,7 @@ const sources = [
   join(root, 'DEVELOPING.md'),
   join(root, 'CHANGELOG.md'),
   join(root, 'scripts', 'prepublish-check.mjs'),
-  ...files(join(root, 'skill')),
+  ...files(join(root, 'skills')),
   ...files(join(root, 'src')),
   ...files(join(root, 'test')).filter(path => !path.endsWith('package-name.test.ts')),
 ]
