@@ -2,6 +2,16 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.3.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.2.0...sdk-v0.3.0) (2026-12-02)
+
+
+### Features
+
+* **sdk:** hypersona init, search and add, with version ranges and a lock file (THU-780) ([#712](https://github.com/thundr-be/hypersona-app/issues/712)) ([77b4037](https://github.com/thundr-be/hypersona-app/commit/77b4037c1f8b18de219fb6587ac14b867ff53591))
+* **sdk:** hypersona status says whether a shape version is a draft (THU-784) ([#716](https://github.com/thundr-be/hypersona-app/issues/716)) ([284fb1a](https://github.com/thundr-be/hypersona-app/commit/284fb1a668524e8b905877dc69818c203024cc99))
+* **sdk:** ship a shape skill that writes, checks, drafts and releases a package ([#709](https://github.com/thundr-be/hypersona-app/issues/709)) ([e93785e](https://github.com/thundr-be/hypersona-app/commit/e93785ebe13736215836a1f6078a5994438b241e))
+* **sdk:** write shape IRIs in the @ form, with sameVersion and compatibleWith (THU-782) ([#719](https://github.com/thundr-be/hypersona-app/issues/719)) ([2ec1f39](https://github.com/thundr-be/hypersona-app/commit/2ec1f391c8677892717473ac5e382bfb3fa26069))
+
 ## [0.2.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.1.1...sdk-v0.2.0) (2026-12-01)
 
 
