@@ -35,6 +35,8 @@ interface Report {
 }
 /** A version as the service lists it after a release. */
 interface Released { address?: string, status?: string, review?: string }
+/** What a JSON read of a version's address answers, with no credential: a boolean `reviewed`, unlike the PATCH answer. */
+interface VersionRecord { developer?: string, slug?: string, version?: string, address?: string, sha256?: string, status?: string, reviewed?: boolean }
 interface Problem { detail?: string, code?: string, errors?: Finding[], hints?: Finding[] }
 
 export const USAGE = `Usage:
@@ -46,6 +48,7 @@ export const USAGE = `Usage:
   hypersona check [<file>] [--manifest <file>] [--base <url>] [--draft]
   hypersona publish [<file>] [--manifest <file>] [--base <url>] [--draft]
   hypersona release [--manifest <file>] [--package <name> --version <version>] [--base <url>]
+  hypersona status [--manifest <file>] [--package <name> --version <version>] [--base <url>]
   hypersona build [--manifest <file>] [--developer <name>] [--base <url>] [--out <file>]
 
 Every command takes --json: it then prints one JSON object, also when it fails.
@@ -97,6 +100,12 @@ version under "publish" in the manifest, or --package and --version. publish
 without --draft publishes at once, and fixes a draft that is at that version
 with the package it sends.
 
+status says whether that version is a draft or published, and whether Hypersona
+reviewed it, and gives the release command for a draft. It reads the same
+package and version as release, and the same credential, to know your developer
+name. The package page under Your shapes in Hypersona shows the same, with a
+Release button.
+
 build writes that package's Turtle (to --out, or prints it) without sending it.
 
 The older spelling hypersona shapes <command> still works.`
@@ -113,10 +122,10 @@ export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
   const [group, command, ...args] = argv
   const named = args[0] !== undefined && !args[0].startsWith('--') ? args[0] : undefined
   const options = flags(named === undefined ? args : args.slice(1))
-  if (group !== 'shapes' || !command || !['init', 'check', 'publish', 'release', 'pull', 'build'].includes(command) || !options
-    || (command === 'init' && !named) || (['pull', 'build', 'release'].includes(command) && named)
+  if (group !== 'shapes' || !command || !['init', 'check', 'publish', 'release', 'status', 'pull', 'build'].includes(command) || !options
+    || (command === 'init' && !named) || (['pull', 'build', 'release', 'status'].includes(command) && named)
     || (options['draft'] && command !== 'check' && command !== 'publish')
-    || (options['version'] !== undefined && command !== 'release')) {
+    || (options['version'] !== undefined && command !== 'release' && command !== 'status')) {
     io.err(USAGE)
     return 2
   }
@@ -133,6 +142,9 @@ export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
   }
   if (command === 'release') {
     return release(manifestFile, options['package'], options['version'], base, io)
+  }
+  if (command === 'status') {
+    return status(manifestFile, options['package'], options['version'], base, io)
   }
   return send(command as 'check' | 'publish', options['draft'] === 'true', named, manifestFile, base, io)
 }
@@ -155,10 +167,16 @@ function destination(base: string, io: ShapesIo): { token: string } | number {
   return { token }
 }
 
-/** Fixes a draft as the published version: the manifest's package and version, or the ones named. */
-async function release(manifestFile: string, named: string | undefined, version: string | undefined, base: string, io: ShapesIo): Promise<number> {
+/** A version of the caller's own: where it is and the credential that names its developer. */
+interface Owned { slug: string, version: string, address: string, token: string }
+
+/**
+ * The version that release and status act on: the manifest's package and version, or the ones named, at the address
+ * under the developer name of the publish credential. Answers the exit code after saying what is missing.
+ */
+async function ownVersion(command: string, manifestFile: string, named: string | undefined, version: string | undefined, base: string, io: ShapesIo): Promise<Owned | number> {
   if ((named === undefined) !== (version === undefined)) {
-    io.err('Give both --package and --version, or neither to release the package under "publish" in the manifest.')
+    io.err(`Give both --package and --version, or neither to ${command} the package under "publish" in the manifest.`)
     return 2
   }
   let slug = named
@@ -178,11 +196,19 @@ async function release(manifestFile: string, named: string | undefined, version:
   // The version's address holds the developer name, which the service tells for the publish credential.
   const developer = await developerOf(base, to.token, io)
   if (!developer) return 1
+  const address = `${base}/shapes/${encodeURIComponent(developer)}/${encodeURIComponent(slug)}/${encodeURIComponent(version!)}`
+  return { slug, version: version!, address, token: to.token }
+}
+
+/** Fixes a draft as the published version: the manifest's package and version, or the ones named. */
+async function release(manifestFile: string, named: string | undefined, version: string | undefined, base: string, io: ShapesIo): Promise<number> {
+  const owned = await ownVersion('release', manifestFile, named, version, base, io)
+  if (typeof owned === 'number') return owned
   let response: Response
   try {
-    response = await io.fetch(`${base}/shapes/${encodeURIComponent(developer)}/${encodeURIComponent(slug)}/${encodeURIComponent(version!)}`, {
+    response = await io.fetch(owned.address, {
       method: 'PATCH',
-      headers: { 'Authorization': `Bearer ${to.token}`, 'Content-Type': 'application/merge-patch+json', 'Accept': 'application/json' },
+      headers: { 'Authorization': `Bearer ${owned.token}`, 'Content-Type': 'application/merge-patch+json', 'Accept': 'application/json' },
       body: JSON.stringify({ status: 'published' }),
       redirect: 'error',
     })
@@ -199,6 +225,37 @@ async function release(manifestFile: string, named: string | undefined, version:
   io.out(body.review === 'reviewed'
     ? 'It never changes from here. Hypersona reviewed it, so it is listed for everyone.'
     : 'It never changes from here. Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.')
+  return 0
+}
+
+/** Says whether a version of the caller's is a draft or published, and how to release a draft. */
+async function status(manifestFile: string, named: string | undefined, version: string | undefined, base: string, io: ShapesIo): Promise<number> {
+  const owned = await ownVersion('show', manifestFile, named, version, base, io)
+  if (typeof owned === 'number') return owned
+  let response: Response
+  try {
+    // The version's record is read by address like its files: no credential goes with it.
+    response = await io.fetch(owned.address, { headers: { 'Accept': 'application/json' }, redirect: 'error' })
+  }
+  catch (error) {
+    io.err(`Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
+    return 1
+  }
+  const body = await json(response) as VersionRecord & Problem
+  if (response.status !== 200) {
+    return refused(body, response.status, io)
+  }
+  const name = `${owned.slug} ${owned.version}`
+  if (body.status === 'draft') {
+    io.out(`${name} is a draft at ${body.address ?? owned.address}`)
+    io.out('Only your own account can use it, and publishing it with --draft again replaces it.')
+    io.out(`Release it with: hypersona release --package ${owned.slug} --version ${owned.version}`)
+    return 0
+  }
+  io.out(`${name} is published at ${body.address ?? owned.address}`)
+  io.out(body.reviewed === true
+    ? 'It never changes. Hypersona reviewed it, so it is listed for everyone.'
+    : 'It never changes. Anyone with its address can use it. It is listed for everyone after Hypersona reviews it.')
   return 0
 }
 

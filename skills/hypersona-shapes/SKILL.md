@@ -166,6 +166,8 @@ npx hypersona shapes release
 
 Release fixes the draft as the published version. From then on it never changes: the next change is a new version in `publish.version`. `publish` without `--draft` publishes at once. Running `check` or `publish` again on a released version with the same statements does nothing and exits 0, so CI can run it on every push.
 
+`npx hypersona status` tells whether the version is still a draft. The person can also release it themselves with the Release button on the package's page under Your shapes in Hypersona.
+
 Publishing is publication: ask the person before you release, and before the first publish without `--draft`.
 
 ## Check your work

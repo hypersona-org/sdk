@@ -58,7 +58,7 @@ async function dispatch(argv: string[], io: ShapesIo): Promise<Done> {
     if (command === 'add') return add(parsed, io)
     return update(parsed, io)
   }
-  if (command && ['check', 'publish', 'release', 'build', 'pull'].includes(command)) {
+  if (command && ['check', 'publish', 'release', 'status', 'build', 'pull'].includes(command)) {
     return { code: await runShapes(['shapes', command, ...rest], io) }
   }
   return usage(io)

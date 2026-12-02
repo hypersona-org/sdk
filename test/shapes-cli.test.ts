@@ -327,6 +327,39 @@ describe('hypersona shapes (fake service)', () => {
     expect(unreachable.err[0]).toContain(`Cannot reach ${BASE}`)
   })
 
+  it('status says whether a version is a draft or published, reading it by address without the credential', async () => {
+    const address = `${BASE}/shapes/ruben/board/1.0.0`
+    const answer = (body: object, status = 200) => (call: Call) => (call.method === undefined || call.method === 'GET' ? json(status, body) : ACCOUNT('ruben')(call))
+    const draft = io(answer({ developer: 'ruben', slug: 'board', version: '1.0.0', address, sha256: 'abc123', status: 'draft', reviewed: false }))
+    expect(await runShapes(['shapes', 'status', '--manifest', project({ publish: PACKAGE })], draft.fake)).toBe(0)
+    expect(draft.calls[0]).toMatchObject({ url: `${BASE}/shapes/checks`, method: 'POST' })
+    expect(draft.calls[1]).toMatchObject({ url: address, authorization: null, redirect: 'error' })
+    expect(draft.calls).toHaveLength(2)
+    expect(draft.out).toEqual([
+      `board 1.0.0 is a draft at ${address}`,
+      'Only your own account can use it, and publishing it with --draft again replaces it.',
+      'Release it with: hypersona release --package board --version 1.0.0',
+    ])
+
+    const reviewed = io(answer({ developer: 'ruben', slug: 'recipes', version: '2.0.0', address: `${BASE}/shapes/ruben/recipes/2.0.0`, sha256: 'abc123', status: 'published', reviewed: true }))
+    expect(await runShapes(['shapes', 'status', '--package', 'recipes', '--version', '2.0.0'], reviewed.fake)).toBe(0)
+    expect(reviewed.calls[1]?.url).toBe(`${BASE}/shapes/ruben/recipes/2.0.0`)
+    expect(reviewed.out).toEqual([`recipes 2.0.0 is published at ${BASE}/shapes/ruben/recipes/2.0.0`, 'It never changes. Hypersona reviewed it, so it is listed for everyone.'])
+    const waiting = io(answer({ developer: 'ruben', slug: 'board', version: '1.0.0', address, sha256: 'abc123', status: 'published', reviewed: false }))
+    expect(await runShapes(['shapes', 'status', '--manifest', project({ publish: PACKAGE })], waiting.fake)).toBe(0)
+    expect(waiting.out[1]).toContain('after Hypersona reviews it')
+
+    const missing = io(answer({ detail: 'ShapeHub holds no package ruben/board 1.0.0', code: 'not_found' }, 404))
+    expect(await runShapes(['shapes', 'status', '--manifest', project({ publish: PACKAGE })], missing.fake)).toBe(1)
+    expect(missing.err[0]).toContain('ShapeHub holds no package')
+
+    for (const argv of [['shapes', 'status', 'board.ttl'], ['shapes', 'status', '--draft'], ['shapes', 'status', '--package', 'board']]) {
+      const wrong = io(() => { throw new Error('nothing is sent') })
+      expect(await runShapes(argv, wrong.fake)).toBe(2)
+      expect(wrong.calls).toEqual([])
+    }
+  })
+
   it('release and --draft refuse wrong usage before anything is sent', async () => {
     const manifest = project({ publish: PACKAGE })
     for (const argv of [['shapes', 'release', 'recipes.ttl'], ['shapes', 'release', '--draft'], ['shapes', 'pull', '--draft'], ['shapes', 'build', '--draft'], ['shapes', 'check', 'x.ttl', '--version', '1.0.0']]) {
