@@ -1,3 +1,4 @@
+import { slashForm } from './shape-iri.js'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { assemblePackage, parseManifest, resolveKind, withoutTrailingSlash, type Manifest } from './manifest.js'
@@ -648,7 +649,9 @@ function build(manifestFile: string, given: string, developerFlag: string | unde
 }
 
 /** Where ShapeHub serves a shape, from its IRI: a shared kind under {base}/shapes, a developer's at its own address. */
-export function shapeAddress(iri: string, base: string): { address: string, slug: string, version: string, name: string } | undefined {
+export function shapeAddress(given: string, base: string): { address: string, slug: string, version: string, name: string } | undefined {
+  // The files are read at the slash address, which every Hypersona serves; the @ form is its alias (THU-782).
+  const iri = slashForm(given)
   const hash = iri.indexOf('#')
   if (hash < 0) return undefined
   const name = iri.slice(hash + 1)

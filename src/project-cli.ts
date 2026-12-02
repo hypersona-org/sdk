@@ -1,6 +1,7 @@
 // The top level of the hypersona CLI: init, search, add and update work on the app's hypersona.json, the way npm init,
 // npm search and npm install do on package.json. The commands that pull, check, publish, release and build live in
 // shapes-cli.ts; `hypersona shapes <command>` is their older spelling and still works.
+import { atForm, slashForm } from './shape-iri.js'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { Parser } from 'n3'
@@ -228,7 +229,7 @@ async function search({ words, flags }: Options, io: ShapesIo): Promise<Done> {
     title: card?.title ?? null,
     description: card?.description ?? null,
     latest: latest.version,
-    address: `${listing.iri}/${latest.version}`,
+    address: atForm(`${listing.iri}/${latest.version}`),
     kinds,
     add: `hypersona add ${listing.name}`,
   }))
@@ -406,7 +407,7 @@ async function byName(spec: string, exact: boolean, base: string, io: ShapesIo):
   const range = exact ? version.version : rangeFor(asked, version.version)
   return {
     name, slug: listing.slug, dependency: { package: listing.iri, version: range }, version: version.version,
-    address: `${listing.iri}/${version.version}`, kinds: version.shapes.map((shape) => shape.name),
+    address: atForm(`${listing.iri}/${version.version}`), kinds: version.shapes.map((shape) => shape.name),
   }
 }
 
@@ -421,20 +422,21 @@ function rangeFor(asked: string, newestVersion: string): string {
  */
 async function byAddress(spec: string, base: string, io: ShapesIo): Promise<Chosen | string> {
   const hash = spec.indexOf('#')
-  const address = withoutTrailingSlash(hash < 0 ? spec : spec.slice(0, hash))
+  // Either spelling: todo@1.5.0 or todo/1.5.0. The manifest gets the @ form (THU-782).
+  const address = slashForm(withoutTrailingSlash(hash < 0 ? spec : spec.slice(0, hash)))
   const kind = hash < 0 ? undefined : spec.slice(hash + 1)
   const segments = safePath(address)
   const version = segments?.at(-1)
   const slug = segments?.at(-2)
   if (!segments || !slug || !version || !SLUG.test(slug) || parseVersion(version) === undefined || (kind !== undefined && !kind)) {
-    return `${spec} is not the address of one version of a package, such as ${SHAPEHUB}todo/1.5.0, or of a kind, such as ${SHAPEHUB}todo/1.5.0#Todo.`
+    return `${spec} is not the address of one version of a package, such as ${SHAPEHUB}todo@1.5.0, or of a kind, such as ${SHAPEHUB}todo@1.5.0#Todo.`
   }
   const iri = address.slice(0, address.length - version.length - 1)
   const listing = (await listings(base, io)).find((found) => found.iri === iri)
   const listed = listing?.versions.find((found) => found.version === version)
   const kinds = listed ? listed.shapes.map((shape) => shape.name) : await kindsInTurtle(address, base, io)
   if (kind !== undefined && !kinds.includes(kind)) return `${address} has no kind ${kind}. Its kinds: ${kinds.join(', ') || 'none'}.`
-  return { name: listing?.name ?? slug, slug, dependency: address, version, address, kinds, ...(kind === undefined ? {} : { kind }) }
+  return { name: listing?.name ?? slug, slug, dependency: atForm(address), version, address: atForm(address), kinds, ...(kind === undefined ? {} : { kind }) }
 }
 
 function safePath(address: string): string[] | undefined {
@@ -480,7 +482,7 @@ async function fileKinds(base: string, name: string, io: ShapesIo): Promise<Set<
 
 /** The address of a dependency's package, without a version. */
 const packageOf = (dependency: Dependency) => typeof dependency === 'string'
-  ? withoutTrailingSlash(dependency).replace(/\/[^/]+$/, '')
+  ? withoutTrailingSlash(slashForm(withoutTrailingSlash(dependency))).replace(/\/[^/]+$/, '')
   : withoutTrailingSlash(dependency.package)
 
 /** A dependency in words: its address, or its package and range. */

@@ -4,6 +4,7 @@
  * names the kind and the metadata properties; `fileCollection` reads and writes both as one entity, so `openFileSync`
  * can keep them offline like any other shape.
  */
+import { kindOf, sameVersion } from './shape-iri.js'
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad, Quad_Object } from 'n3'
 import { adopting, homeContainer, inParallel, type Client, type Collection, type Entity, type HomeFolder } from './client.js'
@@ -97,7 +98,7 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
   const entityOf = (resource: string, body: Fetched, metadata: { iri: string, fetched: Fetched }): Entity<FileData<D>> => {
     const quads = parseTurtle(metadata.fetched, metadata.iri)
     const about = quads.filter(q => q.subject.termType === 'NamedNode' && q.subject.value === resource)
-    if (!about.some(q => q.predicate.value === CONFORMS_TO && q.object.value === kind.iri)) {
+    if (!about.some(q => q.predicate.value === CONFORMS_TO && sameVersion(q.object.value, kind.iri))) {
       throw new ShapeMismatchError('not-this-shape', `${resource} is not a ${kind.name}`)
     }
     const data: Record<string, unknown> = { body: body.text }
@@ -126,9 +127,12 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
       const values = property.many && Array.isArray(value) ? value : [value]
       return values.map(item => quad(subject, namedNode(property.iri), encode(property, item)))
     })
-    // The file keeps its kind even when the stored metadata did not say it.
+    // The file keeps its kind even when the stored metadata did not say it, written as the binding writes it: an update
+    // moves a kind stated in the older slash form to the @ form (THU-782).
     const kindQuad = quad(subject, namedNode(CONFORMS_TO), namedNode(kind.iri))
-    const all = kept.some(q => q.equals(kindQuad)) ? [...kept, ...added] : [kindQuad, ...kept, ...added]
+    const isKind = (q: Quad) => q.subject.value === resource && q.predicate.value === CONFORMS_TO && sameVersion(q.object.value, kind.iri)
+    const respelled = kept.map(q => isKind(q) ? kindQuad : q).filter((q, index, all) => !isKind(q) || all.findIndex(isKind) === index)
+    const all = respelled.some(isKind) ? [...respelled, ...added] : [kindQuad, ...respelled, ...added]
     return lws.replace(metadata.iri, writeTurtle(all), TURTLE, metadata.fetched.etag)
   }
 
@@ -157,7 +161,7 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
     },
     async list() {
       const pages = place.search
-        ? await lws.search(place.search, { [CONFORMS_TO]: [kind.iri] })
+        ? await lws.search(place.search, { [CONFORMS_TO]: [kindOf(kind.iri)] })
         : await lws.list(place.container)
       const members: Member[] = pages.flatMap(page => page.items).filter(item => !item.type.includes('Container'))
       const found = await inParallel(members, async (member) => {

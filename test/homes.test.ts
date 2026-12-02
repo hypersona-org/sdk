@@ -3,6 +3,7 @@ import { createClient, fileCollection } from '../src/index.js'
 import type { FileKind } from '../src/files.js'
 import { todoShape } from '../src/generated/todo.js'
 import { kindPlural } from '../src/plural.js'
+import { atForm } from '../src/shape-iri.js'
 import { BASE, DOCUMENT, FakeHypersona, HOMES, PERSONA, SHAPE } from './fake-hypersona.js'
 
 // Against test/fake-hypersona.ts, a fixture with no authentication or consent: it shows what the SDK asks for and what
@@ -54,7 +55,7 @@ describe('the home folder of a shape (THU-759)', () => {
 
     const home = fake.homes.get(SHAPE)!
     expect(home).not.toBe(before)
-    expect(claims(fake).map(claim => JSON.parse(claim.body!))).toEqual([{ shape: SHAPE }])
+    expect(claims(fake).map(claim => JSON.parse(claim.body!))).toEqual([{ shape: atForm(SHAPE) }])
     expect(fake.members(home)).toHaveLength(2)
     expect(fake.members(before)).toHaveLength(0)
     expect(containerPosts(fake)).toHaveLength(0)
@@ -105,7 +106,7 @@ describe('the home folder of a shape (THU-759)', () => {
 
     const empty = new FakeHypersona({ homes: true })
     const made = await open(empty, 'Tasks')
-    expect(JSON.parse(claims(empty)[0]!.body!)).toEqual({ shape: SHAPE })
+    expect(JSON.parse(claims(empty)[0]!.body!)).toEqual({ shape: atForm(SHAPE) })
     expect(empty.homes.get(SHAPE)).toBe(made.container)
   })
 
@@ -114,7 +115,7 @@ describe('the home folder of a shape (THU-759)', () => {
 
     const todos = await open(fake)
 
-    expect(JSON.parse(claims(fake)[0]!.body!)).toEqual({ shape: SHAPE })
+    expect(JSON.parse(claims(fake)[0]!.body!)).toEqual({ shape: atForm(SHAPE) })
     expect(fake.homes.get(SHAPE)).toBe(todos.container)
     expect(todos.also).toEqual([])
     expect(containerPosts(fake)).toHaveLength(0)

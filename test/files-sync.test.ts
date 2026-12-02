@@ -10,6 +10,7 @@ import { openFileSync, openSync } from '../src/sync.js'
 import type { DeviceStore, Synced } from '../src/sync.js'
 import type { ShapeBinding } from '../src/shape.js'
 import { generateShapeModule } from '../src/typegen.js'
+import { atForm } from '../src/shape-iri.js'
 import { BASE, DOCUMENT, FakeHypersona, PERSONA, SUGGESTION } from './fake-hypersona.js'
 
 // Every test here runs against test/fake-hypersona.ts: a fixture with no authentication, OAuth, tokens or consent.
@@ -346,6 +347,25 @@ describe('files of a kind, synced (fixture server)', () => {
     expect(synced.status(row.key)).toBe('synced')
     expect(metadataOf(resource)).toContain('"garden"@en')
     expect(metadataOf(resource)).toContain('"Two"')
+  })
+
+  it('reads a page saved with the slash form of its kind, and writes the @ form when it updates it (THU-782)', async () => {
+    const synced = openFileSync(client, { ...documentKind, iri: atForm(DOCUMENT) }, { ...settings(), container: 'Docs', folders: true })
+    open.push(synced as Synced<unknown>)
+    await synced.ready
+    const other = fake.add({ kind: 'container', parent: fake.root, body: '', mediaType: '' })
+    const older = fake.add({ kind: 'data', parent: other, body: 'Saved before', mediaType: 'text/markdown', conformsTo: [DOCUMENT] })
+    fake.resources.get(`${older}/meta`)!.body = `<${older}> <http://purl.org/dc/terms/conformsTo> <${DOCUMENT}> .`
+
+    await synced.refresh()
+    const row = [...synced.rows.values()].find(found => found.resource === older)!
+    expect(row.data.body).toBe('Saved before')
+    synced.update(row.key, { title: 'Renamed' })
+    await synced.flush()
+
+    expect(synced.status(row.key)).toBe('synced')
+    expect(metadataOf(older)).toContain(`<${older}> <http://purl.org/dc/terms/conformsTo> <${atForm(DOCUMENT)}>`)
+    expect(metadataOf(older)).not.toContain(`<${DOCUMENT}>`)
   })
 
   it('merges a title changed elsewhere with text changed here', async () => {

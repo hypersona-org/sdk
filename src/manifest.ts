@@ -1,6 +1,7 @@
 // The app manifest, hypersona.json, and the shape package it describes. A package's shape files use relative IRIs
 // (<#Task>, <vocab#status>); the CLI resolves them against the version's address on the Hypersona it publishes to and
 // writes the hsd:Package node from the manifest, so the same files publish to staging and production.
+import { slashForm } from './shape-iri.js'
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad } from 'n3'
 import { matcher } from './versions.js'
@@ -136,7 +137,7 @@ function checkDependencies(deps: unknown, publishName: string | undefined): void
 function checkDependency(name: string, dependency: unknown): void {
   if (typeof dependency === 'string') {
     if (!dependencyAddress(dependency)) {
-      throw new Error(`"dependencies.${name}" needs the address of one version of a package, such as https://hypersona.org/shapehub/todo/1.4.0, or {"package": "https://hypersona.org/shapehub/todo", "version": "^1.4.0"}`)
+      throw new Error(`"dependencies.${name}" needs the address of one version of a package, such as https://hypersona.org/shapehub/todo@1.4.0, or {"package": "https://hypersona.org/shapehub/todo", "version": "^1.4.0"}`)
     }
     return
   }
@@ -179,8 +180,10 @@ function packageIri(address: string): boolean {
 }
 
 /** A dependency is one version of a package: an http(s) address without a fragment that ends in MAJOR.MINOR.PATCH. */
-function dependencyAddress(address: string): boolean {
-  if (!/^https?:\/\//.test(address) || address.includes('#') || address.includes('?')) return false
+function dependencyAddress(given: string): boolean {
+  if (!/^https?:\/\//.test(given) || given.includes('#') || given.includes('?')) return false
+  // Either spelling: todo@1.4.0 or todo/1.4.0 (THU-782).
+  const address = slashForm(withoutTrailingSlash(given))
   try {
     const segments = new URL(address).pathname.split('/').filter(Boolean)
     return segments.length >= 2 && VERSION.test(segments.at(-1)!) && SLUG.test(segments.at(-2)!)

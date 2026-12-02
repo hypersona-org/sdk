@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { kindPlural } from '../src/plural.js'
+import { compatibleWith, kindOf, slashForm } from '../src/shape-iri.js'
 
 /** What the server sends since the LWS drafts of 23 Nov 2026. */
 const LWS_JSON = 'application/ld+json; profile="https://www.w3.org/ns/lws/v1"'
@@ -164,13 +165,15 @@ export class FakeHypersona {
 
   private home(request: Request): Response {
     if (request.method === 'GET') {
-      const shape = new URL(request.url).searchParams.get('shape') ?? ''
+      // Like the server: one home per shape in either spelling, answered in the slash form (THU-782).
+      const shape = slashForm(new URL(request.url).searchParams.get('shape') ?? '')
       const home = this.homes.get(shape)
       return home === undefined ? problem(404) : json({ shape, container: home })
     }
     if (request.method !== 'POST') return problem(405)
     if (this.claimStatus !== undefined) return problem(this.claimStatus)
-    const body = JSON.parse(request.body ?? '{}') as { shape: string }
+    const asked = JSON.parse(request.body ?? '{}') as { shape: string }
+    const body = { shape: slashForm(asked.shape) }
     const had = this.homes.get(body.shape)
     if (had !== undefined) return json({ shape: body.shape, container: had })
     // Like the server: a new empty folder, titled with the kind's plural. A folder from before never becomes the home.
@@ -371,7 +374,7 @@ export class FakeHypersona {
     const filter = JSON.parse(request.body ?? '{}') as Record<string, (string | string[])[]>
     const wanted = filter[CONFORMS_TO] ?? []
     // As the server answers a search that names a kind the grant does not give: not found.
-    if (this.given !== undefined && wanted.flat().some(shape => !this.given!.includes(shape))) {
+    if (this.given !== undefined && wanted.flat().some(shape => !this.given!.some(given => kindOf(given) === kindOf(shape)))) {
       return problem(404)
     }
     const after = Number(new URL(request.url).searchParams.get('after') ?? 0)
@@ -381,7 +384,8 @@ export class FakeHypersona {
     if (after === 0) {
       this.firstBody = request.body
     }
-    const matches = this.indexed().filter(iri => wanted.every(group => [group].flat().some(shape => this.resources.get(iri)!.conformsTo.includes(shape))))
+    // Unlike the server, an exact version here also finds the rest of its major: the SDK searches by major anyway (THU-782).
+    const matches = this.indexed().filter(iri => wanted.every(group => [group].flat().some(shape => this.resources.get(iri)!.conformsTo.some(held => compatibleWith(shape, held)))))
     const page = matches.slice(after, after + this.options.pageSize)
     const body = JSON.stringify({ type: 'ContainerPage', totalItems: matches.length, items: page.map(iri => this.item(iri)) })
     const etag = `"search-${after}-${page.map(iri => `${iri}@${this.resources.get(iri)!.version}`).join('|')}"`

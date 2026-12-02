@@ -1,3 +1,4 @@
+import { atForm } from './shape-iri.js'
 import type { PropertyBinding, PropertyKind } from './shape.js'
 import { UnsupportedShapeError } from './shape.js'
 
@@ -61,7 +62,7 @@ export function generateShapeModule(input: TypegenInput): string {
     `export const ${constName}: ShapeBinding<${name}> = {`,
     `  package: { slug: ${JSON.stringify(input.slug)}, version: ${JSON.stringify(input.version)} },`,
     `  name: ${JSON.stringify(name)},`,
-    `  iri: ${JSON.stringify(input.iri)},`,
+    `  iri: ${JSON.stringify(atForm(input.iri))},`,
     `  targetClass: ${JSON.stringify(targetClass)},`,
     '  properties: {',
     ...bindings,

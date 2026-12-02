@@ -122,7 +122,7 @@ describe('hypersona search', () => {
     expect(answer).toMatchObject({ ok: true, service: BASE, total: 2 })
     expect(answer.results[1]).toEqual({
       package: 'todo', developer: null, title: 'Todo', description: 'To-dos with a due date, a star and steps.', latest: '2.0.0',
-      address: `${SHAPEHUB}/todo/2.0.0`, kinds: ['Todo', 'Status'], add: 'hypersona add todo',
+      address: `${SHAPEHUB}/todo@2.0.0`, kinds: ['Todo', 'Status'], add: 'hypersona add todo',
     })
     const none = service()
     expect(await runCli(['search', 'spaceship', '--json'], none.io)).toBe(0)
@@ -152,11 +152,11 @@ describe('hypersona add', () => {
     })
     expect(read(join(dir, 'hypersona.lock.json'))).toEqual({
       lockVersion: 1,
-      dependencies: { todo: { package: `${SHAPEHUB}/todo`, version: '^2.0.0', resolved: `${SHAPEHUB}/todo/2.0.0` } },
+      dependencies: { todo: { package: `${SHAPEHUB}/todo`, version: '^2.0.0', resolved: `${SHAPEHUB}/todo@2.0.0` } },
     })
-    expect(readFileSync(join(dir, 'src', 'kinds', 'Todo.ts'), 'utf8')).toContain(`${SHAPEHUB}/todo/2.0.0#Todo`)
+    expect(readFileSync(join(dir, 'src', 'kinds', 'Todo.ts'), 'utf8')).toContain(`${SHAPEHUB}/todo@2.0.0#Todo`)
     expect(existsSync(join(dir, 'src', 'kinds', 'Status.ts'))).toBe(true)
-    expect(out).toContain(`Added todo: ${SHAPEHUB}/todo ^2.0.0, now ${SHAPEHUB}/todo/2.0.0`)
+    expect(out).toContain(`Added todo: ${SHAPEHUB}/todo ^2.0.0, now ${SHAPEHUB}/todo@2.0.0`)
   })
 
   it('takes a range or one version, and only the kinds named', async () => {
@@ -165,11 +165,11 @@ describe('hypersona add', () => {
     expect(await runCli(['add', 'todo@^1.0', 'Status', '--manifest', manifest, '--no-pull'], service().io)).toBe(0)
     expect(read(manifest).dependencies.todo).toEqual({ package: `${SHAPEHUB}/todo`, version: '^1.0' })
     expect(read(manifest).generate.kinds).toEqual({ Status: 'todo/Status' })
-    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo/1.2.0`)
+    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo@1.2.0`)
     expect(existsSync(join(dir, 'src'))).toBe(false)
     expect(await runCli(['add', 'todo@1.1.0', '--manifest', manifest, '--no-pull'], service().io)).toBe(0)
     expect(read(manifest).dependencies.todo.version).toBe('1.1.0')
-    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo/1.1.0`)
+    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo@1.1.0`)
     expect(await runCli(['add', 'todo', '--exact', '--manifest', manifest, '--no-pull'], service().io)).toBe(0)
     expect(read(manifest).dependencies.todo.version).toBe('2.0.0')
   })
@@ -178,13 +178,13 @@ describe('hypersona add', () => {
     const dir = app()
     const manifest = join(dir, 'hypersona.json')
     expect(await runCli(['add', `${SHAPEHUB}/todo/1.2.0#Status`, '--manifest', manifest, '--no-pull'], service().io)).toBe(0)
-    expect(read(manifest).dependencies).toEqual({ todo: `${SHAPEHUB}/todo/1.2.0` })
+    expect(read(manifest).dependencies).toEqual({ todo: `${SHAPEHUB}/todo@1.2.0` })
     expect(read(manifest).generate.kinds).toEqual({ Status: 'todo/Status' })
     expect(existsSync(join(dir, 'hypersona.lock.json'))).toBe(false)
     // A draft ShapeHub does not list: its kinds come from its Turtle.
     const draft = service()
     expect(await runCli(['add', `${BASE}/shapes/acme/pantry/0.1.0`, '--manifest', manifest, '--no-pull'], draft.io)).toBe(0)
-    expect(read(manifest).dependencies.pantry).toBe(`${BASE}/shapes/acme/pantry/0.1.0`)
+    expect(read(manifest).dependencies.pantry).toBe(`${BASE}/shapes/acme/pantry@0.1.0`)
     expect(read(manifest).generate.kinds).toMatchObject({ Item: 'pantry/Item', Shelf: 'pantry/Shelf' })
   })
 
@@ -233,7 +233,7 @@ describe('hypersona add', () => {
     const { io, out } = service()
     expect(await runCli(['add', 'todo', '--json', '--manifest', manifest], io)).toBe(0)
     expect(JSON.parse(out.join('\n'))).toMatchObject({
-      ok: true, name: 'todo', package: 'todo', version: '2.0.0', resolved: `${SHAPEHUB}/todo/2.0.0`,
+      ok: true, name: 'todo', package: 'todo', version: '2.0.0', resolved: `${SHAPEHUB}/todo@2.0.0`,
       dependency: { package: `${SHAPEHUB}/todo`, version: '^2.0.0' }, kinds: { Todo: 'todo/Todo', Status: 'todo/Status' },
     })
     const failed = service()
@@ -259,15 +259,15 @@ describe('the lock file', () => {
     expect(pulled.urls[0]).toBe(`${BASE}/shapes/todo/2.0.0/Todo.schema.json`)
     const updated = service(newer)
     expect(await runCli(['update', '--manifest', manifest], updated.io)).toBe(0)
-    expect(updated.out).toContain(`Moved todo to ${SHAPEHUB}/todo/2.1.0 (was ${SHAPEHUB}/todo/2.0.0)`)
+    expect(updated.out).toContain(`Moved todo to ${SHAPEHUB}/todo@2.1.0 (was ${SHAPEHUB}/todo@2.0.0)`)
     expect(updated.err).toEqual([])
-    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo/2.1.0`)
-    expect(readFileSync(join(dir, 'src', 'kinds', 'Todo.ts'), 'utf8')).toContain(`${SHAPEHUB}/todo/2.1.0#Todo`)
+    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo@2.1.0`)
+    expect(readFileSync(join(dir, 'src', 'kinds', 'Todo.ts'), 'utf8')).toContain(`${SHAPEHUB}/todo@2.1.0#Todo`)
     const major = service(newer)
     expect(await runCli(['update', 'todo@^3', '--manifest', manifest, '--no-pull'], major.io)).toBe(0)
     expect(major.err).toEqual(['todo moves from major version 2 to 3, which ShapeHub treats as other kinds: people are asked to allow them again, and things saved under 2.x are not found as 3.x.'])
     expect(read(manifest).dependencies.todo.version).toBe('^3')
-    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo/3.0.0`)
+    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo@3.0.0`)
   })
 
   it('pull resolves a range the lock does not pin, and pull --check fails on it instead', async () => {
@@ -279,7 +279,7 @@ describe('the lock file', () => {
     expect(check.err[0]).toContain('does not pin todo ~1.1.0')
     expect(existsSync(join(dir, 'hypersona.lock.json'))).toBe(false)
     expect(await runCli(['pull', '--manifest', manifest], service().io)).toBe(0)
-    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo/1.1.0`)
+    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo@1.1.0`)
     expect(await runCli(['pull', '--check', '--manifest', manifest], service().io)).toBe(0)
   })
 
@@ -296,7 +296,7 @@ describe('the lock file', () => {
       const pulled = service()
       expect(await runCli(['pull', '--manifest', manifest], pulled.io), resolved).toBe(0)
       expect(pulled.urls.some((url) => url.startsWith('https://elsewhere.example')), resolved).toBe(false)
-      expect(read(lockFile).dependencies.todo.resolved, resolved).toBe(`${SHAPEHUB}/todo/1.2.0`)
+      expect(read(lockFile).dependencies.todo.resolved, resolved).toBe(`${SHAPEHUB}/todo@1.2.0`)
     }
   })
 
@@ -341,7 +341,7 @@ describe('the lock file', () => {
     expect(read(manifest).dependencies.todo).toBe(`${SHAPEHUB}/todo/1.0.0`)
     expect(await runCli(['update', 'todo@^1', '--manifest', manifest], service(newer).io)).toBe(0)
     expect(read(manifest).dependencies.todo).toEqual({ package: `${SHAPEHUB}/todo`, version: '^1' })
-    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo/1.2.0`)
+    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo@1.2.0`)
   })
 })
 

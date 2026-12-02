@@ -3,6 +3,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { withoutTrailingSlash, type Manifest, type RangeDependency } from './manifest.js'
+import { atForm, splitVersion } from './shape-iri.js'
 import { compare, matcher, parseVersion } from './versions.js'
 
 /** What the resolver reads: the network, and nothing else. */
@@ -185,21 +186,21 @@ function resolveRange(name: string, dependency: RangeDependency, listed: Listing
   if (!version) {
     throw new Error(`"dependencies.${name}": ${listing.name} has no version that matches ${dependency.version}. Its versions: ${listing.versions.map((found) => found.version).join(', ')}.`)
   }
-  return `${iri}/${version.version}`
+  return atForm(`${iri}/${version.version}`)
 }
 
 /** The version a lock entry pins, when it is a version of its own package that its range takes; else undefined. */
 function pinnedVersion(entry: LockEntry): string | undefined {
-  const prefix = `${withoutTrailingSlash(entry.package)}/`
-  const resolved = withoutTrailingSlash(entry.resolved)
-  if (!resolved.startsWith(prefix)) return undefined
-  const version = resolved.slice(prefix.length)
+  // Either spelling of the address: notes@1.1.0, or notes/1.1.0 in a lock written before THU-782.
+  const split = splitVersion(withoutTrailingSlash(entry.resolved))
+  if (split?.pkg !== withoutTrailingSlash(entry.package)) return undefined
+  const version = split.version
   const parsed = parseVersion(version)
   const takes = matcher(entry.version)
   return parsed && takes?.(parsed) ? version : undefined
 }
 
-const majorOf = (address: string) => withoutTrailingSlash(address).split('/').at(-1)?.split('.')[0]
+const majorOf = (address: string) => splitVersion(withoutTrailingSlash(address))?.version.split('.')[0]
 
 /**
  * The sentence for a dependency that moves to another major version. ShapeHub treats each major version of a shape as

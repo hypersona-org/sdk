@@ -455,7 +455,7 @@ describe('hypersona shapes pull', () => {
     expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(0)
     expect(calls.map(c => c.url)).toContain(`${BASE}/shapes/ruben/other/2.0.0/Todo.schema.json`)
     expect(readFileSync(join(dirname(manifest), 'src', 'kinds', 'Todo.ts'), 'utf8')).toBe(expected)
-    expect(readFileSync(join(dirname(manifest), 'src', 'kinds', 'OtherTodo.ts'), 'utf8')).toContain(`${BASE}/shapes/ruben/other/2.0.0#Todo`)
+    expect(readFileSync(join(dirname(manifest), 'src', 'kinds', 'OtherTodo.ts'), 'utf8')).toContain(`${BASE}/shapes/ruben/other@2.0.0#Todo`)
   })
 
   it('writes a kind of the app\'s own package from its address under the manifest\'s developer', async () => {

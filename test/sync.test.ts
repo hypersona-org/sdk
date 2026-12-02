@@ -6,6 +6,7 @@ import { openSync } from '../src/sync.js'
 import type { DeviceStore, Synced, SyncOptions } from '../src/sync.js'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
+import { slashForm } from '../src/shape-iri.js'
 import { BASE, FakeHypersona, NOTIFICATIONS, PERSONA, SHAPE } from './fake-hypersona.js'
 
 // Every test here runs against test/fake-hypersona.ts: a fixture with no authentication, OAuth, tokens or consent.
@@ -1435,7 +1436,7 @@ describe('live updates over the event stream (fixture server)', () => {
     const [key, value] = [...kept.entries()][0]!
     const { root: _root, notifications: _notifications, ...older } = JSON.parse(value) as Record<string, unknown>
     kept.set(key, JSON.stringify(older))
-    await device.delete(`hypersona ${JSON.stringify([BASE, PERSONA, todoShape.iri, 'Todos'])} live`)
+    await device.delete(`hypersona ${JSON.stringify([BASE, PERSONA, slashForm(todoShape.iri), 'Todos'])} live`)
     const before = fake.requests.filter(request => request.url.endsWith('/storage')).length
 
     const second = sync({ remember })
@@ -1480,7 +1481,7 @@ describe('live updates over the event stream (fixture server)', () => {
     await synced.disconnect()
     expect(fake.subscriptions.size).toBe(0)
     expect(fake.open).toBe(0)
-    expect(await device.get(`hypersona ${JSON.stringify([BASE, PERSONA, todoShape.iri, 'Todos'])} live`)).toBeNull()
+    expect(await device.get(`hypersona ${JSON.stringify([BASE, PERSONA, slashForm(todoShape.iri), 'Todos'])} live`)).toBeNull()
   })
 
   it('stops the stream on close', async () => {

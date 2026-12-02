@@ -19,6 +19,7 @@ import type { ShapeBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
 import type { FileData, FileKind } from './files.js'
 import { fileCollection } from './files.js'
+import { kindOf, slashForm } from './shape-iri.js'
 
 export type { FileData, FileKind } from './files.js'
 
@@ -293,10 +294,12 @@ interface Source<T> {
 function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>): Synced<T> {
   // The device copy's key keeps the SDK 0.1.0 title, so an upgrade finds the copy and the writes it still holds.
   const title = options.container ?? binding.name + 's'
-  const id = `hypersona ${JSON.stringify([client.base, client.persona, binding.iri, title])}`
+  // The slash form of the shape IRI too (THU-782): an upgrade to the @ form still finds the copy.
+  const id = `hypersona ${JSON.stringify([client.base, client.persona, slashForm(binding.iri), title])}`
   const store = options.store ?? defaultStore()
   const references = new Set<string>(options.references ?? [])
-  const shapes = [binding.iri, ...(options.alsoReads ?? [])]
+  // The whole kind, every version with the same major, as a grant covers it (THU-782): todo@1.4.0 searches todo@1.
+  const shapes = [...new Set([kindOf(binding.iri), ...(options.alsoReads ?? [])])]
 
   /** What the server holds, as last read or written. The merge base. */
   const stored = new Map<string, Stored<T>>()

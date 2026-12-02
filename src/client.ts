@@ -1,3 +1,4 @@
+import { kindOf, sameVersion, slashForm } from './shape-iri.js'
 import { folderTitles } from './plural.js'
 import type { CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
 import type { PropertyBinding, ShapeBinding } from './shape.js'
@@ -213,7 +214,8 @@ export function createClient(options: ClientOptions): Client {
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
       const title = folderTitles(binding.name, shapeOptions.container)[0]!
       const memory = shapeOptions.remember
-      const key = `hypersona.shape.home ${JSON.stringify([base, persona, binding.iri, shapeOptions.anywhere ? '' : title])}`
+      // The slash form, so a folder remembered before the @ form (THU-782) is still found.
+      const key = `hypersona.shape.home ${JSON.stringify([base, persona, slashForm(binding.iri), shapeOptions.anywhere ? '' : title])}`
       const forget = () => {
         try {
           memory?.removeItem(key)
@@ -240,7 +242,7 @@ export function createClient(options: ClientOptions): Client {
         .filter(shape => shape.name === binding.name)
       // The shape IRI names the developer too, so it settles two developers' packages that share a slug. A version
       // not listed yet, because it waits for review, is found by its own address.
-      const context = listed.find(shape => shape.iri === binding.iri)?.context
+      const context = listed.find(shape => sameVersion(shape.iri, binding.iri))?.context
         ?? ownContext(base, binding.iri, binding.name)
         ?? listed[0]?.context
       if (context === undefined) {
@@ -272,7 +274,9 @@ export function createClient(options: ClientOptions): Client {
  * `{base}/shapes/{developer}/{package}/{version}` serves `{Name}.context.jsonld` beside it, reviewed or not. The catalog
  * lists reviewed versions only, so a developer testing their own package before review finds it this way.
  */
-function ownContext(base: string, iri: string, name: string): string | undefined {
+function ownContext(base: string, address: string, name: string): string | undefined {
+  // Its files are served at the slash address: notes@1.1.0#Note reads notes/1.1.0/Note.context.jsonld.
+  const iri = slashForm(address)
   const hash = iri.indexOf('#')
   if (hash < 0 || iri.slice(hash + 1) !== name) return undefined
   const version = iri.slice(0, hash)
@@ -412,7 +416,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     },
     async list() {
       const pages: ListingPage[] = wiring.search
-        ? await lws.search(wiring.search, { [CONFORMS_TO]: [binding.iri] })
+        ? await lws.search(wiring.search, { [CONFORMS_TO]: [kindOf(binding.iri)] })
         : await lws.list(wiring.container)
       const members: Member[] = pages.flatMap(page => page.items).filter(item => !item.type.includes('Container'))
       const found = await inParallel(members, async (member): Promise<Entity<T> | undefined> => {
@@ -631,7 +635,7 @@ export async function homeContainer(lws: Lws, storage: StorageDescription, shape
   ])]
   // The folder the server marks as the home (THU-761): the home even where the homes endpoint does not answer.
   const marked = (containers: TitledContainer[]): string | undefined =>
-    containers.find(container => container.homeOf?.includes(shape))?.container
+    containers.find(container => container.homeOf?.some(held => sameVersion(held, shape)))?.container
   const listing = contents(lws, storage.root, loadContext).then(found => found.containers)
   if (storage.homes === undefined) {
     const containers = await listing
@@ -654,7 +658,8 @@ export async function homeContainer(lws: Lws, storage: StorageDescription, shape
 
 /** True when two shape IRIs name the same kind: the same IRI, or versions of one shape that share a major version. */
 function sameKind(one: string, other: string): boolean {
-  const major = (iri: string) => iri.replace(/\/(\d+)\.\d+\.\d+(?=#|$)/, '/$1')
+  // Either spelling: todo@1.5.0#Todo or todo/1.5.0#Todo (THU-782).
+  const major = (iri: string) => slashForm(iri).replace(/\/(\d+)\.\d+\.\d+(?=#|$)/, '/$1')
   return one === other || major(one) === major(other)
 }
 
