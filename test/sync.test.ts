@@ -303,7 +303,7 @@ describe('offline-first sync (fixture server)', () => {
 
     await synced.flush()
     await until(() => synced.status(key) === 'synced', 'synced')
-    const resource = stored().map(([, r]) => JSON.parse(r.body) as Record<string, unknown>).find(body => body['@id'] === key)
+    const resource = stored().map(([, r]) => JSON.parse(r.body) as Record<string, unknown>).find(body => body['@id'] === '' && String(body.name).includes('milk'))
     expect(resource).toMatchObject({ name: 'Buy oat milk' })
     expect(synced.rows.get(key)?.data.name).toBe('Buy oat milk')
   })
@@ -371,7 +371,7 @@ describe('offline-first sync (fixture server)', () => {
       const key = synced.insert(milk).key
       await synced.flush()
       await until(() => synced.status(key) === 'synced', 'synced')
-      expect(stored().some(([, r]) => (JSON.parse(r.body) as Record<string, unknown>)['@id'] === key)).toBe(true)
+      expect(stored().some(([, r]) => (JSON.parse(r.body) as Record<string, unknown>)['@id'] === '')).toBe(true)
     }
     finally {
       globalThis.BroadcastChannel = original
@@ -638,6 +638,28 @@ describe('offline-first sync (fixture server)', () => {
     expect(body.name).toBe('Buy oat milk')
     expect(body.actionStatus).toBe('CompletedActionStatus')
     expect(synced.rows.get(row.key)?.data).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus', endTime: now })
+  })
+
+  // An agent may store a document whose node is a blank node. jsonld.js labels it `b0` in every document, without `_:`,
+  // so the label is no key, and written back as `@id` it would name the address `../b0` (seen on production, 2 Dec 2026).
+  it('keys a stored blank node by its resource and names it with the resource when it changes', async () => {
+    const synced = sync()
+    await synced.ready
+    const row = synced.insert(milk)
+    await synced.flush()
+    const stored = fake.resources.get(synced.rows.get(row.key)!.resource!)!
+    const { '@id': _id, ...blank } = JSON.parse(stored.body) as Record<string, unknown>
+    const walk = fake.add({ kind: 'data', parent: stored.parent!, body: JSON.stringify({ ...blank, name: 'Walk the dog' }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
+    const feed = fake.add({ kind: 'data', parent: stored.parent!, body: JSON.stringify({ ...blank, name: 'Feed the cat' }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
+    await synced.refresh()
+
+    const keyOf = (name: string) => [...synced.rows.values()].find(r => r.data.name === name)?.key
+    expect(keyOf('Walk the dog')).toBe(walk)
+    expect(keyOf('Feed the cat')).toBe(feed)
+
+    synced.update(walk, { name: 'Walk the dog twice' })
+    await synced.flush()
+    expect(JSON.parse(fake.resources.get(walk)!.body)).toMatchObject({ '@id': '', name: 'Walk the dog twice' })
   })
 
   it('keeps the stored value when both sides changed the same property, and useMine writes mine', async () => {

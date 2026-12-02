@@ -185,6 +185,16 @@ describe('typed Todo collection (fixture server)', () => {
     expect((await todos.list()).map(e => e.data)).toEqual([open])
   })
 
+  it('names a blank node with its resource, so an update never writes a blank node label as @id', async () => {
+    const created = await todos.create(open)
+    const { '@id': _id, ...blank } = JSON.parse(created.raw.text) as Record<string, unknown>
+    fake.update(created.resource, JSON.stringify(blank))
+    const read = await todos.read(created.resource)
+    expect(read.id).toBe(created.resource)
+    await todos.update(read, { ...open, name: 'Water the plants again' })
+    expect(JSON.parse(fake.resources.get(created.resource)!.body)).toMatchObject({ '@id': '' })
+  })
+
   it('names a missing shape version instead of guessing', async () => {
     const newer = { ...todoShape, package: { slug: 'todo', version: '9.9.9' } }
     await expect(createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(newer)).rejects.toThrow(/todo 9\.9\.9/)

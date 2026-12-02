@@ -36,7 +36,10 @@ const STREAMS = 'hypersona event stream'
 
 /** One document of the shape, as the app reads it. */
 export interface Row<T> {
-  /** Stable key: the document's `@id`. A new row gets a `urn:uuid:` that it keeps once stored. */
+  /**
+   * Stable key: the node's IRI, which for a document the SDK made is its resource. A row made on this device keeps the
+   * `urn:uuid:` it got before the server stored it; another device keys it by its resource.
+   */
   key: string
   /** The stored resource, once the server has it. */
   resource?: string
@@ -215,6 +218,8 @@ export interface Synced<T> {
 interface Stored<T> {
   key: string
   resource: string
+  /** The node's IRI, written back as `@id`. Absent in a device copy from an SDK before 0.4.0: see {@link nodeOf}. */
+  id?: string
   etag: string
   modified: string
   folder?: string
@@ -671,7 +676,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         throw error
       }
       if (entity === 'unchanged') return { ...known!, modified: stamp, folder, ...elsewhere }
-      return { key: known?.key ?? entity.id, resource, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data, rest: entity.rest }
+      return { key: known?.key ?? entity.id, resource, id: entity.id, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data, rest: entity.rest }
     })
     if (writes !== writesDone || running > 0) {
       // A write landed while this read ran, so the read may predate it. The next read shows what is stored.
@@ -822,8 +827,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (mutation.type === 'insert') {
         const row = mutation.modified
         const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
-          { id: key, idempotencyKey, ...(row.rest === undefined ? {} : { rest: row.rest }) })
-        keep({ key, resource: entity.resource, etag: entity.etag, modified: '', folder: row.folder, data: entity.data, rest: entity.rest })
+          { idempotencyKey, ...(row.rest === undefined ? {} : { rest: row.rest }) })
+        keep({ key, resource: entity.resource, id: entity.id, etag: entity.etag, modified: '', folder: row.folder, data: entity.data, rest: entity.rest })
         setStatus([key], 'synced')
         return
       }
@@ -911,7 +916,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         if (error instanceof LwsError && error.status === 412) {
           // Someone stored it first. Read what is there and merge again.
           const now = await home.read(latest.resource)
-          const next = { ...latest, etag: now.etag, modified: '', data: now.data, rest: now.rest }
+          const next = { ...latest, id: now.id, etag: now.etag, modified: '', data: now.data, rest: now.rest }
           keep(next)
           return attempt(next, left - 1)
         }
@@ -946,7 +951,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (error instanceof LwsError && error.status === 412) {
         // Changed elsewhere after this device saw it: the stored version stays and the person decides.
         const now = await home.read(latest.resource)
-        keep({ ...latest, etag: now.etag, modified: '', data: now.data, rest: now.rest })
+        keep({ ...latest, id: now.id, etag: now.etag, modified: '', data: now.data, rest: now.rest })
         conflicts.set(key, { key, kind: 'delete', mine: {} })
         setStatus([key], 'conflict')
         return
@@ -966,7 +971,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   }
 
   const entityOf = (entry: Stored<T>): Entity<T> => ({
-    resource: entry.resource, id: entry.key, etag: entry.etag, data: entry.data,
+    resource: entry.resource, id: nodeOf(entry), etag: entry.etag, data: entry.data,
     ...(entry.rest === undefined ? {} : { rest: entry.rest }),
     raw: { text: '', mediaType: '' },
   })
@@ -1499,4 +1504,14 @@ function defaultStore(): DeviceStore {
       memory.delete(key)
     },
   }
+}
+
+/**
+ * The node a stored row describes. A device copy made before rows kept their `id` has only the key: an absolute IRI
+ * key (a `urn:uuid:` or the resource) is the node, and anything else is a blank node label (`b0`) that named nothing,
+ * so the node is the resource itself.
+ */
+function nodeOf(entry: { key: string, resource: string, id?: string }): string {
+  if (entry.id !== undefined) return entry.id
+  return /^[a-z][a-z0-9+.-]*:/i.test(entry.key) ? entry.key : entry.resource
 }

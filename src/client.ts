@@ -73,7 +73,11 @@ export type Rest = Record<string, unknown[]>
 export interface Entity<T> {
   /** IRI of the stored resource. */
   resource: string
-  /** IRI of the RDF node described, the document's `@id`. */
+  /**
+   * IRI of the RDF node described. A document that names its node with its own resource (`"@id": ""`, what `create`
+   * writes) or leaves it a blank node, as an agent may, gets `resource`: `update` then writes `"@id": ""` back, never a
+   * blank node label.
+   */
   id: string
   etag: string
   data: T
@@ -126,7 +130,8 @@ export interface Collection<T> {
   /** Reads the resource again only when it changed since `etag`. */
   readIfChanged(resource: string, etag: string): Promise<Entity<T> | 'unchanged'>
   /**
-   * Stores a new document. `id` is the document's `@id` (a new `urn:uuid:` by default). With `idempotencyKey`, sending
+   * Stores a new document. `id` is the document's `@id`. By default it is `""`, which the server resolves against the
+   * new resource, so the node is the resource itself and the entity's `id` is the resource IRI. With `idempotencyKey`, sending
    * the same create again after a lost answer gives the resource the first one stored, not a second one.
    */
   create(data: T, options?: { id?: string, rest?: Rest } & CreateOptions): Promise<Entity<T>>
@@ -391,7 +396,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     const data = readNode(triples, node, binding.properties, resource)
     const rest = restOf(triples, node, binding)
     return {
-      resource, id: node.value, etag: fetched.etag, data: data as T,
+      resource, id: node.kind === 'blank' ? resource : node.value, etag: fetched.etag, data: data as T,
       ...(rest === undefined ? {} : { rest }),
       raw: { text: fetched.text, mediaType: fetched.mediaType },
     }
@@ -433,14 +438,14 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
       return found.filter((entity): entity is Entity<T> => entity !== undefined)
     },
     async create(data, createOptions = {}) {
-      const id = createOptions.id ?? `urn:uuid:${crypto.randomUUID()}`
-      const { text } = write(data, id, createOptions.rest)
+      const { text } = write(data, createOptions.id ?? '', createOptions.rest)
       const created = await lws.create(await adopted(), text, JSON_LD, [binding.iri],
         createOptions.idempotencyKey === undefined ? {} : { idempotencyKey: createOptions.idempotencyKey })
+      const id = createOptions.id === undefined || createOptions.id === '' ? created.iri : createOptions.id
       return { resource: created.iri, id, etag: created.etag, data, ...kept(createOptions.rest), raw: { text, mediaType: JSON_LD } }
     },
     async update(entity, data) {
-      const { text } = write(data, entity.id, entity.rest)
+      const { text } = write(data, entity.id === entity.resource ? '' : entity.id, entity.rest)
       const etag = await lws.replace(entity.resource, text, JSON_LD, entity.etag, [binding.iri])
       return { resource: entity.resource, id: entity.id, etag, data, ...kept(entity.rest), raw: { text, mediaType: JSON_LD } }
     },
