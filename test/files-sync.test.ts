@@ -137,7 +137,7 @@ describe('files of a kind, synced (fixture server)', () => {
     await synced.ready
 
     const row = synced.insert({ body: '# Shed\n\nA new roof before March.', title: 'Shed plan', mentions: ['https://example.org/person/1'] })
-    expect(synced.rows.get(row.key)?.data.title).toBe('Shed plan')
+    expect(synced.rows.get(synced.currentKey(row.key))?.data.title).toBe('Shed plan')
     await synced.flush()
 
     expect(synced.status(row.key)).toBe('synced')
@@ -150,7 +150,7 @@ describe('files of a kind, synced (fixture server)', () => {
     expect(metadata).toContain(`<${resource}> <${TITLE}> "Shed plan"`)
     expect(metadata).toContain(`<${resource}> <${MENTIONS}> <https://example.org/person/1>`)
     expect(metadata).not.toContain('<>')
-    expect(synced.rows.get(row.key)?.resource).toBe(resource)
+    expect(synced.rows.get(synced.currentKey(row.key))?.resource).toBe(resource)
   })
 
   it('writes only the metadata for a new title, and only the file for new text', async () => {
@@ -158,7 +158,7 @@ describe('files of a kind, synced (fixture server)', () => {
     await synced.ready
     const row = synced.insert({ body: 'First words', title: 'Draft' })
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     const before = writes('PUT').length
 
     synced.update(row.key, { title: 'Plan' })
@@ -197,7 +197,7 @@ describe('files of a kind, synced (fixture server)', () => {
       await synced.ready
       const row = synced.insert({ body: 'First words', title: 'Draft', mentions: ['https://example.org/person/1'] })
       await synced.flush()
-      const resource = synced.rows.get(row.key)!.resource!
+      const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
 
       gated = true
       synced.update(row.key, first)
@@ -211,7 +211,7 @@ describe('files of a kind, synced (fixture server)', () => {
       const wanted = { ...first, ...second }
       if ('body' in wanted) expect(fake.resources.get(resource)!.body).toBe(wanted.body)
       if ('mentions' in wanted) expect(metadataOf(resource)).not.toContain('person/1')
-      expect(synced.rows.get(row.key)?.data.body).toBe('body' in wanted ? wanted.body : 'Second words'.replace('Second', 'First'))
+      expect(synced.rows.get(synced.currentKey(row.key))?.data.body).toBe('body' in wanted ? wanted.body : 'Second words'.replace('Second', 'First'))
     })
   }
 
@@ -237,10 +237,10 @@ describe('files of a kind, synced (fixture server)', () => {
       for (let i = 0; i < 200 && synced.status(row.key) !== 'synced'; i++) await new Promise(resolve => setTimeout(resolve, 10))
       await new Promise(resolve => setTimeout(resolve, 200))
       expect(synced.status(row.key)).toBe('synced')
-      const resource = synced.rows.get(row.key)!.resource!
+      const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
       if ('body' in change) expect(fake.resources.get(resource)!.body).toBe(change.body)
       if ('title' in change) expect(metadataOf(resource)).toContain('"Plan"')
-      expect(synced.rows.get(row.key)?.data).toMatchObject(change)
+      expect(synced.rows.get(synced.currentKey(row.key))?.data).toMatchObject(change)
     })
   }
 
@@ -259,7 +259,7 @@ describe('files of a kind, synced (fixture server)', () => {
     await synced.ready
     const row = synced.insert({ body: 'First words', title: 'Draft', mentions: ['https://example.org/person/1'] })
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     gated = true
     synced.update(row.key, { body: 'Second words' })
     for (let i = 0; i < 300 && held === 0; i++) await new Promise(resolve => setTimeout(resolve, 10))
@@ -323,10 +323,10 @@ describe('files of a kind, synced (fixture server)', () => {
       synced.retryNow()
       for (let i = 0; i < 500 && (synced.status(row.key) !== 'synced' || synced.pending() > 0); i++) await new Promise(resolve => setTimeout(resolve, 10))
       expect(synced.status(row.key)).toBe('synced')
-      const resource = synced.rows.get(row.key)!.resource!
+      const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
       expect(fake.resources.get(resource)!.body).toBe('# Plan\n\n---\n\nOne\n\n---\n\nTwo')
       expect(metadataOf(resource)).toContain('"Plan"')
-      expect(synced.rows.get(row.key)?.data).toMatchObject({ body: '# Plan\n\n---\n\nOne\n\n---\n\nTwo', title: 'Plan' })
+      expect(synced.rows.get(synced.currentKey(row.key))?.data).toMatchObject({ body: '# Plan\n\n---\n\nOne\n\n---\n\nTwo', title: 'Plan' })
     })
   }
 
@@ -335,7 +335,7 @@ describe('files of a kind, synced (fixture server)', () => {
     await synced.ready
     const row = synced.insert({ body: 'Text', title: 'One' })
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     const meta = fake.resources.get(`${resource}/meta`)!
     meta.body += `\n<${resource}> <https://schema.org/keywords> "garden"@en .`
     meta.version++
@@ -373,7 +373,7 @@ describe('files of a kind, synced (fixture server)', () => {
     await synced.ready
     const row = synced.insert({ body: 'Mine', title: 'Old' })
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     // Another app renames the page; this device has not read that yet.
     fake.update(`${resource}/meta`, metadataOf(resource).replace('"Old"', '"Renamed elsewhere"'), 'text/turtle')
 
@@ -382,7 +382,7 @@ describe('files of a kind, synced (fixture server)', () => {
     await synced.refresh()
 
     expect(synced.status(row.key)).toBe('synced')
-    expect(synced.rows.get(row.key)?.data).toMatchObject({ body: 'Mine, edited', title: 'Renamed elsewhere' })
+    expect(synced.rows.get(synced.currentKey(row.key))?.data).toMatchObject({ body: 'Mine, edited', title: 'Renamed elsewhere' })
     expect(fake.resources.get(resource)!.body).toBe('Mine, edited')
   })
 
@@ -391,12 +391,12 @@ describe('files of a kind, synced (fixture server)', () => {
     await synced.ready
     const row = synced.insert({ body: 'Text', title: 'Before' })
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
 
     fake.update(`${resource}/meta`, metadataOf(resource).replace('"Before"', '"After"'), 'text/turtle')
     await synced.refresh()
 
-    expect(synced.rows.get(row.key)?.data.title).toBe('After')
+    expect(synced.rows.get(synced.currentKey(row.key))?.data.title).toBe('After')
   })
 
   it('reads pages in folders, and marks a page of the kind found elsewhere', async () => {
@@ -414,7 +414,7 @@ describe('files of a kind, synced (fixture server)', () => {
 
     const rows = [...synced.rows.values()]
     const inFolder = rows.find(row => row.data.title === 'Beds')!
-    expect(inFolder.folder).toBe(folder.key)
+    expect(inFolder.folder).toBe(synced.currentKey(folder.key))
     expect(inFolder.elsewhere).toBeUndefined()
     const found = rows.find(row => row.resource === elsewhere)!
     expect(found.data.body).toBe('From another app')
@@ -437,7 +437,7 @@ describe('files of a kind, synced (fixture server)', () => {
     await synced.ready
     const row = synced.insert({ body: 'Gone soon' })
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
 
     synced.remove(row.key)
     await synced.flush()
@@ -490,7 +490,7 @@ describe('a kind found anywhere, with links and nested nodes (fixture server)', 
       { 'https://schema.org/text': [{ '@value': 'Second' }], 'https://schema.org/dateCreated': [{ '@value': '2026-11-19T10:00:00Z', '@type': 'http://www.w3.org/2001/XMLSchema#dateTime' }] },
     ])
     await synced.refresh()
-    expect(synced.rows.get(row!.key)?.data.reply).toHaveLength(2)
+    expect(synced.rows.get(synced.currentKey(row!.key))?.data.reply).toHaveLength(2)
   })
 })
 

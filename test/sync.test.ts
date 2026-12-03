@@ -156,7 +156,39 @@ describe('offline-first sync (fixture server)', () => {
     expect(stored()).toHaveLength(1)
     const post = fake.requests.find(request => request.method === 'POST' && request.body?.includes('Buy milk'))
     expect(post?.headers.get('Idempotency-Key')).toMatch(/^".+"$/u)
-    expect(synced.rows.get(row.key)?.resource).toBe(stored()[0]![0])
+    expect(synced.rows.get(synced.currentKey(row.key))?.resource).toBe(stored()[0]![0])
+  })
+
+  // THU-802: a row is keyed alike on every device, and the key it had before it was stored keeps naming it here.
+  it('keys a row made here by its resource once stored, as another device does, and the old key keeps naming it', async () => {
+    const synced = sync()
+    await synced.ready
+    const row = synced.insert(milk)
+    expect(row.key).toMatch(/^urn:uuid:/u)
+    await synced.flush()
+    const resource = stored()[0]![0]
+    await until(() => synced.currentKey(row.key) === resource, 'the new key')
+
+    expect(rows(synced).map(one => one.key)).toEqual([resource])
+    synced.update(row.key, { name: 'Buy oat milk' })
+    expect(synced.rows.get(resource)?.data.name).toBe('Buy oat milk')
+    await synced.flush()
+    expect(synced.status(row.key)).toBe('synced')
+    expect(JSON.parse(fake.resources.get(resource)!.body)).toMatchObject({ '@id': '', name: 'Buy oat milk' })
+
+    const other = openSync(client, todoShape, { container: 'Todos', store: new MemoryStore() as DeviceStore, outbox: new MemoryStore(), leaderElection: leader, onlineDetector: new Online(), refreshEvery: 0, broadcast: false })
+    open.push(other)
+    await other.ready
+    await other.refresh()
+    expect(rows(other).map(one => one.key)).toEqual([resource])
+
+    await new Promise(resolve => setTimeout(resolve, 250))
+    synced.close()
+    fake.offline = true
+    const again = sync()
+    await again.ready
+    expect(again.currentKey(row.key)).toBe(resource)
+    expect(again.rows.get(again.currentKey(row.key))?.data.name).toBe('Buy oat milk')
   })
 
   it('opens from the device copy before the server answers', async () => {
@@ -257,7 +289,7 @@ describe('offline-first sync (fixture server)', () => {
     await until(() => synced.status(row.key) === 'synced', 'synced')
     const [, resource] = stored()[0]!
     expect(JSON.parse(resource.body)).toMatchObject({ name: 'Buy soy milk' })
-    expect(synced.rows.get(row.key)?.data.name).toBe('Buy soy milk')
+    expect(synced.rows.get(synced.currentKey(row.key))?.data.name).toBe('Buy soy milk')
   })
 
   // An update made while the row's insert is still being stored (THU-547): the insert's answer must not undo it.
@@ -298,14 +330,14 @@ describe('offline-first sync (fixture server)', () => {
     }
     if (wait) await until(() => held === 1, 'the insert under way')
     synced.update(key, { name: 'Buy oat milk' })
-    expect(synced.rows.get(key)?.data.name).toBe('Buy oat milk')
+    expect(synced.rows.get(synced.currentKey(key))?.data.name).toBe('Buy oat milk')
     release()
 
     await synced.flush()
     await until(() => synced.status(key) === 'synced', 'synced')
     const resource = stored().map(([, r]) => JSON.parse(r.body) as Record<string, unknown>).find(body => body['@id'] === '' && String(body.name).includes('milk'))
     expect(resource).toMatchObject({ name: 'Buy oat milk' })
-    expect(synced.rows.get(key)?.data.name).toBe('Buy oat milk')
+    expect(synced.rows.get(synced.currentKey(key))?.data.name).toBe('Buy oat milk')
   })
 
   // TanStack's default lock is one per origin, so the second sync of a page never led (THU-547).
@@ -439,7 +471,7 @@ describe('offline-first sync (fixture server)', () => {
     synced.update(row.key, { name: 'Buy oat milk' })
 
     await until(() => synced.status(row.key) === 'synced' && stored().some(([, r]) => r.body.includes('Buy oat milk')), 'the change stored')
-    expect(synced.rows.get(row.key)?.data.name).toBe('Buy oat milk')
+    expect(synced.rows.get(synced.currentKey(row.key))?.data.name).toBe('Buy oat milk')
   })
 
   it('does not put a refused change back over a newer one', async () => {
@@ -464,7 +496,7 @@ describe('offline-first sync (fixture server)', () => {
     await new Promise(resolve => setTimeout(resolve, 600))
     expect(synced.status(row.key)).toBe('synced')
     expect(JSON.parse(stored()[0]![1].body)).toMatchObject({ name: 'Buy oat milk, and soy' })
-    expect(synced.rows.get(row.key)?.data.name).toBe('Buy oat milk, and soy')
+    expect(synced.rows.get(synced.currentKey(row.key))?.data.name).toBe('Buy oat milk, and soy')
   })
 
   it('keeps a refused change to one property when a newer change to another was made on top of it', async () => {
@@ -487,7 +519,7 @@ describe('offline-first sync (fixture server)', () => {
     await until(() => synced.status(row.key) === 'synced', 'synced')
     await new Promise(resolve => setTimeout(resolve, 600))
     expect(JSON.parse(stored()[0]![1].body)).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
-    expect(synced.rows.get(row.key)?.data).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
+    expect(synced.rows.get(synced.currentKey(row.key))?.data).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
   })
 
   it('does not replay a refused batch over a row changed since', async () => {
@@ -516,7 +548,7 @@ describe('offline-first sync (fixture server)', () => {
     const bodies = stored().map(([, r]) => r.body)
     expect(bodies.some(body => body.includes('Buy rye bread'))).toBe(true)
     expect(bodies.some(body => body.includes('Buy white bread'))).toBe(false)
-    expect(synced.rows.get(y.key)?.data.name).toBe('Buy rye bread')
+    expect(synced.rows.get(synced.currentKey(y.key))?.data.name).toBe('Buy rye bread')
     // The refused change to the other row is reported, not replayed with the batch.
     expect(synced.status(x.key)).toBe('failed')
   })
@@ -569,7 +601,7 @@ describe('offline-first sync (fixture server)', () => {
       await synced.ready
       const row = synced.insert(milk)
       await synced.flush()
-      const resource = synced.rows.get(row.key)!.resource!
+      const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
       fake.update(resource, elsewhere(fake.resources.get(resource)!.body, 'calm'))
       await synced.refresh()
 
@@ -587,7 +619,7 @@ describe('offline-first sync (fixture server)', () => {
       await synced.ready
       const row = synced.insert(milk)
       await synced.flush()
-      const resource = synced.rows.get(row.key)!.resource!
+      const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
       // Not read by this device: its update is refused with 412, and the merge reads it.
       fake.update(resource, elsewhere(fake.resources.get(resource)!.body, 'busy'))
 
@@ -596,7 +628,7 @@ describe('offline-first sync (fixture server)', () => {
 
       expect(synced.status(row.key)).toBe('synced')
       expect(moodOf(resource)).toEqual([{ '@value': 'busy' }])
-      expect(synced.rows.get(row.key)?.data.name).toBe('Buy oat milk')
+      expect(synced.rows.get(synced.currentKey(row.key))?.data.name).toBe('Buy oat milk')
     })
 
     it('keeps it in the copy when a row is moved with insert({ from })', async () => {
@@ -604,19 +636,19 @@ describe('offline-first sync (fixture server)', () => {
       await synced.ready
       const row = synced.insert(milk)
       await synced.flush()
-      const resource = synced.rows.get(row.key)!.resource!
+      const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
       fake.update(resource, elsewhere(fake.resources.get(resource)!.body, 'calm'))
       await synced.refresh()
 
       let copy = ''
       synced.batch(() => {
-        copy = synced.insert(synced.rows.get(row.key)!.data, { from: row.key }).key
+        copy = synced.insert(synced.rows.get(synced.currentKey(row.key))!.data, { from: row.key }).key
         synced.remove(row.key)
       })
       await synced.flush()
 
       expect(fake.resources.has(resource)).toBe(false)
-      expect(moodOf(synced.rows.get(copy)!.resource!)).toEqual([{ '@value': 'calm' }])
+      expect(moodOf(synced.rows.get(synced.currentKey(copy))!.resource!)).toEqual([{ '@value': 'calm' }])
     })
   })
 
@@ -625,7 +657,7 @@ describe('offline-first sync (fixture server)', () => {
     await synced.ready
     const row = synced.insert(milk)
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     // An agent sets a due date; this device has not read it yet.
     const agent = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
     fake.update(resource, JSON.stringify({ ...agent, actionStatus: 'CompletedActionStatus', endTime: now }))
@@ -637,7 +669,7 @@ describe('offline-first sync (fixture server)', () => {
     const body = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
     expect(body.name).toBe('Buy oat milk')
     expect(body.actionStatus).toBe('CompletedActionStatus')
-    expect(synced.rows.get(row.key)?.data).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus', endTime: now })
+    expect(synced.rows.get(synced.currentKey(row.key))?.data).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus', endTime: now })
   })
 
   // An agent may store a document whose node is a blank node. jsonld.js labels it `b0` in every document, without `_:`,
@@ -647,7 +679,7 @@ describe('offline-first sync (fixture server)', () => {
     await synced.ready
     const row = synced.insert(milk)
     await synced.flush()
-    const stored = fake.resources.get(synced.rows.get(row.key)!.resource!)!
+    const stored = fake.resources.get(synced.rows.get(synced.currentKey(row.key))!.resource!)!
     const { '@id': _id, ...blank } = JSON.parse(stored.body) as Record<string, unknown>
     const walk = fake.add({ kind: 'data', parent: stored.parent!, body: JSON.stringify({ ...blank, name: 'Walk the dog' }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
     const feed = fake.add({ kind: 'data', parent: stored.parent!, body: JSON.stringify({ ...blank, name: 'Feed the cat' }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
@@ -667,7 +699,7 @@ describe('offline-first sync (fixture server)', () => {
     await synced.ready
     const row = synced.insert(milk)
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
     fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
 
@@ -676,12 +708,12 @@ describe('offline-first sync (fixture server)', () => {
 
     expect(synced.status(row.key)).toBe('conflict')
     expect(synced.conflict(row.key)?.mine).toEqual({ name: 'Buy soy milk' })
-    expect(synced.rows.get(row.key)?.data.name).toBe('Buy oat milk')
+    expect(synced.rows.get(synced.currentKey(row.key))?.data.name).toBe('Buy oat milk')
 
     synced.useMine(row.key)
     await synced.flush()
     expect(synced.status(row.key)).toBe('synced')
-    expect(synced.rows.get(row.key)?.data.name).toBe('Buy soy milk')
+    expect(synced.rows.get(synced.currentKey(row.key))?.data.name).toBe('Buy soy milk')
     expect(fake.resources.get(resource)!.body).toContain('Buy soy milk')
   })
 
@@ -690,7 +722,7 @@ describe('offline-first sync (fixture server)', () => {
     await synced.ready
     const row = synced.insert(milk)
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
     fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
 
@@ -706,7 +738,7 @@ describe('offline-first sync (fixture server)', () => {
     await synced.ready
     const row = synced.insert(milk)
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
     fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
 
@@ -715,7 +747,7 @@ describe('offline-first sync (fixture server)', () => {
 
     expect(synced.status(row.key)).toBe('synced')
     expect(synced.conflict(row.key)).toBeUndefined()
-    expect(synced.rows.get(row.key)?.data.name).toBe('Buy oat milk')
+    expect(synced.rows.get(synced.currentKey(row.key))?.data.name).toBe('Buy oat milk')
     expect(fake.resources.get(resource)!.body).toContain('Buy oat milk')
   })
 
@@ -724,7 +756,7 @@ describe('offline-first sync (fixture server)', () => {
     await synced.ready
     const row = synced.insert(milk)
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     fake.refuse = request => request.method === 'PUT' ? { status: 503 } : undefined
 
     synced.update(row.key, { name: 'Buy soy milk' })
@@ -746,17 +778,17 @@ describe('offline-first sync (fixture server)', () => {
     await synced.ready
     const row = synced.insert(milk)
     await synced.flush()
-    const resource = synced.rows.get(row.key)!.resource!
+    const resource = synced.rows.get(synced.currentKey(row.key))!.resource!
     const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
     fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy milk and bread' }))
 
     synced.remove(row.key)
-    expect(synced.rows.get(row.key)).toBeUndefined()
+    expect(synced.rows.get(synced.currentKey(row.key))).toBeUndefined()
     await synced.flush()
 
     expect(synced.status(row.key)).toBe('conflict')
     expect(synced.conflict(row.key)?.kind).toBe('delete')
-    expect(synced.rows.get(row.key)?.data.name).toBe('Buy milk and bread')
+    expect(synced.rows.get(synced.currentKey(row.key))?.data.name).toBe('Buy milk and bread')
     synced.useMine(row.key)
     await synced.flush()
     expect(stored()).toHaveLength(0)
@@ -771,7 +803,7 @@ describe('offline-first sync (fixture server)', () => {
     await synced.flush()
     await until(() => synced.status(row.key) === 'failed', 'failed')
     expect(synced.failure(row.key)).toMatchObject({ kind: 'insert', status: 422, detail: 'The name is too long for this shape' })
-    expect(synced.rows.get(row.key)).toBeUndefined()
+    expect(synced.rows.get(synced.currentKey(row.key))).toBeUndefined()
     expect(synced.failure(row.key)?.wanted?.data).toMatchObject({ name: milk.name })
 
     fake.refuse = undefined
@@ -796,11 +828,13 @@ describe('offline-first sync (fixture server)', () => {
       synced.retryNow()
       await until(() => synced.status(step.key) === 'synced' && synced.status(parent.key) === 'synced', 'both synced')
 
-      const parentResource = synced.rows.get(parent.key)!.resource!
-      expect(fake.resources.get(synced.rows.get(step.key)!.resource!)!.body).toContain(parentResource)
-      expect(synced.rows.get(step.key)?.data.stepOf).toBe(parent.key)
+      const parentResource = synced.rows.get(synced.currentKey(parent.key))!.resource!
+      expect(fake.resources.get(synced.rows.get(synced.currentKey(step.key))!.resource!)!.body).toContain(parentResource)
+      // Once stored, both are keyed by their resource, so the step points at its parent's resource, as on any device.
+      expect(synced.currentKey(parent.key)).toBe(parentResource)
+      expect(synced.rows.get(synced.currentKey(step.key))?.data.stepOf).toBe(parentResource)
       await synced.refresh()
-      expect(synced.rows.get(step.key)?.data.stepOf).toBe(parent.key)
+      expect(synced.rows.get(synced.currentKey(step.key))?.data.stepOf).toBe(parentResource)
     }
     finally {
       synced.close()
@@ -826,7 +860,7 @@ describe('offline-first sync (fixture server)', () => {
     const added = synced.insert(milk)
     await synced.flush()
     await until(() => synced.status(added.key) === 'synced', 'synced')
-    expect(fake.members(home)).toEqual([synced.rows.get(added.key)!.resource])
+    expect(fake.members(home)).toEqual([synced.rows.get(synced.currentKey(added.key))!.resource])
   })
 
   it('puts a row in a folder that is made in the same go', async () => {
@@ -835,16 +869,17 @@ describe('offline-first sync (fixture server)', () => {
 
     const folder = synced.addFolder('Groceries')
     const row = synced.insert(milk, { folder: folder.key })
-    expect(synced.folders.get(folder.key)?.title).toBe('Groceries')
+    expect(synced.folders.get(synced.currentKey(folder.key))?.title).toBe('Groceries')
     await synced.flush()
     await until(() => synced.status(row.key) === 'synced', 'synced')
 
-    const container = synced.folders.get(folder.key)!.container!
-    expect(fake.members(container)).toEqual([synced.rows.get(row.key)!.resource])
+    const container = synced.folders.get(synced.currentKey(folder.key))!.container!
+    expect(fake.members(container)).toEqual([synced.rows.get(synced.currentKey(row.key))!.resource])
 
     await synced.refresh()
-    expect(synced.rows.get(row.key)?.folder).toBe(folder.key)
-    expect([...synced.folders.values()].map(f => f.key)).toEqual([folder.key])
+    expect(synced.currentKey(folder.key)).toBe(container)
+    expect(synced.rows.get(synced.currentKey(row.key))?.folder).toBe(container)
+    expect([...synced.folders.values()].map(f => f.key)).toEqual([container])
   })
 
   it('stores the writes of a batch in order, as one write', async () => {
@@ -861,11 +896,11 @@ describe('offline-first sync (fixture server)', () => {
       synced.remove(original.key)
     })
     expect(names(synced)).toEqual(['Buy milk'])
-    expect(synced.rows.get(copy.key)?.folder).toBe(folder.key)
+    expect(synced.rows.get(synced.currentKey(copy.key))?.folder).toBe(synced.currentKey(folder.key))
     await synced.flush()
     await until(() => synced.status(copy.key) === 'synced', 'the copy stored')
     expect(stored()).toHaveLength(1)
-    expect(fake.members(synced.folders.get(folder.key)!.container!)).toEqual([synced.rows.get(copy.key)!.resource])
+    expect(fake.members(synced.folders.get(synced.currentKey(folder.key))!.container!)).toEqual([synced.rows.get(synced.currentKey(copy.key))!.resource])
   })
 
   it('keeps the original when the copy of a batch is refused for good', async () => {
@@ -875,7 +910,7 @@ describe('offline-first sync (fixture server)', () => {
     const original = synced.insert(milk)
     await synced.flush()
     await until(() => synced.status(original.key) === 'synced' && synced.status(folder.key) === 'synced', 'stored')
-    const address = synced.rows.get(original.key)!.resource!
+    const address = synced.rows.get(synced.currentKey(original.key))!.resource!
     fake.refuse = request => request.method === 'POST' ? { detail: 'Not allowed in this container' } : undefined
 
     let copy = original
@@ -886,7 +921,7 @@ describe('offline-first sync (fixture server)', () => {
     await until(() => synced.status(copy.key) === 'failed', `the copy refused, now ${synced.status(copy.key)} ${synced.status(original.key)}`)
     expect(synced.failure(copy.key)).toMatchObject({ kind: 'insert', status: 422 })
     expect([...fake.resources.keys()]).toContain(address)
-    expect(synced.rows.get(original.key)?.resource).toBe(address)
+    expect(synced.rows.get(synced.currentKey(original.key))?.resource).toBe(address)
     expect(synced.status(original.key)).not.toBe('saving')
   })
 
@@ -898,7 +933,7 @@ describe('offline-first sync (fixture server)', () => {
     const other = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
     const todos = await other.shape(todoShape, { container: 'Todos' })
     await todos.create({ ...milk, name: 'Call the vet' })
-    fake.resources.delete(synced.rows.get(row.key)!.resource!)
+    fake.resources.delete(synced.rows.get(synced.currentKey(row.key))!.resource!)
 
     await synced.refresh()
 
@@ -1042,13 +1077,13 @@ describe('offline-first sync (fixture server)', () => {
     await synced.ready
     const row = synced.insert(milk)
     await synced.flush()
-    fake.resources.delete(synced.rows.get(row.key)!.resource!)
+    fake.resources.delete(synced.rows.get(synced.currentKey(row.key))!.resource!)
 
     synced.update(row.key, { name: 'Buy oat milk' })
     await until(() => synced.status(row.key) === 'failed', 'failed')
 
     expect(synced.failure(row.key)).toMatchObject({ kind: 'update', status: 404, detail: 'This was deleted elsewhere.' })
-    expect(synced.rows.get(row.key)).toBeUndefined()
+    expect(synced.rows.get(synced.currentKey(row.key))).toBeUndefined()
   })
 
   it('treats deleting a row that is already gone as done', async () => {
@@ -1056,7 +1091,7 @@ describe('offline-first sync (fixture server)', () => {
     await synced.ready
     const row = synced.insert(milk)
     await synced.flush()
-    fake.resources.delete(synced.rows.get(row.key)!.resource!)
+    fake.resources.delete(synced.rows.get(synced.currentKey(row.key))!.resource!)
 
     synced.remove(row.key)
     await synced.flush()
@@ -1162,7 +1197,7 @@ describe('live updates over the event stream (fixture server)', () => {
     // Let the reads the write set off finish, so only the stream can tell of what happens next.
     await until(() => names(synced).includes('Buy milk'), 'the row read back')
     await new Promise(resolve => setTimeout(resolve, 150))
-    return synced.rows.get(row.key)!.resource!
+    return synced.rows.get(synced.currentKey(row.key))!.resource!
   }
 
   it('shows a change made elsewhere when the stream tells of it, without polling', async () => {

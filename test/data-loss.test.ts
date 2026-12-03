@@ -214,7 +214,7 @@ describe('update keeps every node the document describes (SDK-1, THU-799)', () =
     const copy = sync.insert(row!.data, { from: row!.key })
     await sync.flush()
 
-    const address = sync.rows.get(copy.key)!.resource!
+    const address = sync.rows.get(sync.currentKey(copy.key))!.resource!
     expect(address).not.toBe(resource)
     const triples = await stored(address)
     expect(about(triples, address)).toContainEqual([`${EX}assignee`, `${address}#alice`])

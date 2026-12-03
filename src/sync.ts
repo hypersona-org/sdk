@@ -37,8 +37,9 @@ const STREAMS = 'hypersona event stream'
 /** One document of the shape, as the app reads it. */
 export interface Row<T> {
   /**
-   * Stable key: the node's IRI, which for a document the SDK made is its resource. A row made on this device keeps the
-   * `urn:uuid:` it got before the server stored it; another device keys it by its resource.
+   * Stable key: the node's IRI, which for a document the SDK made is its resource, so every device keys it alike. A
+   * row made on this device has a `urn:uuid:` until the server stores it, and then its resource. The `urn:uuid:` keeps
+   * naming it on this device: every method that takes a key accepts it, and `currentKey` gives the key it has now.
    */
   key: string
   /** The stored resource, once the server has it. */
@@ -54,7 +55,10 @@ export interface Row<T> {
 
 /** A titled container inside the home container, such as a list in a to-do app. */
 export interface Folder {
-  /** Stable key: the container's IRI, or a `urn:uuid:` until the server has made it. */
+  /**
+   * Stable key: the container's IRI. A folder made on this device has a `urn:uuid:` until the server has made it, which
+   * keeps naming it on this device, as for a row.
+   */
   key: string
   /** The container, once the server has made it. */
   container?: string
@@ -174,7 +178,8 @@ export interface Synced<T> {
   /** True while a live stream is open, so changes made elsewhere show within a moment. */
   readonly live: boolean
   /**
-   * Adds a row and returns it at once. The server gets it in the background. With `from`, the key of a stored row, the
+   * Adds a row and returns it at once, keyed by a `urn:uuid:` until the server has it and by its resource after. The
+   * server gets it in the background. With `from`, the key of a stored row, the
    * new row is a copy of it: it also gets what that row's document holds outside the shape, as a move needs.
    */
   insert(data: T, options?: { folder?: string, from?: string }): Row<T>
@@ -190,6 +195,11 @@ export interface Synced<T> {
   batch(change: () => void): void
   /** Adds a folder and returns it at once. Rows can go in it before the server has it. */
   addFolder(title: string): Folder
+  /**
+   * The key a row or folder has now. A row or folder made on this device is keyed by its resource or container once
+   * the server has it; given the `urn:uuid:` it had before, this answers the new key. Any other key is answered as it is.
+   */
+  currentKey(key: string): string
   status(key: string): SyncStatus
   conflict(key: string): KeptConflict<T> | undefined
   failure(key: string): FailedWrite<T> | undefined
@@ -237,6 +247,8 @@ interface Snapshot<T> {
   version: number
   rows: Stored<T>[]
   folders: Folder[]
+  /** The `urn:uuid:` keys of rows and folders made on this device, and the keys they have now. */
+  aliases?: [string, string][]
 }
 
 type Handles = {
@@ -324,6 +336,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
+  /**
+   * The keys rows and folders made on this device had before the server stored them, and the keys they have now: their
+   * resource or container, as on every other device (THU-802). Kept in the device copy, so a key the app saved goes on
+   * naming the row.
+   */
+  const aliases = new Map<string, string>()
+  const current = (key: string): string => aliases.get(key) ?? key
+  /** Rows and folders the server stored since they were made here, keyed anew once no write of theirs is left. */
+  const toRekey = new Set<string>()
+
   const conflicts = new Map<string, KeptConflict<T>>()
   const failures = new Map<string, FailedWrite<T> & { attempt: () => void }>()
   const listeners = new Set<() => void>()
@@ -365,6 +387,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if ((status === undefined || status === 'synced') && queued.get(key) !== undefined && (queued.get(key) ?? 0) > 1) statuses.set(key, 'saving')
       else if (status === undefined || status === 'synced') statuses.delete(key)
       else statuses.set(key, status)
+      if (!statuses.has(key)) rekeySoon(key)
     }
     notify()
   }
@@ -476,7 +499,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const out = { ...data }
     for (const name of references) {
       const value = out[name]
-      if (typeof value === 'string' && stored.has(value)) out[name] = stored.get(value)!.resource
+      if (typeof value === 'string' && stored.has(current(value))) out[name] = stored.get(current(value))!.resource
     }
     return out
   }
@@ -511,6 +534,68 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     saveSoon()
   }
 
+  // ---- New keys once stored (THU-802) -----------------------------------------------------------------------------
+
+  /**
+   * Keys a row or folder made here anew, by its resource or container, once its write is done. After the moment
+   * TanStack DB drops the write's optimistic copy, so the row is never shown twice; and only once nothing else of it is
+   * queued, since a queued change still names the old key on screen.
+   */
+  const rekeySoon = (key: string) => {
+    if (!toRekey.has(key)) return
+    setTimeout(() => {
+      if (closed || !toRekey.has(key) || queued.has(key) || statuses.has(key)) return
+      toRekey.delete(key)
+      const entry = stored.get(key)
+      if (entry !== undefined) rekeyRow(key, entry)
+      const folder = folderRows.get(key)
+      if (folder?.container !== undefined) rekeyFolder(key, folder)
+    }, 0)
+  }
+
+  const rekeyRow = (from: string, entry: Stored<T>) => {
+    const to = entry.resource
+    if (to === from || stored.has(to)) return
+    const moved: Stored<T> = { ...entry, key: to }
+    stored.delete(from)
+    stored.set(to, moved)
+    aliases.set(from, to)
+    // A read under way keyed what it found by the old key: it is set aside, as after a write.
+    writesDone++
+    if (made.has(from)) {
+      made.set(to, made.get(from)!)
+      made.delete(from)
+    }
+    if (rebase.delete(from)) rebase.add(to)
+    // Rows that point at it show its new key too.
+    const pointing = references.size === 0
+      ? []
+      : [...stored.values()].filter(other => other !== moved && [...references].some(name => (other.data as Record<string, unknown>)[name] === to))
+    applyRows([
+      { type: 'delete', row: rowOf(entry) },
+      { type: 'insert', row: rowOf(moved) },
+      ...pointing.map(other => ({ type: 'update' as const, row: rowOf(other) })),
+    ])
+    notify()
+    saveSoon()
+  }
+
+  const rekeyFolder = (from: string, folder: Folder) => {
+    const to = folder.container!
+    if (to === from || folderRows.has(to)) return
+    const moved: Folder = { ...folder, key: to }
+    folderRows.delete(from)
+    folderRows.set(to, moved)
+    aliases.set(from, to)
+    writesDone++
+    applyFolders([{ type: 'delete', folder }, { type: 'insert', folder: moved }])
+    const inside = [...stored.values()].filter(entry => entry.folder === from).map(entry => ({ ...entry, folder: to }))
+    inside.forEach(entry => stored.set(entry.key, entry))
+    applyRows(inside.map(entry => ({ type: 'update' as const, row: rowOf(entry) })))
+    notify()
+    saveSoon()
+  }
+
   // ---- The device copy and other tabs -----------------------------------------------------------------------------
 
   const channel = (options.broadcast ?? true) && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(id) : undefined
@@ -519,7 +604,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const save = async () => {
     saving = undefined
     if (closed) return
-    const snapshot: Snapshot<T> = { version: SNAPSHOT_VERSION, rows: [...stored.values()], folders: [...folderRows.values()].filter(folder => folder.container !== undefined) }
+    const snapshot: Snapshot<T> = {
+      version: SNAPSHOT_VERSION,
+      rows: [...stored.values()],
+      folders: [...folderRows.values()].filter(folder => folder.container !== undefined),
+      aliases: [...aliases],
+    }
     try {
       await store.set(id, JSON.stringify(snapshot))
       channel?.postMessage('changed')
@@ -535,6 +625,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** Brings the synced state to a snapshot: the device copy at start, or what another tab saved. */
   const adopt = (snapshot: Snapshot<T>) => {
+    if (Array.isArray(snapshot.aliases)) for (const [from, to] of snapshot.aliases) aliases.set(from, to)
     const nextFolders = new Map(snapshot.folders.map(folder => [folder.key, folder]))
     applyFolders([
       ...[...folderRows.values()].filter(folder => folder.container !== undefined && !nextFolders.has(folder.key)).map(folder => ({ type: 'delete' as const, folder })),
@@ -804,13 +895,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const done: Folder = { key: folder.key, container: made.container, title: folder.title }
     folderRows.set(folder.key, done)
     applyFolders([{ type: 'insert', folder: done }])
+    toRekey.add(folder.key)
     setStatus([folder.key], 'synced')
     saveSoon()
   }
 
   const containerOf = (home: Collection<T>, folder: string | undefined): string => {
     if (folder === undefined) return home.container
-    const known = folderRows.get(folder)
+    const known = folderRows.get(current(folder))
     if (known?.container !== undefined) return known.container
     if (folder.startsWith('urn:uuid:')) {
       // The folder's own write runs first; if it failed, this one cannot go anywhere.
@@ -820,7 +912,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   }
 
   const persistRow = async (mutation: PendingMutation<Row<T>>, idempotencyKey: string) => {
-    const key = mutation.key as string
+    // A write the outbox kept from before the row was keyed anew names its old key.
+    const key = current(mutation.key as string)
     const again = (type: FailedWrite['kind']) => () => {
       if (type === 'insert') insertAgain(mutation.modified)
       else if (type === 'update') updateAgain(key, changesOf(mutation))
@@ -830,27 +923,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const wanted = kind === 'delete' ? undefined : mutation.modified
     const home = await collection().catch(error => classify(error, [key], kind, again(kind), wanted))
     try {
-      if (mutation.type === 'insert') {
-        const row = mutation.modified
-        const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
-          { idempotencyKey, ...(row.rest === undefined ? {} : { rest: row.rest }) })
-        keep({ key, resource: entity.resource, id: entity.id, etag: entity.etag, modified: '', folder: row.folder, data: entity.data, rest: entity.rest })
-        setStatus([key], 'synced')
-        return
-      }
-      if (mutation.type === 'delete') {
-        await removeStored(home, key)
-        return
-      }
+      if (mutation.type === 'insert') return await insertStored(home, key, mutation.modified, idempotencyKey)
+      if (mutation.type === 'delete') return await removeStored(home, key)
       if (rebase.delete(key) && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
-        const after = (mutation.modified.data ?? {}) as Record<string, unknown>
-        const mine: Record<string, unknown> = {}
-        for (const name of new Set([...Object.keys(now), ...Object.keys(after)])) {
-          if (!same(now[name], after[name])) mine[name] = after[name]
-        }
-        await updateStored(home, key, mine as Partial<Record<keyof T & string, unknown>>, now)
-        return
+        return await updateStored(home, key, changedFrom(now, (mutation.modified.data ?? {}) as Record<string, unknown>), now)
       }
       await updateStored(home, key, changesOf(mutation), ((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>)
     }
@@ -860,16 +937,28 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
-  /** The properties this mutation changed, from the row before it to the row after. `undefined` removes one. */
-  const changesOf = (mutation: PendingMutation<Row<T>>): Partial<Record<keyof T & string, unknown>> => {
-    const before = ((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>
-    const after = (mutation.modified.data ?? {}) as Record<string, unknown>
+  /** Stores a new row, and keys it anew by its resource once nothing else of it is queued (THU-802). */
+  const insertStored = async (home: Collection<T>, key: string, row: Row<T>, idempotencyKey: string) => {
+    const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
+      { idempotencyKey, ...(row.rest === undefined ? {} : { rest: row.rest }) })
+    const folder = row.folder === undefined ? undefined : current(row.folder)
+    keep({ key, resource: entity.resource, id: entity.id, etag: entity.etag, modified: '', folder, data: entity.data, rest: entity.rest })
+    toRekey.add(key)
+    setStatus([key], 'synced')
+  }
+
+  /** The properties that differ from `before` to `after`. `undefined` removes one. */
+  const changedFrom = (before: Record<string, unknown>, after: Record<string, unknown>): Partial<Record<keyof T & string, unknown>> => {
     const changes: Record<string, unknown> = {}
     for (const name of new Set([...Object.keys(before), ...Object.keys(after)])) {
       if (!same(before[name], after[name])) changes[name] = after[name]
     }
     return changes as Partial<Record<keyof T & string, unknown>>
   }
+
+  /** The properties this mutation changed, from the row before it to the row after. */
+  const changesOf = (mutation: PendingMutation<Row<T>>): Partial<Record<keyof T & string, unknown>> =>
+    changedFrom(((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>, (mutation.modified.data ?? {}) as Record<string, unknown>)
 
   /** This device's changes on top of what is stored now. A property both sides changed stays stored unless `onConflict` says mine. */
   const mergeMine = (key: string, original: Record<string, unknown>, theirs: Record<string, unknown>,
@@ -1007,6 +1096,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       countQueued(keys, -1)
       // An earlier write of the row ended while this one waited: it left the row 'saving'.
       setStatus(keys.filter(key => !queued.has(key) && statuses.get(key) === 'saving'), 'synced')
+      keys.forEach(rekeySoon)
     }, (error: unknown) => {
       countQueued(keys, -1)
       // A write that failed after it was sent has its reason on the row's status already. One that never reached the
@@ -1064,11 +1154,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const insert = (data: T, insertOptions: { folder?: string, from?: string } = {}): Row<T> => {
     if (options.anywhere) throw new Error(`This sync reads ${binding.name} wherever it is and has no home to add to`)
-    const source = insertOptions.from === undefined ? undefined : stored.get(insertOptions.from)
+    const source = insertOptions.from === undefined ? undefined : stored.get(current(insertOptions.from))
     const rest = source?.rest === undefined ? undefined : restFor(source.rest, source.resource)
     const row: Row<T> = {
       key: `urn:uuid:${crypto.randomUUID()}`,
-      ...(insertOptions.folder === undefined ? {} : { folder: insertOptions.folder }),
+      ...(insertOptions.folder === undefined ? {} : { folder: current(insertOptions.folder) }),
       data,
       ...(rest === undefined ? {} : { rest }),
     }
@@ -1076,7 +1166,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return row
   }
 
-  const update = (key: string, patch: Partial<Record<keyof T & string, unknown>>) => {
+  const update = (given: string, patch: Partial<Record<keyof T & string, unknown>>) => {
+    const key = current(given)
     conflicts.delete(key)
     transact([key], () => rows.update(key, draft => {
       const data = draft.data as Record<string, unknown>
@@ -1087,7 +1178,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }))
   }
 
-  const remove = (key: string) => {
+  const remove = (given: string) => {
+    const key = current(given)
     conflicts.delete(key)
     transact([key], () => rows.delete(key))
   }
@@ -1349,28 +1441,32 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       addFolderAgain(folder)
       return folder
     },
-    status: key => statuses.get(key) ?? 'synced',
-    conflict: key => conflicts.get(key),
+    currentKey: current,
+    status: key => statuses.get(current(key)) ?? 'synced',
+    conflict: key => conflicts.get(current(key)),
     failure(key) {
-      const failure = failures.get(key)
+      const failure = failures.get(current(key))
       if (failure === undefined) return undefined
       const { attempt: _attempt, ...shown } = failure
       return shown
     },
-    useMine(key) {
+    useMine(given) {
+      const key = current(given)
       const kept = conflicts.get(key)
       if (kept === undefined) return
       conflicts.delete(key)
       if (kept.kind === 'delete') remove(key)
       else update(key, kept.mine)
     },
-    retry(key) {
+    retry(given) {
+      const key = current(given)
       const failure = failures.get(key)
       if (failure === undefined) return
       failures.delete(key)
       failure.attempt()
     },
-    dismiss(key) {
+    dismiss(given) {
+      const key = current(given)
       failures.delete(key)
       conflicts.delete(key)
       setStatus([key], 'synced')

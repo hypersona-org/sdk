@@ -211,7 +211,7 @@ const row = todos.insert({ name: 'Water the plants', actionStatus: 'PotentialAct
 todos.update(row.key, { starred: true })         // shown at once, stored in the background
 ```
 
-- `todos.rows` is a TanStack DB collection: render it with `useLiveQuery` or any other query. A row's `key` stays the same from the moment it is added.
+- `todos.rows` is a TanStack DB collection: render it with `useLiveQuery` or any other query. A row's `key` is its resource, the same on every device. A row added here is keyed by a `urn:uuid:` until it is stored; that key keeps working in every method, and `currentKey(key)` gives the new one: look rows up with `rows.get(todos.currentKey(key))`.
 - Writes wait in an outbox while the device is offline and are retried; a create never stores twice. Show `status(key)` (`synced`, `saving`, `waiting`, `failed`, `conflict`) where it helps the person.
 - When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail`: show it, then `retry(key)` or `dismiss(key)`.
 - Changes made elsewhere arrive on their own. When the token is no longer accepted, `onAuthRequired` is called and the writes wait: connect again, then call `retryNow()`.
@@ -314,7 +314,7 @@ log:Reading-finished a hsd:Property ;
     hsd:maxCount 1 .
 ```
 
-Then `create_resource` with `shape` `{base}/shapes/noor/reading-log@1.0.0#Reading`, `mediaType` `text/turtle` and content `<#it> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .`
+Then `create_resource` with `shape` `{base}/shapes/noor/reading-log@1.0.0#Reading`, `mediaType` `text/turtle` and content `<> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .` (`<>` is the new resource itself)
 
 ## Check your work
 
