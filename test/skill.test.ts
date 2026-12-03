@@ -44,7 +44,7 @@ describe('skills/hypersona/SKILL.md', () => {
   it('has a to-do manifest whose pull writes the todo 1.2.0 binding', async () => {
     const manifest = /```json\n(\s*\{[^`]*"todo": "https:\/\/hypersona\.org\/shapehub\/todo@1\.2\.0"[^`]*\})\n\s*```/.exec(body)?.[1]
     expect(manifest).toBeDefined()
-    expect(body).toContain('npx hypersona shapes pull')
+    expect(body).toContain('npx hypersona pull')
     const dir = mkdtempSync(join(tmpdir(), 'skill-'))
     writeFileSync(join(dir, 'hypersona.json'), manifest ?? '')
     const fixture = (name: string) => readFileSync(new URL(`../fixtures/todo-1.2.0/${name}`, import.meta.url), 'utf8')

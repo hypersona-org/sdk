@@ -53,10 +53,10 @@ Do this first, before you design any data model. The shape is the contract your 
 
    ```shell
    npm install @hypersona-org/sdk
-   npx hypersona shapes pull
+   npx hypersona pull
    ```
 
-   `pull` reads each kind's schema and context from ShapeHub and writes a typed binding to `src/kinds/{Name}.ts` (set `generate.folder` for another folder). It sends no credential. Code against the generated type, commit the binding, and run `npx hypersona shapes pull --check` in CI: it writes nothing and fails when a binding is not what ShapeHub serves. For a shape outside a manifest, `npx hypersona-typegen` does the same from a downloaded schema and context.
+   `pull` reads each kind's schema and context from ShapeHub and writes a typed binding to `src/kinds/{Name}.ts` (set `generate.folder` for another folder). It sends no credential. Code against the generated type, commit the binding, and run `npx hypersona pull --check` in CI: it writes nothing and fails when a binding is not what ShapeHub serves. For a shape outside a manifest, `npx hypersona-typegen` does the same from a downloaded schema and context.
 
 4. **Ask for that shape** in `access.datatypes` (step 5) and open it with `client.shape(...)` (step 6).
 
@@ -78,7 +78,7 @@ Propose a new package only when no listed shape describes the thing at all, not 
   ```
 
   ```shell
-  npx hypersona shapes pull
+  npx hypersona pull
   ```
 
 - `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://hypersona.org/shapehub/todo@1.2.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
@@ -100,7 +100,7 @@ Node 22 or later, or any current browser. The package is ESM with TypeScript typ
 | `@hypersona-org/sdk/connect-button.css`, `@hypersona-org/sdk/assets/connect-glyph-brand.svg`, `.../connect-glyph-surface.svg` | The same button as plain CSS and SVG, for a page with no JavaScript. |
 | `@hypersona-org/sdk/sync` | `openSync`: a copy of one kind on the device that works offline (step 6). Needs `@tanstack/db` and `@tanstack/offline-transactions` installed next to the SDK. |
 | `@hypersona-org/sdk/todo` | A ready binding for the `todo` 1.0.0 shape. |
-| `hypersona` (bin) | `hypersona shapes pull` writes bindings from `hypersona.json`; `init`, `build`, `check`, `publish` and `release` make your own package ([Add a kind](#9-add-a-kind)). |
+| `hypersona` (bin) | `hypersona pull` writes bindings from `hypersona.json`; `init`, `build`, `check`, `publish` and `release` make your own package ([Add a kind](#9-add-a-kind)). |
 | `hypersona-typegen` (bin) | Generates a typed binding from one downloaded schema and context. |
 
 ## 3. Register the app

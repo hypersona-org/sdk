@@ -37,7 +37,7 @@ The package lives in the app's `hypersona.json` under `publish`, next to the app
 }
 ```
 
-The files write shapes with relative IRIs, such as `<#Item>`, and leave out the `hsd:Package` node: `hypersona shapes build`, `check` and `publish` add it from the manifest, so the same files publish to staging and production.
+The files write shapes with relative IRIs, such as `<#Item>`, and leave out the `hsd:Package` node: `hypersona build`, `check` and `publish` add it from the manifest, so the same files publish to staging and production.
 
 ## 3. Write the shapes
 
@@ -129,7 +129,7 @@ Agents get a shape's skills, and the package's, in `get_shape` once Hypersona ha
 ## 6. Check
 
 ```shell
-npx hypersona shapes check
+npx hypersona check
 ```
 
 Fix every error and read every hint. The codes for descriptions, examples and skills:
@@ -147,13 +147,13 @@ Fix every error and read every hint. The codes for descriptions, examples and sk
 | `no_description` (hint) | Shapes without a description. |
 | `no_example` (hint) | Shapes without an example. |
 
-`npx hypersona shapes build --base {base}` prints the Turtle that `check` sends, with every IRI resolved. Over MCP, `check_package` takes that Turtle and answers the same codes.
+`npx hypersona build --base {base}` prints the Turtle that `check` sends, with every IRI resolved. Over MCP, `check_package` takes that Turtle and answers the same codes.
 
 ## 7. Try it as a draft
 
 ```shell
-npx hypersona shapes publish --draft
-npx hypersona shapes pull
+npx hypersona publish --draft
+npx hypersona pull
 ```
 
 A draft sits at the version's final address. Only the developer's own apps and agents can use it, and publishing the draft again replaces it, so try the kind in the app and change the files as often as needed. Data stored against an earlier draft stays readable; a write that no longer fits is refused with the reason.
@@ -161,7 +161,7 @@ A draft sits at the version's final address. Only the developer's own apps and a
 ## 8. Release
 
 ```shell
-npx hypersona shapes release
+npx hypersona release
 ```
 
 Release fixes the draft as the published version. From then on it never changes: the next change is a new version in `publish.version`. `publish` without `--draft` publishes at once. Running `check` or `publish` again on a released version with the same statements does nothing and exits 0, so CI can run it on every push.
