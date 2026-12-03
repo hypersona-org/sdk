@@ -2,6 +2,19 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.4.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.3.0...sdk-v0.4.0) (2026-12-03)
+
+
+### Features
+
+* **sdk:** name a document's own node "[@id](https://github.com/id)": "", never a blank node label ([#729](https://github.com/thundr-be/hypersona-app/issues/729)) ([2dd2195](https://github.com/thundr-be/hypersona-app/commit/2dd21956558d354ed3f7fb4f2771962a494340b1))
+
+
+### Bug Fixes
+
+* own node as "[@id](https://github.com/id)": "" after update_facts; sync keys a stored row by its resource (THU-802) ([#740](https://github.com/thundr-be/hypersona-app/issues/740)) ([e1502e2](https://github.com/thundr-be/hypersona-app/commit/e1502e2787d2b126911626b1479c6be5ac924afd))
+* **sdk:** keep every statement on update, skip unreadable members, match file kinds by major ([#745](https://github.com/thundr-be/hypersona-app/issues/745)) ([becfbdf](https://github.com/thundr-be/hypersona-app/commit/becfbdf1759d2f8cdee8ae72cbae793f13d5d37e))
+
 ## [0.3.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.2.0...sdk-v0.3.0) (2026-12-02)
 
 
