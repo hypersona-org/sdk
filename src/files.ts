@@ -4,10 +4,10 @@
  * names the kind and the metadata properties; `fileCollection` reads and writes both as one entity, so `openFileSync`
  * can keep them offline like any other shape.
  */
-import { kindOf, sameVersion } from './shape-iri.js'
+import { atForm, compatibleWith, kindOf, sameVersion } from './shape-iri.js'
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad, Quad_Object } from 'n3'
-import { adopting, homeContainer, inParallel, type Client, type Collection, type Entity, type HomeFolder } from './client.js'
+import { adopting, homeContainer, inParallel, type Client, type Collection, type Entity, type HomeFolder, type ListOptions } from './client.js'
 import { folderTitles } from './plural.js'
 import type { CreateOptions, Fetched, Member } from './lws.js'
 import { LwsError } from './lws.js'
@@ -98,7 +98,8 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
   const entityOf = (resource: string, body: Fetched, metadata: { iri: string, fetched: Fetched }): Entity<FileData<D>> => {
     const quads = parseTurtle(metadata.fetched, metadata.iri)
     const about = quads.filter(q => q.subject.termType === 'NamedNode' && q.subject.value === resource)
-    if (!about.some(q => q.predicate.value === CONFORMS_TO && sameVersion(q.object.value, kind.iri))) {
+    // Any version of the same major: an app moved to a newer minor still finds the files made before (THU-803).
+    if (!about.some(q => q.predicate.value === CONFORMS_TO && compatibleWith(q.object.value, kind.iri))) {
       throw new ShapeMismatchError('not-this-shape', `${resource} is not a ${kind.name}`)
     }
     const data: Record<string, unknown> = { body: body.text }
@@ -127,11 +128,13 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
       const values = property.many && Array.isArray(value) ? value : [value]
       return values.map(item => quad(subject, namedNode(property.iri), encode(property, item)))
     })
-    // The file keeps its kind even when the stored metadata did not say it, written as the binding writes it: an update
-    // moves a kind stated in the older slash form to the @ form (THU-782).
+    // The file keeps its kind even when the stored metadata did not say it. A kind it states keeps its version, also one
+    // other than the binding's within the major (THU-803); the binding's own version is written as the binding writes
+    // it, and any other in the @ form, so an update moves a kind stated in the older slash form to the @ form (THU-782).
     const kindQuad = quad(subject, namedNode(CONFORMS_TO), namedNode(kind.iri))
-    const isKind = (q: Quad) => q.subject.value === resource && q.predicate.value === CONFORMS_TO && sameVersion(q.object.value, kind.iri)
-    const respelled = kept.map(q => isKind(q) ? kindQuad : q).filter((q, index, all) => !isKind(q) || all.findIndex(isKind) === index)
+    const isKind = (q: Quad) => q.subject.value === resource && q.predicate.value === CONFORMS_TO && compatibleWith(q.object.value, kind.iri)
+    const respell = (q: Quad) => sameVersion(q.object.value, kind.iri) ? kindQuad : quad(subject, namedNode(CONFORMS_TO), namedNode(atForm(q.object.value)))
+    const respelled = kept.map(q => isKind(q) ? respell(q) : q).filter((q, index, all) => !isKind(q) || all.findIndex(isKind) === index)
     const all = respelled.some(isKind) ? [...respelled, ...added] : [kindQuad, ...respelled, ...added]
     return lws.replace(metadata.iri, writeTurtle(all), TURTLE, metadata.fetched.etag)
   }
@@ -159,7 +162,7 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
       if (body === 'unchanged' && metadata === 'unchanged') return 'unchanged'
       return read(resource)
     },
-    async list() {
+    async list(listOptions: ListOptions = {}) {
       const pages = place.search
         ? await lws.search(place.search, { [CONFORMS_TO]: [kindOf(kind.iri)] })
         : await lws.list(place.container)
@@ -169,7 +172,10 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
           return await read(member.id)
         }
         catch (error) {
-          if (error instanceof ShapeMismatchError && error.code === 'not-this-shape') return undefined
+          if (error instanceof ShapeMismatchError && error.code === 'not-this-shape') {
+            listOptions.skipped?.(member.id, error)
+            return undefined
+          }
           throw error
         }
       })

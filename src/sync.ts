@@ -12,7 +12,7 @@ import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
 import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
 import type { LeaderElection, OfflineExecutor, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
-import { ClientViolationError, inParallel } from './client.js'
+import { ClientViolationError, inParallel, restFor } from './client.js'
 import { LwsError } from './lws.js'
 import type { Member, StorageNotification, Subscription } from './lws.js'
 import type { ShapeBinding } from './shape.js'
@@ -660,21 +660,27 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (container === undefined) return undefined
       return [...folderRows.values()].find(folder => folder.container === container)?.key ?? container
     }
+    /** The member read again, or what stopped it: `gone` when it left or is not of this shape, `unreadable` for now. */
+    const readMember = async (resource: string, known: Stored<T> | undefined): Promise<Entity<T> | 'unchanged' | 'gone' | 'unreadable'> => {
+      try {
+        return known === undefined ? await home.read(resource) : await home.readIfChanged(resource, known.etag)
+      }
+      catch (error) {
+        if (error instanceof ShapeMismatchError && error.code === 'unreadable') return 'unreadable'
+        if (error instanceof ShapeMismatchError || (error instanceof LwsError && error.status === 404)) return 'gone'
+        throw error
+      }
+    }
     const fetched = await inParallel([...modified], async ([resource, stamp]): Promise<Stored<T> | undefined> => {
       const known = byResource.get(resource)
       const folder = folderKey(place.get(resource))
       const elsewhere = !options.anywhere && !place.has(resource) ? { elsewhere: true as const } : { elsewhere: undefined }
-      if (!binding.checkEach && known !== undefined && stamp !== '' && known.modified === stamp) {
-        return { ...known, ...(folder === undefined ? { folder: undefined } : { folder }), ...elsewhere }
-      }
-      let entity: Entity<T> | 'unchanged'
-      try {
-        entity = known === undefined ? await home.read(resource) : await home.readIfChanged(resource, known.etag)
-      }
-      catch (error) {
-        if (error instanceof ShapeMismatchError || (error instanceof LwsError && error.status === 404)) return undefined
-        throw error
-      }
+      const asItWas = (entry: Stored<T>): Stored<T> => ({ ...entry, ...(folder === undefined ? { folder: undefined } : { folder }), ...elsewhere })
+      if (!binding.checkEach && known !== undefined && stamp !== '' && known.modified === stamp) return asItWas(known)
+      const entity = await readMember(resource, known)
+      // Not readable now: the row stays as it was, so a passing failure removes nothing; a new one waits.
+      if (entity === 'unreadable') return known === undefined ? undefined : asItWas(known)
+      if (entity === 'gone') return undefined
       if (entity === 'unchanged') return { ...known!, modified: stamp, folder, ...elsewhere }
       return { key: known?.key ?? entity.id, resource, id: entity.id, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data, rest: entity.rest }
     })
@@ -909,7 +915,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }
       try {
         const entity = await home.update(entityOf(latest), toAddresses(merged) as T)
-        keep({ ...latest, etag: entity.etag, modified: '', data: entity.data })
+        // The rest as written: nested nodes now match the values just stored (THU-800).
+        const { rest: _before, ...stays } = latest
+        keep({ ...stays, etag: entity.etag, modified: '', data: entity.data, ...(entity.rest === undefined ? {} : { rest: entity.rest }) })
         settle(key, kept, 'update')
       }
       catch (error) {
@@ -1056,7 +1064,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const insert = (data: T, insertOptions: { folder?: string, from?: string } = {}): Row<T> => {
     if (options.anywhere) throw new Error(`This sync reads ${binding.name} wherever it is and has no home to add to`)
-    const rest = insertOptions.from === undefined ? undefined : stored.get(insertOptions.from)?.rest
+    const source = insertOptions.from === undefined ? undefined : stored.get(insertOptions.from)
+    const rest = source?.rest === undefined ? undefined : restFor(source.rest, source.resource)
     const row: Row<T> = {
       key: `urn:uuid:${crypto.randomUUID()}`,
       ...(insertOptions.folder === undefined ? {} : { folder: insertOptions.folder }),
@@ -1144,6 +1153,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         return [resource, entity === 'unchanged' ? undefined : { ...known, etag: entity.etag, modified: '', data: entity.data, rest: entity.rest }]
       }
       catch (error) {
+        if (error instanceof ShapeMismatchError && error.code === 'unreadable') return [resource, undefined]
         if (error instanceof ShapeMismatchError || (error instanceof LwsError && error.status === 404)) return [resource, 'gone']
         throw error
       }

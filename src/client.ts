@@ -6,7 +6,7 @@ import type { Violation } from './validate.js'
 import { Lws, LwsError } from './lws.js'
 import { bearerFetch } from './oauth.js'
 import type { TokenSource } from './oauth.js'
-import { parseRdf } from './rdf.js'
+import { isRdf, parseRdf } from './rdf.js'
 import type { ContextLoader, Term, Triple } from './rdf.js'
 import { ShapeMismatchError } from './shape.js'
 
@@ -64,11 +64,30 @@ export interface Remembered {
 }
 
 /**
- * What a document says about its node beyond the shape: properties the shape does not name and types besides its class,
- * as expanded JSON-LD (full IRIs as keys, `@type` for the other types). Another app or agent may have stored them. The
- * SDK keeps them as read and writes them back on `update`, so changing a document never drops what it does not know.
+ * What a document says beyond the shape, as expanded JSON-LD (full IRIs as keys). Another app or agent may have stored
+ * it. The SDK keeps it as read and writes it back on `update`, so changing a document never drops what it does not know:
+ * - the properties the shape does not name and the node's types besides its class (`@type`);
+ * - `@included`: every other node the document describes, such as a person a to-do points to, as JSON-LD 1.1
+ *   included nodes (THU-799);
+ * - `@nested`: what each nested node holds beyond its shape, its `@id`, its types and its unknown properties, matched
+ *   back to the nested value it was read with (THU-800). The SDK reads it; it is never written as it is.
  */
 export type Rest = Record<string, unknown[]>
+
+/** The key in `Rest` that keeps what nested nodes hold beyond the shape. The SDK never writes it to a document. */
+const NESTED = '@nested'
+
+/** What one nested node held beyond its shape when it was read. */
+interface NestedRest {
+  /** The property's name in the typed data. */
+  property: string
+  /** The node's typed values, as `fingerprint` prints them: how a value written back is matched to the node it came from. */
+  seen: string
+  /** The node's IRI, when it is named (a `#fragment` of the document, say). A blank node has none. */
+  id?: string
+  /** Its types, the properties the shape does not name, and the same for its own nested nodes. */
+  rest: Rest
+}
 
 export interface Entity<T> {
   /** IRI of the stored resource. */
@@ -98,6 +117,14 @@ export class ClientViolationError extends Error {
   }
 }
 
+export interface ListOptions {
+  /**
+   * Called for each member `list` skips because it holds no node of this shape: a document of another kind, a file that
+   * is not RDF, or one that cannot be parsed. Such a member never fails the listing.
+   */
+  skipped?: (resource: string, reason: ShapeMismatchError) => void
+}
+
 export interface Collection<T> {
   readonly container: string
   /**
@@ -121,11 +148,12 @@ export interface Collection<T> {
    */
   in(container: string): Collection<T>
   /**
-   * Reads every member. Members that hold no node of this shape's class are skipped; a member that
-   * is of this class but invalid (missing required value, status outside the enumeration) makes
-   * the call reject with a ShapeMismatchError, so stored data is never silently dropped.
+   * Reads every member. Members that hold no node of this shape's class are skipped, as are members that are not RDF
+   * or cannot be parsed; `options.skipped` hears of each. A member that is of this class but invalid (missing required
+   * value, status outside the enumeration) makes the call reject with a ShapeMismatchError, so stored data is never
+   * silently dropped.
    */
-  list(): Promise<Entity<T>[]>
+  list(options?: ListOptions): Promise<Entity<T>[]>
   read(resource: string): Promise<Entity<T>>
   /** Reads the resource again only when it changed since `etag`. */
   readIfChanged(resource: string, etag: string): Promise<Entity<T> | 'unchanged'>
@@ -368,11 +396,12 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     const types = rest?.['@type'] ?? []
     const body: Record<string, unknown> = { '@context': wiring.context, '@id': id, '@type': types.length === 0 ? binding.name : [binding.name, ...types] }
     for (const [iri, values] of Object.entries(rest ?? {})) {
-      if (iri !== '@type') body[iri] = values
+      if (iri !== '@type' && iri !== NESTED) body[iri] = values
     }
+    const nested = nestedOf(rest)
     for (const [name, property] of Object.entries(binding.properties)) {
       if (fields[name] !== undefined) {
-        body[name] = property.kind === 'node' ? nodesOf(property, fields[name]) : fields[name]
+        body[name] = property.kind === 'node' ? nodesOf(property, fields[name], nested.filter(entry => entry.property === name)) : fields[name]
       }
     }
     return body
@@ -387,14 +416,43 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     return { text: JSON.stringify(body) }
   }
 
+  /**
+   * The statements of a member. A member that is not RDF holds no node of this shape (`not-this-shape`): an agent may
+   * drop a note or a picture in the folder, and one such member must not stop the listing (THU-801). One that cannot be
+   * parsed now, broken or with a context on another site that does not load, is `unreadable`: `list` skips it too, and
+   * sync keeps the row it holds for it. A context on the server's own origin that fails to load for another reason than
+   * its absence (offline, a server error) is not the member's fault, so that error is thrown as it is.
+   */
+  const triplesOf = async (resource: string, fetched: Fetched): Promise<Triple[]> => {
+    if (!isRdf(fetched.mediaType)) {
+      throw new ShapeMismatchError('not-this-shape', `${resource} is ${fetched.mediaType}, not RDF`)
+    }
+    const own = originOf(wiring.context)
+    let failed: { error: unknown } | undefined
+    const load: ContextLoader = url => wiring.loadContext(url).catch((error: unknown) => {
+      const absent = error instanceof LwsError && [400, 404, 410].includes(error.status)
+      if (originOf(url) === own && !absent) failed ??= { error }
+      throw error
+    })
+    try {
+      return await parseRdf(fetched.text, fetched.mediaType, resource, load)
+    }
+    catch (error) {
+      if (failed !== undefined) throw failed.error
+      throw new ShapeMismatchError('unreadable', `${resource} cannot be read as RDF: ${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
+
   const parse = async (resource: string, fetched: Fetched): Promise<Entity<T>> => {
-    const triples = await parseRdf(fetched.text, fetched.mediaType, resource, wiring.loadContext)
-    const node = triples.find(t => t.predicate === RDF_TYPE && t.object.value === binding.targetClass)?.subject
+    const triples = await triplesOf(resource, fetched)
+    const nodes = triples.filter(t => t.predicate === RDF_TYPE && t.object.value === binding.targetClass).map(t => t.subject)
+    // The node that is the resource itself, when there is one; else the first. Any other stays in `rest`.
+    const node = nodes.find(found => found.kind === 'iri' && found.value === resource) ?? nodes[0]
     if (!node) {
       throw new ShapeMismatchError('not-this-shape', `${resource} holds no ${binding.targetClass} node`)
     }
     const data = readNode(triples, node, binding.properties, resource)
-    const rest = restOf(triples, node, binding)
+    const rest = restOf(triples, node, binding, resource)
     return {
       resource, id: node.kind === 'blank' ? resource : node.value, etag: fetched.etag, data: data as T,
       ...(rest === undefined ? {} : { rest }),
@@ -403,6 +461,20 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
   }
 
   const read = async (resource: string) => parse(resource, await lws.read(resource))
+
+  /**
+   * The rest of a document just written, read from what was sent: nested nodes are matched to the values written, so
+   * the next update matches them again. `before` when that text cannot be read, which does not happen for what `write`
+   * makes.
+   */
+  const written = async (resource: string, text: string, before: Rest | undefined): Promise<Rest | undefined> => {
+    try {
+      return (await parse(resource, { text, mediaType: JSON_LD, etag: '' } as Fetched)).rest
+    }
+    catch {
+      return before
+    }
+  }
 
   return {
     container: wiring.container,
@@ -419,7 +491,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
       const fetched = await lws.readIfChanged(resource, etag)
       return fetched === 'unchanged' ? fetched : parse(resource, fetched)
     },
-    async list() {
+    async list(listOptions = {}) {
       const pages: ListingPage[] = wiring.search
         ? await lws.search(wiring.search, { [CONFORMS_TO]: [kindOf(binding.iri)] })
         : await lws.list(wiring.container)
@@ -429,9 +501,10 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
           return await read(member.id)
         }
         catch (error) {
-          if (!(error instanceof ShapeMismatchError) || error.code !== 'not-this-shape') {
+          if (!(error instanceof ShapeMismatchError) || (error.code !== 'not-this-shape' && error.code !== 'unreadable')) {
             throw error
           }
+          listOptions.skipped?.(member.id, error)
           return undefined
         }
       })
@@ -442,12 +515,13 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
       const created = await lws.create(await adopted(), text, JSON_LD, [binding.iri],
         createOptions.idempotencyKey === undefined ? {} : { idempotencyKey: createOptions.idempotencyKey })
       const id = createOptions.id === undefined || createOptions.id === '' ? created.iri : createOptions.id
-      return { resource: created.iri, id, etag: created.etag, data, ...kept(createOptions.rest), raw: { text, mediaType: JSON_LD } }
+      return { resource: created.iri, id, etag: created.etag, data, ...kept(await written(created.iri, text, createOptions.rest)), raw: { text, mediaType: JSON_LD } }
     },
     async update(entity, data) {
-      const { text } = write(data, entity.id === entity.resource ? '' : entity.id, entity.rest)
+      // Nodes of this document are written as `#fragments` of it, as they would be in a new one.
+      const { text } = write(data, entity.id === entity.resource ? '' : entity.id, entity.rest === undefined ? undefined : restFor(entity.rest, entity.resource))
       const etag = await lws.replace(entity.resource, text, JSON_LD, entity.etag, [binding.iri])
-      return { resource: entity.resource, id: entity.id, etag, data, ...kept(entity.rest), raw: { text, mediaType: JSON_LD } }
+      return { resource: entity.resource, id: entity.id, etag, data, ...kept(await written(entity.resource, text, entity.rest)), raw: { text, mediaType: JSON_LD } }
     },
     async remove(entity) {
       await lws.remove(entity.resource, entity.etag)
@@ -465,21 +539,77 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
 
 /**
  * A nested node as JSON-LD, with its properties under their full IRIs. The shape's context defines its own terms only
- * inside a node of its type, and a nested node carries no type, so short names would not expand there.
+ * inside a node of its type, and a nested node the SDK makes carries no type, so short names would not expand there.
+ * A node read before gets back what `kept` holds for it: its `@id`, its types and the properties the shape does not
+ * name (THU-800).
  */
-function nodesOf(property: PropertyBinding, value: unknown): unknown {
-  const one = (item: unknown): Record<string, unknown> => {
-    const fields = item as Record<string, unknown>
-    const out: Record<string, unknown> = {}
-    for (const [name, nested] of Object.entries(property.properties ?? {})) {
-      const field = fields[name]
-      if (field === undefined) continue
-      const values = nested.many && Array.isArray(field) ? field : [field]
-      out[nested.iri] = values.map(entry => expanded(nested, entry))
-    }
-    return out
+function nodesOf(property: PropertyBinding, value: unknown, kept: readonly NestedRest[] = []): unknown {
+  const values = property.many && Array.isArray(value) ? value : [value]
+  const matched = matchKept(property, values, kept)
+  const nodes = values.map((item, index) => nodeOf(property, item, matched[index]))
+  return property.many && Array.isArray(value) ? nodes : nodes[0]
+}
+
+function nodeOf(property: PropertyBinding, item: unknown, kept: NestedRest | undefined): Record<string, unknown> {
+  const fields = item as Record<string, unknown>
+  const out: Record<string, unknown> = {}
+  if (kept?.id !== undefined) out['@id'] = kept.id
+  for (const [iri, values] of Object.entries(kept?.rest ?? {})) {
+    if (iri !== NESTED) out[iri] = values
   }
-  return property.many && Array.isArray(value) ? value.map(one) : one(value)
+  const inner = nestedOf(kept?.rest)
+  for (const [name, nested] of Object.entries(property.properties ?? {})) {
+    const field = fields[name]
+    if (field === undefined) continue
+    if (nested.kind === 'node') {
+      const nodes = nodesOf(nested, field, inner.filter(entry => entry.property === name))
+      out[nested.iri] = Array.isArray(nodes) ? nodes : [nodes]
+      continue
+    }
+    const values = nested.many && Array.isArray(field) ? field : [field]
+    out[nested.iri] = values.map(entry => expanded(nested, entry))
+  }
+  return out
+}
+
+/**
+ * Which kept node each written value came from. A value equal to one read takes that node. A single-valued property
+ * whose value changed keeps its node, since an edit in place is all that can mean. A changed value among several is
+ * written as new: it may replace another node rather than edit it, and the replacement must not take the old node's
+ * id and facts.
+ */
+function matchKept(property: PropertyBinding, values: readonly unknown[], kept: readonly NestedRest[]): (NestedRest | undefined)[] {
+  const matched: (NestedRest | undefined)[] = values.map(() => undefined)
+  const free = [...kept]
+  values.forEach((value, index) => {
+    const seen = fingerprint(property.properties ?? {}, value)
+    const at = free.findIndex(entry => entry.seen === seen)
+    if (at >= 0) {
+      matched[index] = free[at]
+      free.splice(at, 1)
+    }
+  })
+  if (!property.many && values.length === 1 && matched[0] === undefined && free.length === 1) {
+    matched[0] = free[0]
+  }
+  return matched
+}
+
+/** The typed values of a nested node as one string, the same for the node read and for that value written back unchanged. */
+function fingerprint(properties: Readonly<Record<string, PropertyBinding>>, value: unknown): string {
+  const fields = (value ?? {}) as Record<string, unknown>
+  const entries = Object.keys(properties).sort((one, other) => one.localeCompare(other)).flatMap((name) => {
+    const field = fields[name]
+    const property = properties[name]!
+    if (field === undefined) return []
+    const one = (entry: unknown) => property.kind === 'node' ? fingerprint(property.properties ?? {}, entry) : entry
+    return [[name, property.many && Array.isArray(field) ? field.map(one) : one(field)]]
+  })
+  return JSON.stringify(entries)
+}
+
+function nestedOf(rest: Rest | undefined): NestedRest[] {
+  return (rest?.[NESTED] ?? []) as NestedRest[]
 }
 
 const XSD = 'http://www.w3.org/2001/XMLSchema#'
@@ -496,7 +626,7 @@ function expanded(property: PropertyBinding, value: unknown): unknown {
     case 'enum':
       return { '@id': property.values?.[value as string] ?? value }
     case 'node':
-      return nodesOf({ ...property, many: undefined }, value)
+      return nodeOf(property, value, undefined)
     default:
       return { '@value': value }
   }
@@ -527,12 +657,22 @@ function kept(rest: Rest | undefined): { rest?: Rest } {
 }
 
 /**
- * What `node` says beyond the shape, as expanded JSON-LD: the properties the shape does not name, and its types other
- * than the shape's class. A blank node it points to is kept with everything it says, so nested data survives as well.
+ * What the document says beyond the shape, as expanded JSON-LD: the properties of `node` the shape does not name, its
+ * types other than the shape's class, what each nested node holds beyond its shape (`@nested`), and every other node
+ * the document describes (`@included`). A blank node a node points to is kept with everything it says. So an update
+ * writes back every statement it read (THU-799, THU-800).
  */
-function restOf<T>(triples: Triple[], node: Term, binding: ShapeBinding<T>): Rest | undefined {
-  const named = new Set(Object.values(binding.properties).map(property => property.iri))
-  const about = (subject: Term) => triples.filter(t => t.subject.kind === subject.kind && t.subject.value === subject.value)
+function restOf<T>(triples: Triple[], node: Term, binding: ShapeBinding<T>, resource: string): Rest | undefined {
+  const keyOf = (term: Term) => `${term.kind} ${term.value}`
+  const covered = new Set<string>()
+  const bySubject = new Map<string, Triple[]>()
+  for (const t of triples) {
+    const key = keyOf(t.subject)
+    const found = bySubject.get(key)
+    if (found === undefined) bySubject.set(key, [t])
+    else found.push(t)
+  }
+  const about = (subject: Term) => bySubject.get(keyOf(subject)) ?? []
   const value = (object: Term, seen: Set<string>): unknown => {
     switch (object.kind) {
       case 'iri':
@@ -541,30 +681,92 @@ function restOf<T>(triples: Triple[], node: Term, binding: ShapeBinding<T>): Res
         if (object.language !== undefined) return { '@value': object.value, '@language': object.language }
         return object.datatype === `${XSD}string` ? { '@value': object.value } : { '@value': object.value, '@type': object.datatype }
       case 'blank':
+        // The document's own node is written with `"@id": ""` when it was blank, so a link to it names the resource.
+        if (keyOf(object) === keyOf(node)) return { '@id': resource }
         // A blank node that points back to one it is inside cannot be embedded; it is left out rather than looped on.
-        return seen.has(object.value) ? {} : described(object, new Set([...seen, object.value]), false)
+        return seen.has(keyOf(object)) ? {} : described(object, {}, new Set([...seen, keyOf(object)]), undefined)
     }
   }
-  const described = (subject: Term, seen: Set<string>, top: boolean): Rest => {
+  /** What a nested node of the shape holds beyond it, or undefined when it holds nothing more and has no IRI. */
+  const nestedRest = (object: Term, name: string, property: PropertyBinding, seen: Set<string>): NestedRest | undefined => {
+    if (property.kind !== 'node' || object.kind === 'literal' || seen.has(keyOf(object))) return undefined
+    const inner = property.properties ?? {}
+    const rest = described(object, inner, new Set([...seen, keyOf(object)]), undefined)
+    const entry: NestedRest = { property: name, seen: fingerprint(inner, readNode(triples, object, inner, resource)), rest }
+    if (object.kind === 'iri') entry.id = object.value
+    return entry.id !== undefined || Object.keys(rest).length > 0 ? entry : undefined
+  }
+  const add = (out: Rest, key: string, entry: unknown) => {
+    const values = out[key] ?? []
+    values.push(entry)
+    out[key] = values
+  }
+  /** What `subject` says beyond `properties`; a nested node among them gets its own entry under `@nested`. */
+  const described = (subject: Term, properties: Readonly<Record<string, PropertyBinding>>, seen: Set<string>, ownClass: string | undefined): Rest => {
+    covered.add(keyOf(subject))
+    const named = new Map(Object.entries(properties).map(([name, property]) => [property.iri, { name, property }]))
     const out: Rest = {}
     for (const t of about(subject)) {
-      if (top && named.has(t.predicate)) continue
-      if (t.predicate === RDF_TYPE && t.object.kind === 'iri') {
-        if (!(top && t.object.value === binding.targetClass)) {
-          const types = out['@type'] ?? []
-          types.push(t.object.value)
-          out['@type'] = types
-        }
-        continue
+      const shaped = named.get(t.predicate)
+      if (shaped !== undefined) {
+        const entry = nestedRest(t.object, shaped.name, shaped.property, seen)
+        if (entry !== undefined) add(out, NESTED, entry)
       }
-      const values = out[t.predicate] ?? []
-      values.push(value(t.object, seen))
-      out[t.predicate] = values
+      else if (t.predicate === RDF_TYPE && t.object.kind === 'iri') {
+        if (t.object.value !== ownClass) add(out, '@type', t.object.value)
+      }
+      else {
+        add(out, t.predicate, value(t.object, seen))
+      }
     }
     return out
   }
-  const rest = described(node, new Set(node.kind === 'blank' ? [node.value] : []), true)
+  const rest = described(node, binding.properties, new Set([keyOf(node)]), binding.targetClass)
+
+  // Every other node: a named one, and a blank one nothing points to (one something points to is embedded there).
+  const subjects = [...new Map(triples.map(t => [keyOf(t.subject), t.subject])).values()]
+  const pointedTo = new Set(triples.filter(t => t.object.kind === 'blank').map(t => keyOf(t.object)))
+  const included: unknown[] = []
+  for (const subject of subjects.filter(found => found.kind === 'iri')) {
+    if (covered.has(keyOf(subject))) continue
+    included.push({ '@id': subject.value, ...described(subject, {}, new Set([keyOf(subject)]), undefined) })
+  }
+  for (const subject of subjects.filter(found => found.kind === 'blank')) {
+    if (covered.has(keyOf(subject)) || pointedTo.has(keyOf(subject))) continue
+    included.push(described(subject, {}, new Set([keyOf(subject)]), undefined))
+  }
+  if (included.length > 0) rest['@included'] = included
   return Object.keys(rest).length === 0 ? undefined : rest
+}
+
+/**
+ * `rest` read from `resource`, for a copy of that document: an address in it that is `resource` or one of its
+ * `#fragments` becomes relative, so it names the copy, as it named the original (a move keeps `#alice` its own).
+ */
+export function restFor(rest: Rest, resource: string): Rest {
+  const relative = (iri: string) => {
+    if (iri === resource) return ''
+    return iri.startsWith(`${resource}#`) ? iri.slice(resource.length) : iri
+  }
+  const walk = (value: unknown, key?: string): unknown => {
+    if (typeof value === 'string') return key === '@id' || key === 'id' ? relative(value) : value
+    if (Array.isArray(value)) return value.map(entry => walk(entry))
+    if (value !== null && typeof value === 'object') {
+      return Object.fromEntries(Object.entries(value).map(([name, entry]) => [name, walk(entry, name)]))
+    }
+    return value
+  }
+  return walk(rest) as Rest
+}
+
+/** The origin of an absolute URL, or the text itself when it is not one. */
+function originOf(url: string): string {
+  try {
+    return new URL(url).origin
+  }
+  catch {
+    return url
+  }
 }
 
 /** The `minLength` a binding carries is checked here, so the constraint is not lost between the shape and the write. */
