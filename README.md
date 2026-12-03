@@ -1,6 +1,6 @@
 # @hypersona-org/sdk
 
-The TypeScript SDK for [Hypersona](https://hypersona.org/), a store for a person's own typed data. Your app asks for the kinds of data it needs, the person approves on Hypersona, and your app then reads and writes exactly what they approved. The server checks that on every request.
+The TypeScript SDK for [Hypersona](https://hypersona.org/). It lets your app keep its data in the person's own Hypersona instead of in a database of yours. The person connects with one button and approves the kinds of data your app asks for. Your app then reads and writes typed records, and the person's other apps and AI agents see the same records.
 
 ```shell
 npm install @hypersona-org/sdk
@@ -8,29 +8,17 @@ npm install @hypersona-org/sdk
 
 Node 22 or later, or a current browser. ESM with TypeScript types. Apache-2.0.
 
-## What is in the package
+## Connect a page and store a to-do
 
-| Part | What it does | Import |
-| --- | --- | --- |
-| **Connect and sign in** | The Connect with Hypersona button and an OAuth session (PKCE, pushed requests, refresh tokens) that signs the person in and keeps them connected. | `@hypersona-org/sdk/oauth`, `@hypersona-org/sdk/connect` |
-| **Typed data** | A client that lists, reads, creates, updates and removes documents of one shape as typed objects. | `@hypersona-org/sdk` |
-| **Bindings from shapes** | TypeScript types and a runtime binding for any shape on ShapeHub, generated from its JSON Schema and JSON-LD context. A binding for the `todo` shape ships ready to use. | `hypersona add`, `hypersona pull`, `hypersona-typegen`, `@hypersona-org/sdk/todo` |
-| **Offline sync** | A copy of one kind on the device: changes show at once, are stored in the background, wait while offline, and changes made elsewhere arrive as they happen. Built on TanStack DB. | `@hypersona-org/sdk/sync` |
-| **Command line** | `hypersona` starts a `hypersona.json` manifest, searches ShapeHub, adds packages with a version range pinned in `hypersona.lock.json`, pulls bindings, and builds, checks and publishes your own shape package. Every command takes `--json`. | `npx hypersona help` |
-| **Agent skills** | `skills/hypersona/` tells a coding agent how to add Hypersona to an app and how to connect agents over MCP; `skills/hypersona-shapes/` how to write a shape package. | `npx skills sync` links them from the installed package; `npx skills add https://developer.hypersona.org` installs them without it |
-
-## Get started
-
-This connects a web page and stores a to-do. It assumes you have [registered your app](https://developer.hypersona.org/apps/register/): its client ID is the address of its client ID document.
+This page shows the Connect with Hypersona button, and once the person has connected, stores a to-do and lists what is there. It assumes you have [registered your app](https://developer.hypersona.org/apps/register/), which gives you its client ID.
 
 ```html
 <hypersona-connect></hypersona-connect>
 
 <script type="module">
-  import { OAuthSession } from '@hypersona-org/sdk/oauth'
-  import '@hypersona-org/sdk/connect'
-  import { createClient } from '@hypersona-org/sdk'
+  import { OAuthSession, createClient } from '@hypersona-org/sdk'
   import { todoShape } from '@hypersona-org/sdk/todo'
+  import '@hypersona-org/sdk/connect'
 
   const base = 'https://app.hypersona.org'
   const session = new OAuthSession({
@@ -41,23 +29,23 @@ This connects a web page and stores a to-do. It assumes you have [registered you
     access: {
       datatypes: [todoShape.iri],
       actions: ['read', 'create'],
-      purpose: 'Keep your to-dos in your persona',
+      purpose: 'Keep your to-dos in your own Hypersona',
     },
   })
 
-  // 1. The button sends the person to Hypersona to pick a persona and approve.
+  // The button sends the person to Hypersona to pick a persona and approve.
   document.querySelector('hypersona-connect').session = session
 
-  // 2. Back on your page, finish the connection.
+  // Back on your page, finish the connection.
   if (new URL(location.href).searchParams.has('state')) {
     await session.complete(location.href)
     history.replaceState(null, '', location.pathname)
   }
 
-  // 3. Read and write typed data.
   const connection = session.connection()
   if (connection) {
-    const persona = new URL(connection.storage).pathname.split('/')[2]
+    // The persona's id is in its storage address: {base}/p/{persona}/storage
+    const persona = decodeURIComponent(/\/p\/([^/]+)\/storage$/.exec(new URL(connection.storage).pathname)[1])
     const todos = await createClient({ base, persona, auth: session }).shape(todoShape)
     await todos.create({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
     console.log(await todos.list())
@@ -65,9 +53,13 @@ This connects a web page and stores a to-do. It assumes you have [registered you
 </script>
 ```
 
-The main entry depends on `jsonld` and `n3`, so a browser app loads it through a bundler such as Vite. `@hypersona-org/sdk/oauth` and `@hypersona-org/sdk/connect` have no dependencies.
+Load it through a bundler such as Vite: the main entry depends on `jsonld` and `n3`. Hypersona checks the to-do against the shared `todo` shape before it stores it, and the person sees your app's write in their activity.
 
-To keep the data on the device and work offline, open the same kind with `openSync`. It needs `@tanstack/db` and `@tanstack/offline-transactions` installed next to the SDK.
+For a complete app, [Build a to-do app with no backend](https://developer.hypersona.org/learn/todo-app/) runs the open-source [To-do app](https://github.com/hypersona-org/todo-demo), about 100 lines on this SDK.
+
+## Keep a copy on the device
+
+Most apps want their data to show at once and to work offline. `openSync` keeps one kind on the device: changes show immediately, are stored in the background, wait while the device is offline, and changes other apps and agents make arrive as they happen. It is built on TanStack DB, so install `@tanstack/db` and `@tanstack/offline-transactions` next to the SDK.
 
 ```js
 import { openSync } from '@hypersona-org/sdk/sync'
@@ -77,35 +69,42 @@ await todos.ready
 todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 ```
 
-For any other kind, let the command line set up the manifest and write the bindings:
+## Use any kind from ShapeHub
 
-```sh
-npx hypersona init
-npx hypersona search recipe
-npx hypersona add todo        # todo at ^ its newest version, pinned in hypersona.lock.json, then pull
+The package ships a binding for `todo` 1.0.0, enough for a first to-do. For a newer version, or any other kind, such as calendar events, the `hypersona` command line writes the types and the binding from what ShapeHub serves:
+
+```shell
+npx hypersona init              # starts hypersona.json
+npx hypersona search calendar   # finds packages on ShapeHub
+npx hypersona add calendar      # adds it at ^ its newest version, pins it in hypersona.lock.json
 ```
 
-## Guides
+`add` prints what it changed:
 
-The developer documentation at [developer.hypersona.org](https://developer.hypersona.org/) goes into each part.
+```text
+Updated hypersona.json
+Wrote hypersona.lock.json
+Wrote src/kinds/Event.ts from https://app.hypersona.org/shapes/calendar/1.0.0
+Added calendar: https://hypersona.org/shapehub/calendar ^1.0.0, now https://hypersona.org/shapehub/calendar@1.0.0
+  Event: calendar/Event
+```
 
-- [Quickstart](https://developer.hypersona.org/start/quickstart/): sign in to the developer preview and connect an agent, with no code.
-- [Store your first to-dos from an app](https://developer.hypersona.org/learn/store-your-first-to-dos/): a short tutorial with this SDK.
-- [Connect with Hypersona](https://developer.hypersona.org/apps/connect/) and [Let people choose a persona](https://developer.hypersona.org/apps/choose-a-persona/): the button, the session and the consent screen.
-- [Read and write typed data](https://developer.hypersona.org/apps/read-and-write/): collections, containers and what the store refuses.
-- [React to changes](https://developer.hypersona.org/apps/notifications/): live updates and offline sync.
-- [Make your first shape package](https://developer.hypersona.org/shapes/first-package/) and [Publish a shape package](https://developer.hypersona.org/shapes/publish/): your own kinds of data, the manifest and the `hypersona` commands.
-- [Give your coding agent the Hypersona skill](https://developer.hypersona.org/agents/skill/): the skill in this package.
-- [TypeScript SDK reference](https://developer.hypersona.org/reference/typescript-sdk/) and the [TypeScript API](https://developer.hypersona.org/reference/api/): every option, the errors and the limits.
+The same command line checks and publishes a shape package of your own. In a build, the [ShapeHub GitHub Action](https://github.com/hypersona-org/shapehub-action) runs it for you. `npx hypersona help` lists every command, and each one takes `--json`.
 
-## Good to know
+## Let a coding agent do it
 
-- **The server decides.** A generated type describes the JSON only, and a binding grants nothing. The server checks each write against the shape and the person's grant, and may still answer `422` or `403`.
-- **Refusals are typed.** A refused request is an `LwsError` with the server's `status` and denial `code`, and a message you can show the person as it is. A read the grant does not cover is a plain `404`.
-- **Tokens stay with Hypersona.** The token goes only to the Hypersona service, never with the browser's cookies, and no error message contains a token or a code.
+The package ships two agent skills. `skills/hypersona/` teaches a coding agent such as Claude Code to add Hypersona to an app; `skills/hypersona-shapes/` teaches it to write a shape package. Run `npx skills sync` in a project that has the SDK installed, then ask your agent for the app you want.
+
+## What the server decides
+
+- **The server checks every write.** A generated type describes the JSON, and a binding grants nothing. Hypersona checks each write against the shape and the person's grant, and may answer `422` or `403`.
+- **Refusals are typed.** A refused request throws an `LwsError` with the server's `status`, its denial `code`, and a message you can show the person. A read the grant does not cover is a plain `404`.
+- **Tokens stay with Hypersona.** The SDK sends the token only to the Hypersona service, never with the browser's cookies, and no error message contains a token or a code.
+
+## Documentation
+
+[developer.hypersona.org](https://developer.hypersona.org/) has the rest: [How Hypersona works](https://developer.hypersona.org/how-it-works/) for the model, the guides under TypeScript SDK for each part above, and the [TypeScript SDK reference](https://developer.hypersona.org/reference/typescript-sdk/) and [TypeScript API](https://developer.hypersona.org/reference/api/) for every option, error and limit.
 
 ## Support and changes
 
-Questions and problems: support@hypersona.org. What changed in each version is in `CHANGELOG.md` in the package.
-
-The SDK is below 1.0, so a minor version can still change the API. Working on the SDK itself is described in `packages/sdk/DEVELOPING.md` in the Hypersona repository.
+Questions and problems: support@hypersona.org. What changed in each version is in `CHANGELOG.md` in the package. The SDK is below 1.0, so a minor version can still change the API. Working on the SDK itself is described in `packages/sdk/DEVELOPING.md` in the Hypersona repository.
