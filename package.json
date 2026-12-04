@@ -1,6 +1,6 @@
 {
   "name": "@hypersona-org/sdk",
-  "version": "0.5.0",
+  "version": "0.5.1",
   "description": "TypeScript SDK for Hypersona: connect an app to a person's Hypersona store and read and write typed data. Includes the Connect with Hypersona button and an agent skill.",
   "license": "Apache-2.0",
   "homepage": "https://developer.hypersona.org/",

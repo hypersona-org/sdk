@@ -2,6 +2,13 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.5.1](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.5.0...sdk-v0.5.1) (2026-12-04)
+
+
+### Bug Fixes
+
+* **sdk:** write the context at shapehub.org when ShapeHub lists it there (THU-860) ([#788](https://github.com/thundr-be/hypersona-app/issues/788)) ([a48bd19](https://github.com/thundr-be/hypersona-app/commit/a48bd1918bd5506d80c239f93bfc9ced58750ffa))
+
 ## [0.5.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.4.0...sdk-v0.5.0) (2026-12-04)
 
 
