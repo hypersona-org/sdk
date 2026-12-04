@@ -494,3 +494,30 @@ describe('credential hygiene', () => {
     expect(fake.requests.every(r => !r.headers.has('Authorization'))).toBe(true)
   })
 })
+
+describe('createClient from the storage address Connect gives (THU-843)', () => {
+  it('takes the server and the persona from connection().storage', async () => {
+    const client = createClient({ storage: `${BASE}/p/${PERSONA}/storage`, fetch: fake.fetch })
+    expect(client.base).toBe(BASE)
+    expect(client.persona).toBe(PERSONA)
+    const collection = await client.shape(todoShape, { container: 'Todos' })
+    await collection.create(open)
+    expect((await collection.list()).map(entity => entity.data.name)).toEqual(['Water the plants'])
+  })
+
+  it('keeps a path in front of /p/ and decodes the persona', () => {
+    const client = createClient({ storage: 'https://example.test/hs/p/a%20b/storage/' })
+    expect(client.base).toBe('https://example.test/hs')
+    expect(client.persona).toBe('a b')
+  })
+
+  it('refuses an address that is not a storage address, or both forms at once', () => {
+    expect(() => createClient({ storage: 'not a url' })).toThrow(/absolute URL/)
+    expect(() => createClient({ storage: `${BASE}/p/${PERSONA}/r/x` })).toThrow(/storage address/)
+    expect(() => createClient({ storage: `${BASE}/p/${PERSONA}/storage?x=1` })).toThrow(/storage address/)
+    expect(() => createClient({ storage: `${BASE}/p/${PERSONA}/storage`, base: BASE })).toThrow(/not both/)
+    expect(() => createClient({ base: BASE })).toThrow(/needs storage/)
+    expect(() => createClient({ storage: `${BASE}/p/%zz/storage` })).toThrow(TypeError)
+    expect(() => createClient({ storage: `${BASE}/p/a%2Fb/storage` })).toThrow(/no valid persona/)
+  })
+})

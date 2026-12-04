@@ -16,10 +16,15 @@ const JSON_LD = 'application/ld+json'
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 
 export interface ClientOptions {
-  /** Server base URL, for example `https://hypersona.example`. */
-  base: string
-  /** Persona identifier the storage lives under. */
-  persona: string
+  /**
+   * The persona's storage, as `session.connection()` gives it: `createClient({ storage: connection.storage, auth: session })`.
+   * The client takes the server and the persona from it. Give either `storage`, or `base` and `persona`.
+   */
+  storage?: string
+  /** Server base URL, for example `https://hypersona.example`. Leave out when you give `storage`. */
+  base?: string
+  /** Persona identifier the storage lives under. Leave out when you give `storage`. */
+  persona?: string
   /** Replace global `fetch`. Whatever it attaches to requests never reaches an error message. */
   fetch?: typeof fetch
   /**
@@ -217,8 +222,7 @@ export interface Client {
 }
 
 export function createClient(options: ClientOptions): Client {
-  const base = trimTrailingSlashes(options.base.trim())
-  const persona = options.persona.trim()
+  const { base, persona } = whereFrom(options)
   const baseFetch: typeof fetch = options.fetch ?? ((...args) => fetch(...args))
   const doFetch: typeof fetch = options.auth ? bearerFetch(options.auth, base, baseFetch) : baseFetch
   const lws = new Lws(doFetch)
@@ -784,6 +788,51 @@ function tooShort<T>(binding: ShapeBinding<T>, body: Record<string, unknown>): V
       ? [{ path: name, message: `must NOT have fewer than ${minLength} characters` }]
       : []
   })
+}
+
+/**
+ * The server and the persona a client talks to: from `storage`, the address `connection()` gives
+ * (`{base}/p/{persona}/storage`), or from `base` and `persona`.
+ */
+function whereFrom(options: ClientOptions): { base: string, persona: string } {
+  const storage = options.storage?.trim()
+  if (storage) {
+    if (options.base !== undefined || options.persona !== undefined) {
+      throw new TypeError('createClient takes storage, or base and persona, not both')
+    }
+    return fromStorage(storage)
+  }
+  if (options.base === undefined || options.persona === undefined) {
+    throw new TypeError('createClient needs storage, or base and persona')
+  }
+  return { base: trimTrailingSlashes(options.base.trim()), persona: options.persona.trim() }
+}
+
+const STORAGE_PATH = /^(.*)\/p\/([^/]+)\/storage\/?$/
+
+function fromStorage(storage: string): { base: string, persona: string } {
+  let url: URL
+  try {
+    url = new URL(storage)
+  }
+  catch {
+    throw new TypeError(`createClient: storage is not an absolute URL: ${storage}`)
+  }
+  const found = STORAGE_PATH.exec(url.pathname)
+  if (!found || url.search || url.hash) {
+    throw new TypeError(`createClient: storage is not a Hypersona storage address ({base}/p/{persona}/storage): ${storage}`)
+  }
+  let persona: string
+  try {
+    persona = decodeURIComponent(found[2]!)
+  }
+  catch {
+    persona = ''
+  }
+  if (!persona || persona.includes('/')) {
+    throw new TypeError(`createClient: storage names no valid persona: ${storage}`)
+  }
+  return { base: trimTrailingSlashes(url.origin + found[1]), persona }
 }
 
 function trimTrailingSlashes(value: string): string {

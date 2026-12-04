@@ -44,9 +44,8 @@ This page shows the Connect with Hypersona button, and once the person has conne
 
   const connection = session.connection()
   if (connection) {
-    // The persona's id is in its storage address: {base}/p/{persona}/storage
-    const persona = decodeURIComponent(/\/p\/([^/]+)\/storage$/.exec(new URL(connection.storage).pathname)[1])
-    const todos = await createClient({ base, persona, auth: session }).shape(todoShape)
+    // The client takes the server and the persona from the storage address.
+    const todos = await createClient({ storage: connection.storage, auth: session }).shape(todoShape)
     await todos.create({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
     console.log(await todos.list())
   }
@@ -64,7 +63,7 @@ Most apps want their data to show at once and to work offline. `openSync` keeps 
 ```js
 import { openSync } from '@hypersona-org/sdk/sync'
 
-const todos = openSync(createClient({ base, persona, auth: session }), todoShape, { container: 'To-dos' })
+const todos = openSync(createClient({ storage: connection.storage, auth: session }), todoShape, { container: 'To-dos' })
 await todos.ready
 todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 ```

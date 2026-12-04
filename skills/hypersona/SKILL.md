@@ -162,13 +162,13 @@ document.querySelector('hypersona-connect').session = session
 
 On press the element fires `hypersona-connect` (cancelable), shows its waiting state, calls `session.start()` and sends the person to Hypersona. If `start` fails it fires `hypersona-connect-error` with `detail.error` and can be pressed again. The person signs in, picks a persona and approves on the consent screen, then comes back to `redirectUri`.
 
-After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the persona's identifier, its storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier. The persona id is the path segment after `/p/` in `storage`:
+After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the persona's identifier, its storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier. Pass `storage` to `createClient` as it is; never cut the persona id out of the address:
 
 ```js
 const connection = session.connection()        // undefined until complete() has run
 if (!connection) throw new Error('Not connected yet')
 const { storage, name } = connection
-const personaId = decodeURIComponent(new URL(storage).pathname.match(/\/p\/([^/]+)\/storage$/)[1])
+const client = createClient({ storage, auth: session })   // takes the server and the persona from storage
 ```
 
 The session remembers that persona and names it (`login_hint`) the next time `start` runs, so a person whose token expired comes back to the same persona. For a switch persona button call `session.start({ persona: 'ask' })`, or put `persona="ask"` on a second `<hypersona-connect>`. When the person picks another persona, the session fires `persona-changed`; drop what you kept from the old storage there:
@@ -187,7 +187,7 @@ Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (
 import { createClient } from '@hypersona-org/sdk'
 import { todoShape } from './kinds/Todo.js'      // pulled in step 1
 
-const client = createClient({ base: BASE, persona: personaId, auth: session })
+const client = createClient({ storage: connection.storage, auth: session })
 const todos = await client.shape(todoShape)      // finds or creates the container for this shape
 
 const created = await todos.create({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
