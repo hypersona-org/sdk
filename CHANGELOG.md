@@ -2,6 +2,19 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.5.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.4.0...sdk-v0.5.0) (2026-12-04)
+
+
+### Features
+
+* **sdk:** createClient takes the storage address Connect gives (THU-843) ([#777](https://github.com/thundr-be/hypersona-app/issues/777)) ([0eb6230](https://github.com/thundr-be/hypersona-app/commit/0eb6230a329d3a97da3fb296172fb8458bced81f))
+* **shapehub:** ShapeHub's pages, the SDK, the website and the docs at shapehub.org (THU-860) ([#775](https://github.com/thundr-be/hypersona-app/issues/775)) ([6081276](https://github.com/thundr-be/hypersona-app/commit/608127618109a1fa4e06b4500eedeeabf71fbea0))
+
+
+### Bug Fixes
+
+* **shapehub:** show the real service address; docs: @ shape IRIs, own client ID documents, docs check in reviews ([#764](https://github.com/thundr-be/hypersona-app/issues/764)) ([7b52eb8](https://github.com/thundr-be/hypersona-app/commit/7b52eb8599c28fb9ff53d6d57f608806866d3d9c))
+
 ## [0.4.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.3.0...sdk-v0.4.0) (2026-12-03)
 
 
