@@ -1020,7 +1020,7 @@ function scopeHas(value: string | undefined, name: string): boolean {
 function decodeBase64Url(value: string): string {
   const padded = value.replaceAll('-', '+').replaceAll('_', '/') + '='.repeat((4 - (value.length % 4)) % 4)
   const binary = atob(padded)
-  const bytes = Uint8Array.from(binary, char => char.charCodeAt(0))
+  const bytes = Uint8Array.from(binary, char => char.codePointAt(0) ?? 0)
   return new TextDecoder().decode(bytes)
 }
 
@@ -1137,7 +1137,7 @@ function randomBytes(length: number): Uint8Array {
 }
 
 function base64Url(bytes: Uint8Array): string {
-  return btoa(Array.from(bytes, byte => String.fromCharCode(byte)).join('')).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
+  return btoa(Array.from(bytes, byte => String.fromCodePoint(byte)).join('')).replaceAll('+', '-').replaceAll('/', '_').replaceAll('=', '')
 }
 
 function safeErrorCode(value: unknown): string {

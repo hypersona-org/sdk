@@ -659,7 +659,7 @@ export function links(headers: Headers, rel: string): string[] {
   if (!header) {
     return []
   }
-  return [...header.matchAll(/<([^>]*)>\s*((?:;\s*[^;,]+)*)/g)]
+  return [...header.matchAll(/<([^>]*)>\s*((?:;[^;,]+)*)/g)]
     .filter(([, , params]) => /;\s*rel="?([^";]+)"?/i.exec(params ?? '')?.[1]?.split(/\s+/).includes(rel))
     .map(([, target]) => target!)
 }
