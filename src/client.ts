@@ -1,4 +1,4 @@
-import { kindOf, registered, sameVersion, servedBy, slashForm } from './shape-iri.js'
+import { atHubFile, kindOf, registered, sameVersion, servedBy, slashForm } from './shape-iri.js'
 import { folderTitles } from './plural.js'
 import type { CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
 import type { PropertyBinding, ShapeBinding } from './shape.js'
@@ -233,7 +233,10 @@ export function createClient(options: ClientOptions): Client {
     }
     return response.json() as Promise<unknown>
   }
-  const loadContext = cachingLoader(json)
+  // A context named at ShapeHub's own address (https://shapehub.org/...) is the same file on this Hypersona, which the
+  // app already talks to, so every context is read here: one origin serves all the app fetches.
+  const serves = (url: string) => servedBy(url, base)
+  const loadContext = cachingLoader(url => json(serves(url)))
 
   return {
     base,
@@ -251,8 +254,9 @@ export function createClient(options: ClientOptions): Client {
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
       const title = folderTitles(binding.name, shapeOptions.container)[0]!
       const memory = shapeOptions.remember
-      // The slash form, so a folder remembered before the @ form (THU-782) is still found.
-      const key = `hypersona.shape.home ${JSON.stringify([base, persona, slashForm(binding.iri), shapeOptions.anywhere ? '' : title])}`
+      // The slash form, so a folder remembered before the @ form (THU-782) is still found. `.2`: an entry kept before
+      // 0.5.1 holds the context at the server's own address, where ShapeHub may now list it at its own (THU-860).
+      const key = `hypersona.shape.home.2 ${JSON.stringify([base, persona, slashForm(binding.iri), shapeOptions.anywhere ? '' : title])}`
       const forget = () => {
         try {
           memory?.removeItem(key)
@@ -265,7 +269,7 @@ export function createClient(options: ClientOptions): Client {
         // Every document of this shape needs its context to be read. Fetch it now, beside the first listing, instead
         // of after the first document arrives. A failure here is left to the first read that needs it.
         loadContext(found.context).catch(() => undefined)
-        return collection(lws, binding, { ...found, loadContext, validate: shapeOptions.validate, forget })
+        return collection(lws, binding, { ...found, loadContext, serves, validate: shapeOptions.validate, forget })
       }
       const remembered = recall(memory, key, base)
       if (remembered) {
@@ -282,9 +286,10 @@ export function createClient(options: ClientOptions): Client {
       const named = listed.find(shape => sameVersion(shape.iri, binding.iri))?.context
         ?? ownContext(base, binding.iri, binding.name)
         ?? listed[0]?.context
-      // ShapeHub may list the context at its own address (https://shapehub.org/...). The same file is on this
-      // Hypersona, which the app already talks to, so it is read here.
-      const context = named === undefined ? undefined : servedBy(named, base)
+      // A document names its context as ShapeHub lists it. Listed at ShapeHub's own address, that is
+      // https://shapehub.org/{developer}/{package}@X.Y.Z/{Name}.context.jsonld, the address that does not name this
+      // Hypersona (THU-860); the loader reads the same file here. Listed under {base}/shapes, it stays as listed.
+      const context = named === undefined ? undefined : atHubFile(named, base) ?? servedBy(named, base)
       if (context === undefined) {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
@@ -341,6 +346,8 @@ interface Found {
 
 interface Wiring extends Found {
   loadContext: ContextLoader
+  /** Where this Hypersona serves a context, for one named at ShapeHub's own address; any other address as it is. */
+  serves: (url: string) => string
   validate?: (document: Record<string, unknown>) => Violation[]
   forget?: () => void
 }
@@ -372,7 +379,7 @@ function recall(memory: Remembered | undefined, key: string, base: string): Foun
     const value = JSON.parse(text) as Partial<Found>
     const optional = (address: unknown) => address === undefined || (typeof address === 'string' && under(base, address))
     if (typeof value.context === 'string' && typeof value.container === 'string'
-      && under(base, value.context, true) && under(base, value.container)
+      && under(base, servedBy(value.context, base), true) && under(base, value.container)
       && optional(value.search) && optional(value.root) && optional(value.notifications) && optional(value.adopt)
       && addresses(value.also, base)) {
       return {
@@ -435,11 +442,11 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     if (!isRdf(fetched.mediaType)) {
       throw new ShapeMismatchError('not-this-shape', `${resource} is ${fetched.mediaType}, not RDF`)
     }
-    const own = originOf(wiring.context)
+    const own = originOf(wiring.serves(wiring.context))
     let failed: { error: unknown } | undefined
     const load: ContextLoader = url => wiring.loadContext(url).catch((error: unknown) => {
       const absent = error instanceof LwsError && [400, 404, 410].includes(error.status)
-      if (originOf(url) === own && !absent) failed ??= { error }
+      if (originOf(wiring.serves(url)) === own && !absent) failed ??= { error }
       throw error
     })
     try {

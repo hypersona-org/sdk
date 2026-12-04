@@ -123,6 +123,21 @@ export function servedBy(address: string, service: string): string {
   return known.startsWith(`${SHIPPED}/`) ? `${service}/shapes/${known.slice(SHIPPED.length + 1)}` : known
 }
 
+/**
+ * The address to write for a file of a version that `service`'s ShapeHub lists at its own address, with the version
+ * after `@`: `https://shapehub.org/hypersona/notes/1.0.0/Memory.context.jsonld` gives
+ * `https://shapehub.org/hypersona/notes@1.0.0/Memory.context.jsonld`. Undefined for a file listed anywhere else, such as
+ * under `{service}/shapes`, which a document names as it is listed.
+ */
+export function atHubFile(address: string, service: string): string | undefined {
+  const hub = HUBS.find(each => each.service === service)?.hub
+  if (hub === undefined || !address.startsWith(`${hub}/`)) return undefined
+  const rest = address.slice(hub.length)
+  const pkg = AT_HUB.exec(rest)
+  const file = pkg ? /^[@/]((?:0|[1-9]\d{0,5})(?:\.(?:0|[1-9]\d{0,5})){2})\/([A-Za-z0-9._-]+)$/.exec(rest.slice(pkg[0].length)) : null
+  return pkg && file ? `${hub}${pkg[0]}@${file[1]}/${file[2]}` : undefined
+}
+
 /** True when two addresses name the same package, at either address of it. */
 export function samePackage(one: string, other: string): boolean {
   return registered(one) === registered(other)

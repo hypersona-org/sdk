@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { atForm, atShapeHub, compatibleWith, kindOf, registered, samePackage, sameVersion, servedBy, shapeHubOf, slashForm, splitVersion } from '../src/shape-iri.js'
+import { atForm, atHubFile, atShapeHub, compatibleWith, kindOf, registered, samePackage, sameVersion, servedBy, shapeHubOf, slashForm, splitVersion } from '../src/shape-iri.js'
 
 const HUB = 'https://hypersona.org/shapehub'
 
@@ -114,6 +114,25 @@ describe('the two addresses of a package (THU-860)', () => {
     expect(servedBy('https://shapehub.org/sam/recipes/1.0.0/Recipe.context.jsonld', APP)).toBe(`${APP}/shapes/sam/recipes/1.0.0/Recipe.context.jsonld`)
     expect(servedBy(`${APP}/shapes/todo/1.5.0/Todo.context.jsonld`, APP)).toBe(`${APP}/shapes/todo/1.5.0/Todo.context.jsonld`)
     expect(servedBy('https://elsewhere.example/context.jsonld', APP)).toBe('https://elsewhere.example/context.jsonld')
+  })
+
+  it('names a file ShapeHub lists at its own address with the version after @, for a document to write', () => {
+    expect(atHubFile('https://shapehub.org/hypersona/todo/1.5.0/Todo.context.jsonld', APP)).toBe('https://shapehub.org/hypersona/todo@1.5.0/Todo.context.jsonld')
+    expect(atHubFile('https://shapehub.org/hypersona/todo@1.5.0/Todo.context.jsonld', APP)).toBe('https://shapehub.org/hypersona/todo@1.5.0/Todo.context.jsonld')
+    expect(atHubFile('https://staging.shapehub.org/sam/recipes/0.1.0/Recipe.context.jsonld', STAGING)).toBe('https://staging.shapehub.org/sam/recipes@0.1.0/Recipe.context.jsonld')
+    // Listed anywhere else, the file is named as it is listed: under the Hypersona's own address, on another
+    // Hypersona's ShapeHub, on a local server, or at an address that is no file of a version.
+    for (const [address, service] of [
+      [`${APP}/shapes/todo/1.5.0/Todo.context.jsonld`, APP],
+      ['https://staging.shapehub.org/hypersona/todo/1.5.0/Todo.context.jsonld', APP],
+      ['http://localhost:8080/shapes/hypersona/todo/1.5.0/Todo.context.jsonld', 'http://localhost:8080'],
+      ['https://shapehub.org/hypersona/todo/1.5/Todo.context.jsonld', APP],
+      ['https://shapehub.org/hypersona/todo/1.5.0/a/Todo.context.jsonld', APP],
+      ['https://shapehub.org/hypersona/todo@1.5.0#Todo', APP],
+      ['https://shapehub.org.evil.example/hypersona/todo/1.5.0/Todo.context.jsonld', APP],
+    ] as const) {
+      expect(atHubFile(address, service)).toBeUndefined()
+    }
   })
 
   it('takes both addresses of a package as one package, one version and one kind', () => {
