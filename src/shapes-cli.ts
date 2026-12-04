@@ -1,7 +1,7 @@
-import { slashForm } from './shape-iri.js'
+import { registered, shapeHubOf, slashForm } from './shape-iri.js'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
-import { assemblePackage, parseManifest, resolveKind, withoutTrailingSlash, type Manifest } from './manifest.js'
+import { assemblePackage, packageAddress, parseManifest, resolveKind, withoutTrailingSlash, type Manifest } from './manifest.js'
 import { Parser } from 'n3'
 import type { Quad, Term } from 'n3'
 import { generateShapeModule } from './typegen.js'
@@ -293,8 +293,8 @@ async function post(command: 'check' | 'publish', draft: boolean, base: string, 
     body = await json(response) as Report & Problem
     if (saves && response.status === 200 && body.ok) {
       const address = body.address
-      if (typeof address !== 'string' || !address.startsWith(`${base}/shapes/`)) {
-        io.err(`The service named no address under ${base}/shapes/ for this version. Nothing was saved.`)
+      if (typeof address !== 'string' || !ownAddress(address, base)) {
+        io.err(`The service named no address under ${base}/shapes/ or ${shapeHubOf(base)}/ for this version. Nothing was saved.`)
         return 1
       }
       response = await deliver(address, 'PUT', token, turtle, io)
@@ -338,11 +338,12 @@ function onlyVersionExists(body: Report & Problem): boolean {
 async function alreadyPublished(turtle: string, base: string, io: ShapesIo): Promise<number | undefined> {
   const local = statements(turtle)
   const address = local && versionAddress(local)
-  if (!local || !address?.startsWith(`${base}/shapes/`)) return undefined
+  if (!local || !address || !ownAddress(address, base)) return undefined
   let served: Set<string> | undefined
   try {
     // No credential: a published version is public.
-    const response = await io.fetch(address, { headers: { Accept: 'text/turtle' }, redirect: 'error' })
+    // Read where the version is registered: the same file as at ShapeHub's own address, on this Hypersona.
+    const response = await io.fetch(registered(address), { headers: { Accept: 'text/turtle' }, redirect: 'error' })
     served = response.ok ? statements(await response.text()) : undefined
   }
   catch {
@@ -507,7 +508,8 @@ function init(file: string, options: Record<string, string>, base: string, io: S
 
 /** A small package with one shape, written for the address it will be published at. */
 export function starter(base: string, developer: string, slug: string): string {
-  const home = `${base}/shapes/${developer}/${slug}`
+  // A new package is named at ShapeHub's own address: https://shapehub.org/{developer}/{slug} on the hosted service.
+  const home = `${shapeHubOf(base)}/${developer}/${slug}`
   return `@prefix hsd:    <https://hypersona.org/sdk/domain#> .
 @prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
@@ -640,7 +642,7 @@ function build(manifestFile: string, given: string, developerFlag: string | unde
   if (out) {
     mkdirSync(dirname(out), { recursive: true })
     writeFileSync(out, turtle)
-    io.out(`Wrote ${out} for ${base}/shapes/${developer}/${manifest.publish.name}/${manifest.publish.version}`)
+    io.out(`Wrote ${out} for ${packageAddress(base, developer, manifest.publish).address}`)
   }
   else {
     io.out(turtle)
@@ -648,10 +650,19 @@ function build(manifestFile: string, given: string, developerFlag: string | unde
   return 0
 }
 
+/**
+ * True for an address of this Hypersona's ShapeHub: under `{base}/shapes/`, or under ShapeHub's own address for it
+ * (`https://shapehub.org/` for `https://app.hypersona.org`). The publish credential goes to no other address.
+ */
+function ownAddress(address: string, base: string): boolean {
+  return address.startsWith(`${base}/shapes/`) || address.startsWith(`${shapeHubOf(base)}/`)
+}
+
 /** Where ShapeHub serves a shape, from its IRI: a shared kind under {base}/shapes, a developer's at its own address. */
 export function shapeAddress(given: string, base: string): { address: string, slug: string, version: string, name: string } | undefined {
   // The files are read at the slash address, which every Hypersona serves; the @ form is its alias (THU-782).
-  const iri = slashForm(given)
+  // A shape named at ShapeHub's own address is read where it is registered, which is the same file.
+  const iri = registered(slashForm(given))
   const hash = iri.indexOf('#')
   if (hash < 0) return undefined
   const name = iri.slice(hash + 1)

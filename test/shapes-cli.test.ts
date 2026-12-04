@@ -392,6 +392,46 @@ describe('hypersona shapes (fake service)', () => {
   })
 })
 
+describe('ShapeHub at its own address (THU-860)', () => {
+  const APP = 'https://app.hypersona.org'
+  const AT_HUB = 'https://shapehub.org'
+  const hosted = (answer: (call: Call) => Response) => io(answer, { HYPERSONA_BASE_URL: APP, HYPERSONA_PUBLISH_TOKEN: TOKEN })
+  const file = () => {
+    const path = join(mkdtempSync(join(tmpdir(), 'shapes-')), 'recipes.ttl')
+    writeFileSync(path, starter(APP, 'ruben', 'recipes'))
+    return path
+  }
+
+  it('starts a new package at ShapeHub\'s address on the hosted service, and under /shapes on any other', () => {
+    expect(starter(APP, 'ruben', 'recipes')).toContain(`<${AT_HUB}/ruben/recipes> a hsd:Package`)
+    expect(starter(APP, 'ruben', 'recipes')).toContain(`@prefix :       <${AT_HUB}/ruben/recipes/0.1.0#> .`)
+    expect(starter('https://app.staging.hypersona.org', 'ruben', 'recipes')).toContain('<https://staging.shapehub.org/ruben/recipes> a hsd:Package')
+    expect(starter(BASE, 'ruben', 'recipes')).toContain(`<${BASE}/shapes/ruben/recipes> a hsd:Package`)
+  })
+
+  it('saves a draft at the address the service names, at ShapeHub or under the service, and nowhere else', async () => {
+    for (const address of [`${AT_HUB}/ruben/recipes/0.1.0`, `${APP}/shapes/ruben/recipes/0.1.0`]) {
+      const draft = { ok: true, slug: 'recipes', version: '0.1.0', address, errors: [], hints: [], changes: [] }
+      const saved = hosted(call => (call.method === 'PUT' ? json(201, { ...draft, draft: true, replacesDraft: false }) : json(200, { ...draft, replacesDraft: false })))
+      expect(await runShapes(['shapes', 'publish', file(), '--draft'], saved.fake)).toBe(0)
+      expect(saved.calls.map(c => `${c.method} ${c.url}`)).toEqual([`POST ${APP}/shapes/checks`, `PUT ${address}`])
+      expect(saved.out[0]).toBe(`Saved the draft ${address}`)
+    }
+    // The credential never goes to another host, or to the ShapeHub of another service.
+    for (const address of ['https://shapehub.org.evil.example/ruben/recipes/0.1.0', 'https://staging.shapehub.org/ruben/recipes/0.1.0', 'https://shapehub.org']) {
+      const elsewhere = hosted(() => json(200, { ok: true, slug: 'recipes', version: '0.1.0', address, errors: [], hints: [], changes: [] }))
+      expect(await runShapes(['shapes', 'publish', file(), '--draft'], elsewhere.fake)).toBe(1)
+      expect(elsewhere.calls.map(c => c.url)).toEqual([`${APP}/shapes/checks`])
+      expect(elsewhere.err.join('\n')).toContain('Nothing was saved')
+    }
+  })
+
+  it('reads a kind named at ShapeHub\'s address where its version is registered', () => {
+    expect(shapeAddress(`${AT_HUB}/hypersona/todo@1.0.0#Todo`, APP)).toEqual({ address: `${APP}/shapes/todo/1.0.0`, slug: 'todo', version: '1.0.0', name: 'Todo' })
+    expect(shapeAddress(`${AT_HUB}/ruben/recipes/1.0.0#Recipe`, APP)).toEqual({ address: `${APP}/shapes/ruben/recipes/1.0.0`, slug: 'recipes', version: '1.0.0', name: 'Recipe' })
+  })
+})
+
 describe('hypersona shapes pull', () => {
   const fixture = (file: string) => readFileSync(new URL(`../fixtures/todo-1.0.0/${file}`, import.meta.url), 'utf8')
   const served = () => io(call => (call.url.endsWith('/Todo.schema.json') ? new Response(fixture('Todo.schema.json'))

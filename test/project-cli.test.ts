@@ -25,7 +25,7 @@ const TODO: Version[] = [
 const iriOf = (v: Version) => (v.developer ? `${BASE}/shapes/${v.developer}/${v.slug}` : `${SHAPEHUB}/${v.slug}`)
 
 /** A fake service: ShapeHub's listing, the catalog, the files of every kind, and the Turtle of one draft. */
-function service(versions: Version[] = TODO) {
+function service(versions: Version[] = TODO, base = BASE, iri: (v: Version) => string = iriOf) {
   const urls: string[] = []
   const out: string[] = []
   const err: string[] = []
@@ -35,26 +35,26 @@ function service(versions: Version[] = TODO) {
       urls.push(url)
       expect(new Headers(init?.headers).get('Authorization')).toBeNull()
       expect(init?.redirect).toBe('error')
-      if (url === `${BASE}/shapes`) {
-        return Response.json({ packages: versions.map((v) => ({ iri: iriOf(v), slug: v.slug, version: v.version, ...(v.developer ? { developer: v.developer } : {}), shapes: v.shapes.map((name) => ({ name })) })) })
+      if (url === `${base}/shapes`) {
+        return Response.json({ packages: versions.map((v) => ({ iri: iri(v), slug: v.slug, version: v.version, ...(v.developer ? { developer: v.developer } : {}), shapes: v.shapes.map((name) => ({ name })) })) })
       }
-      if (url === `${BASE}/api/catalog`) {
+      if (url === `${base}/api/catalog`) {
         return Response.json({
           packagePicks: [{ address: 'todo', title: 'Todo', description: 'To-dos with a due date, a star and steps.', shapes: ['To-do', 'Status'] }],
           categories: [{ packages: [{ address: 'acme/recipes', title: 'Recipes', description: 'Dishes and what goes in them.', shapes: ['Recipe'] }] }],
         })
       }
-      if (url === `${BASE}/api/catalog/packages/notes`) {
+      if (url === `${base}/api/catalog/packages/notes`) {
         return Response.json({ shapes: [{ name: 'Note', content: 'file' }, { name: 'Memory', content: 'file' }, { name: 'MemoryDetails', content: 'data' }] })
       }
       if (url.endsWith('.schema.json')) return new Response(fixture('Todo.schema.json'))
       if (url.endsWith('.context.jsonld')) return new Response(fixture('Todo.context.jsonld'))
-      if (url === `${BASE}/shapes/acme/pantry/0.1.0`) {
-        return new Response(`<${BASE}/shapes/acme/pantry/0.1.0#Item> a <https://hypersona.org/sdk/domain#Shape> .\n<${BASE}/shapes/acme/pantry/0.1.0#Shelf> a <https://hypersona.org/sdk/domain#Shape> .`)
+      if (url === `${base}/shapes/acme/pantry/0.1.0`) {
+        return new Response(`<${base}/shapes/acme/pantry/0.1.0#Item> a <https://hypersona.org/sdk/domain#Shape> .\n<${base}/shapes/acme/pantry/0.1.0#Shelf> a <https://hypersona.org/sdk/domain#Shape> .`)
       }
       return new Response(null, { status: 404 })
     }) as typeof fetch,
-    env: { HYPERSONA_BASE_URL: BASE },
+    env: { HYPERSONA_BASE_URL: base },
     out: (line) => out.push(line),
     err: (line) => err.push(line),
     sleep: async () => {},
@@ -243,6 +243,62 @@ describe('hypersona add', () => {
     const usage = service()
     expect(await runCli(['add', '--json'], usage.io)).toBe(2)
     expect(JSON.parse(usage.out[0]!).error.code).toBe('usage')
+  })
+})
+
+describe('ShapeHub at its own address (THU-860)', () => {
+  const APP = 'https://app.hypersona.org'
+  const AT_HUB = 'https://shapehub.org'
+  /** The hosted service once it prints ShapeHub addresses: every package is {developer}/{slug}, hypersona for its own. */
+  const hosted = () => service(TODO, APP, (v) => `${AT_HUB}/${v.developer ?? 'hypersona'}/${v.slug}`)
+
+  it('adds a package by its name at the address ShapeHub lists it, and pulls its files from the service', async () => {
+    const dir = app()
+    const manifest = join(dir, 'hypersona.json')
+    const { io, err, urls } = hosted()
+    expect(await runCli(['add', 'todo', '--manifest', manifest], io)).toBe(0)
+    expect(err).toEqual([])
+    expect(read(manifest).dependencies).toEqual({ todo: { package: `${AT_HUB}/hypersona/todo`, version: '^2.0.0' } })
+    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${AT_HUB}/hypersona/todo@2.0.0`)
+    expect(readFileSync(join(dir, 'src', 'kinds', 'Todo.ts'), 'utf8')).toContain(`${AT_HUB}/hypersona/todo@2.0.0#Todo`)
+    // The files are read where the version is registered, which every Hypersona serves.
+    expect(urls).toContain(`${APP}/shapes/todo/2.0.0/Todo.schema.json`)
+    expect(urls.every((url) => url.startsWith(`${APP}/`))).toBe(true)
+  })
+
+  it('keeps a manifest and a lock that name the registered address working, and takes either address typed', async () => {
+    const dir = app()
+    const manifest = join(dir, 'hypersona.json')
+    writeFileSync(manifest, JSON.stringify({ manifestVersion: 1, dependencies: { todo: { package: `${SHAPEHUB}/todo`, version: '^1.0.0' }, recipes: { package: `${APP}/shapes/acme/recipes`, version: '^1.0.0' } }, generate: { kinds: { Todo: 'todo/Todo', Recipe: 'recipes/Recipe' } } }))
+    writeFileSync(join(dir, 'hypersona.lock.json'), JSON.stringify({ lockVersion: 1, dependencies: { todo: { package: `${SHAPEHUB}/todo`, version: '^1.0.0', resolved: `${SHAPEHUB}/todo@1.1.0` } } }))
+    const { io, err } = hosted()
+    expect(await runCli(['pull', '--manifest', manifest], io)).toBe(0)
+    expect(err).toEqual([])
+    const lock = read(join(dir, 'hypersona.lock.json')).dependencies
+    // The pin stays, and a range the lock did not pin resolves against the listing at its other address.
+    expect(lock.todo.resolved).toBe(`${SHAPEHUB}/todo@1.1.0`)
+    expect(lock.recipes.resolved).toBe(`${APP}/shapes/acme/recipes@1.0.0`)
+    expect(await runCli(['update', '--manifest', manifest], io)).toBe(0)
+    expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo@1.2.0`)
+
+    const other = app()
+    const typed = hosted()
+    expect(await runCli(['add', `${SHAPEHUB}/todo@1.2.0#Todo`, '--manifest', join(other, 'hypersona.json')], typed.io)).toBe(0)
+    expect(await runCli(['add', `${AT_HUB}/acme/recipes@1.0.0#Recipe`, '--manifest', join(other, 'hypersona.json')], typed.io)).toBe(0)
+    expect(typed.err).toEqual([])
+    expect(read(join(other, 'hypersona.json')).dependencies).toEqual({ todo: `${SHAPEHUB}/todo@1.2.0`, recipes: `${AT_HUB}/acme/recipes@1.0.0` })
+  })
+
+  it('init --publish starts a package named at ShapeHub\'s address', async () => {
+    const dir = app()
+    const manifest = join(dir, 'hypersona.json')
+    const { io } = hosted()
+    expect(await runCli(['init', '--manifest', manifest, '--publish', 'pantry', '--developer', 'noor', '--base', APP], io)).toBe(0)
+    const written = parseManifest(readFileSync(manifest, 'utf8'))
+    expect(written.publish).toMatchObject({ name: 'pantry', address: 'shapehub' })
+    const built = assemblePackage(written.publish!, [{ file: 'shapes/pantry.ttl', turtle: readFileSync(join(dir, 'shapes', 'pantry.ttl'), 'utf8') }], APP, 'noor')
+    expect(built).toContain(`<${AT_HUB}/noor/pantry>`)
+    expect(statements(built)).toEqual(statements(starter(APP, 'noor', 'pantry')))
   })
 })
 

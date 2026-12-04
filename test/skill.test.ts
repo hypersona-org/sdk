@@ -42,7 +42,7 @@ describe('skills/hypersona/SKILL.md', () => {
   })
 
   it('has a to-do manifest whose pull writes the todo 1.2.0 binding', async () => {
-    const manifest = /```json\n(\s*\{[^`]*"todo": "https:\/\/hypersona\.org\/shapehub\/todo@1\.2\.0"[^`]*\})\n\s*```/.exec(body)?.[1]
+    const manifest = /```json\n(\s*\{[^`]*"todo": "https:\/\/shapehub\.org\/hypersona\/todo@1\.2\.0"[^`]*\})\n\s*```/.exec(body)?.[1]
     expect(manifest).toBeDefined()
     expect(body).toContain('npx hypersona pull')
     const dir = mkdtempSync(join(tmpdir(), 'skill-'))
@@ -62,7 +62,7 @@ describe('skills/hypersona/SKILL.md', () => {
     expect(urls).toHaveLength(2)
     const generated = readFileSync(join(dir, 'src/kinds/Todo.ts'), 'utf8')
     expect(generated).toContain("import type { ShapeBinding } from '@hypersona-org/sdk'")
-    expect(generated).toContain('iri: "https://hypersona.org/shapehub/todo@1.2.0#Todo"')
+    expect(generated).toContain('iri: "https://shapehub.org/hypersona/todo@1.2.0#Todo"')
     expect(generated).toContain('starred?: boolean')
     expect(generated).toContain('export const todoShape')
   })

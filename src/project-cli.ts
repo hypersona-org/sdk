@@ -1,7 +1,7 @@
 // The top level of the hypersona CLI: init, search, add and update work on the app's hypersona.json, the way npm init,
 // npm search and npm install do on package.json. The commands that pull, check, publish, release and build live in
 // shapes-cli.ts; `hypersona shapes <command>` is their older spelling and still works.
-import { atForm, slashForm } from './shape-iri.js'
+import { atForm, registered, samePackage, slashForm } from './shape-iri.js'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { Parser } from 'n3'
@@ -124,7 +124,7 @@ function init({ words, flags }: Options, io: ShapesIo): Done {
   if (developer !== undefined) manifest.developer = developer
   const written = [file]
   if (publish !== undefined) {
-    manifest.publish = { name: publish, version: STARTER_VERSION, files: [`shapes/${publish}.ttl`] }
+    manifest.publish = { name: publish, version: STARTER_VERSION, files: [`shapes/${publish}.ttl`], address: 'shapehub' }
     const starter = writeStarter(file, publish, io)
     if (starter) written.push(starter)
   }
@@ -432,7 +432,7 @@ async function byAddress(spec: string, base: string, io: ShapesIo): Promise<Chos
     return `${spec} is not the address of one version of a package, such as ${SHAPEHUB}todo@1.5.0, or of a kind, such as ${SHAPEHUB}todo@1.5.0#Todo.`
   }
   const iri = address.slice(0, address.length - version.length - 1)
-  const listing = (await listings(base, io)).find((found) => found.iri === iri)
+  const listing = (await listings(base, io)).find((found) => samePackage(found.iri, iri))
   const listed = listing?.versions.find((found) => found.version === version)
   const kinds = listed ? listed.shapes.map((shape) => shape.name) : await kindsInTurtle(address, base, io)
   if (kind !== undefined && !kinds.includes(kind)) return `${address} has no kind ${kind}. Its kinds: ${kinds.join(', ') || 'none'}.`
@@ -450,7 +450,9 @@ function safePath(address: string): string[] | undefined {
 
 /** The shapes a version's Turtle declares at its address, for a version ShapeHub does not list. */
 async function kindsInTurtle(address: string, base: string, io: ShapesIo): Promise<string[]> {
-  const url = address.startsWith(SHAPEHUB) ? `${base}/shapes/${address.slice(SHAPEHUB.length)}` : address
+  // Read where the version is registered, which every Hypersona serves, whichever of its addresses was given.
+  const known = registered(address)
+  const url = known.startsWith(SHAPEHUB) ? `${base}/shapes/${known.slice(SHAPEHUB.length)}` : known
   if (!safeAddress(url)) throw new Error(`${address}: ShapeHub addresses must start with https://. Plain http is only for localhost and 127.0.0.1.`)
   let response: Response
   try {
@@ -462,8 +464,9 @@ async function kindsInTurtle(address: string, base: string, io: ShapesIo): Promi
   if (!response.ok) throw new Error(`${url} answered ${response.status}: ShapeHub holds no such version`)
   const kinds: string[] = []
   for (const quad of new Parser({ format: 'text/turtle' }).parse(await response.text())) {
-    if (quad.predicate.value === RDF_TYPE && quad.object.value === HSD_SHAPE && quad.subject.value.startsWith(`${address}#`)) {
-      kinds.push(quad.subject.value.slice(address.length + 1))
+    const subject = registered(quad.subject.value)
+    if (quad.predicate.value === RDF_TYPE && quad.object.value === HSD_SHAPE && subject.startsWith(`${known}#`)) {
+      kinds.push(subject.slice(known.length + 1))
     }
   }
   return kinds
@@ -618,7 +621,7 @@ async function setRanges(names: string[], asked: Map<string, string>, dependenci
 function setRange(name: string, range: string | undefined, dependencies: Record<string, Dependency>, listed: Listing[]): string | undefined {
   const dependency = dependencies[name]!
   if (!range) return typeof dependency === 'string' ? `pinned to ${dependency}. Give ${name}@<range> to move it` : undefined
-  const newestListed = listed.find((found) => found.iri === packageOf(dependency))?.versions[0]
+  const newestListed = listed.find((found) => samePackage(found.iri, packageOf(dependency)))?.versions[0]
   if (typeof dependency === 'string') {
     if (!newestListed) return `ShapeHub does not list ${packageOf(dependency)}, so it stays at ${dependency}`
     dependencies[name] = { package: packageOf(dependency), version: range === 'latest' ? `^${newestListed.version}` : range }

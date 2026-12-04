@@ -5,7 +5,7 @@ description: Write, check, draft-publish and release a Hypersona shape package, 
 
 # Write a shape package
 
-A shape is a kind of document a person keeps in Hypersona, such as a to-do or a recipe. A package holds one or more shapes and choice lists, and ShapeHub publishes it at `{base}/shapes/{developer}/{name}/{version}`. Apps and agents that use the same shape can read each other's data, so a shape is a contract: write it for the people and agents who will use it, not only for your app.
+A shape is a kind of document a person keeps in Hypersona, such as a to-do or a recipe. A package holds one or more shapes and choice lists, and ShapeHub publishes it at `https://shapehub.org/{developer}/{name}@{version}`. The older address `{base}/shapes/{developer}/{name}/{version}` names the same version and keeps working. Apps and agents that use the same shape can read each other's data, so a shape is a contract: write it for the people and agents who will use it, not only for your app.
 
 `{base}` is `https://app.hypersona.org` for the hosted service. Use `https://app.staging.hypersona.org` only when the person says so.
 
@@ -124,7 +124,7 @@ Never change the unit of an item that has one: add a new item instead.""" .
 - At most 10 skills in a package.
 - For a skill of the whole package, attach it to the package's address, which is `<../pantry>` from the files (the package name after `../`): `<../pantry> hsd:skill <#pantry-conventions> .` Do not give that node a type: the manifest writes the package node.
 
-Agents get a shape's skills, and the package's, in `get_shape` once Hypersona has reviewed the package, or always for the developer's own account. Each skill is also served as `{base}/shapes/{developer}/{name}/{version}/skills/{skill}/SKILL.md`.
+Agents get a shape's skills, and the package's, in `get_shape` once Hypersona has reviewed the package, or always for the developer's own account. Each skill is also served as `https://shapehub.org/{developer}/{name}@{version}/skills/{skill}/SKILL.md`, and at the older address `{base}/shapes/{developer}/{name}/{version}/skills/{skill}/SKILL.md`.
 
 ## 6. Check
 

@@ -215,6 +215,20 @@ describe('typed Todo collection (fixture server)', () => {
     await expect(createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(climbing)).rejects.toThrow(/todo 2\.0\.0/)
   })
 
+  it('finds a shape named at ShapeHub\'s address as the one the service lists, with the folder it already has (THU-860)', async () => {
+    const created = await todos.create(open)
+    // The same shape at its other address: {service}/shapes/hypersona/todo is https://hypersona.org/shapehub/todo.
+    const atHub = { ...todoShape, iri: `${BASE}/shapes/hypersona/todo@1.0.0#Todo` }
+    const asked: string[] = []
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      asked.push(String(input))
+      return fake.fetch(input, init)
+    }
+    const same = await createClient({ base: BASE, persona: PERSONA, fetch }).shape(atHub, { container: 'Todos' })
+    expect(asked).toContain(CONTEXT)
+    expect((await same.read(created.resource)).data.name).toBe('Water the plants')
+  })
+
   it('takes the listed shape with the binding\'s IRI when two developers share a package name', async () => {
     const listing = { packages: [
       { slug: 'todo', version: '1.0.0', shapes: [{ iri: `${BASE}/shapes/bob/todo/1.0.0#Todo`, name: 'Todo', context: `${BASE}/shapes/bob/todo/1.0.0/Todo.context.jsonld` }] },

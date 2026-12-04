@@ -1,4 +1,4 @@
-import { kindOf, sameVersion, slashForm } from './shape-iri.js'
+import { kindOf, registered, sameVersion, servedBy, slashForm } from './shape-iri.js'
 import { folderTitles } from './plural.js'
 import type { CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
 import type { PropertyBinding, ShapeBinding } from './shape.js'
@@ -275,9 +275,12 @@ export function createClient(options: ClientOptions): Client {
         .filter(shape => shape.name === binding.name)
       // The shape IRI names the developer too, so it settles two developers' packages that share a slug. A version
       // not listed yet, because it waits for review, is found by its own address.
-      const context = listed.find(shape => sameVersion(shape.iri, binding.iri))?.context
+      const named = listed.find(shape => sameVersion(shape.iri, binding.iri))?.context
         ?? ownContext(base, binding.iri, binding.name)
         ?? listed[0]?.context
+      // ShapeHub may list the context at its own address (https://shapehub.org/...). The same file is on this
+      // Hypersona, which the app already talks to, so it is read here.
+      const context = named === undefined ? undefined : servedBy(named, base)
       if (context === undefined) {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
@@ -308,8 +311,9 @@ export function createClient(options: ClientOptions): Client {
  * lists reviewed versions only, so a developer testing their own package before review finds it this way.
  */
 function ownContext(base: string, address: string, name: string): string | undefined {
-  // Its files are served at the slash address: notes@1.1.0#Note reads notes/1.1.0/Note.context.jsonld.
-  const iri = slashForm(address)
+  // Its files are served at the slash address: notes@1.1.0#Note reads notes/1.1.0/Note.context.jsonld. A shape named
+  // at ShapeHub's own address (https://shapehub.org/{developer}/...) is the same one, read here on its Hypersona.
+  const iri = registered(slashForm(address))
   const hash = iri.indexOf('#')
   if (hash < 0 || iri.slice(hash + 1) !== name) return undefined
   const version = iri.slice(0, hash)
@@ -866,7 +870,8 @@ export async function homeContainer(lws: Lws, storage: StorageDescription, shape
 /** True when two shape IRIs name the same kind: the same IRI, or versions of one shape that share a major version. */
 function sameKind(one: string, other: string): boolean {
   // Either spelling: todo@1.5.0#Todo or todo/1.5.0#Todo (THU-782).
-  const major = (iri: string) => slashForm(iri).replace(/\/(\d+)\.\d+\.\d+(?=#|$)/, '/$1')
+  // Either address of the package: https://shapehub.org/hypersona/todo or https://hypersona.org/shapehub/todo.
+  const major = (iri: string) => registered(slashForm(iri)).replace(/\/(\d+)\.\d+\.\d+(?=#|$)/, '/$1')
   return one === other || major(one) === major(other)
 }
 

@@ -22,7 +22,8 @@
         "title": { "type": "string" },
         "description": { "type": "string" },
         "icon": { "type": "string", "description": "The name of an icon from the catalog's set, such as tasks." },
-        "files": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 }, "description": "The Turtle files with the package's shapes and enumerations, relative to the manifest. Write shapes as <#Name>." }
+        "files": { "type": "array", "minItems": 1, "items": { "type": "string", "minLength": 1 }, "description": "The Turtle files with the package's shapes and enumerations, relative to the manifest. Write shapes as <#Name>." },
+        "address": { "const": "shapehub", "description": "Names the package at ShapeHub's own address, https://shapehub.org/{developer}/{name} on the hosted service. hypersona init --publish writes it for a new package. Left out, the package keeps the address under its Hypersona, {service}/shapes/{developer}/{name}. Never change it for a package that is published." }
       }
     },
     "dependencies": {

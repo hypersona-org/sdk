@@ -3,7 +3,7 @@
 import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join } from 'node:path'
 import { withoutTrailingSlash, type Manifest, type RangeDependency } from './manifest.js'
-import { atForm, splitVersion } from './shape-iri.js'
+import { atForm, samePackage, splitVersion } from './shape-iri.js'
 import { compare, matcher, parseVersion } from './versions.js'
 
 /** What the resolver reads: the network, and nothing else. */
@@ -180,7 +180,8 @@ function pinnedEntry(lock: Lock | undefined, name: string, dependency: RangeDepe
 /** The address of the newest listed version a range takes. Throws with a sentence to show. */
 function resolveRange(name: string, dependency: RangeDependency, listed: Listing[], base: string): string {
   const iri = withoutTrailingSlash(dependency.package)
-  const listing = listed.find((found) => found.iri === iri)
+  // ShapeHub may list a package at either of its addresses; the manifest keeps the one it names.
+  const listing = listed.find((found) => samePackage(found.iri, iri))
   if (!listing) throw new Error(`"dependencies.${name}": ShapeHub at ${base} lists no package ${iri}.`)
   const version = newest(listing, dependency.version)
   if (!version) {
@@ -193,7 +194,7 @@ function resolveRange(name: string, dependency: RangeDependency, listed: Listing
 function pinnedVersion(entry: LockEntry): string | undefined {
   // Either spelling of the address: notes@1.1.0, or notes/1.1.0 in a lock written before THU-782.
   const split = splitVersion(withoutTrailingSlash(entry.resolved))
-  if (split?.pkg !== withoutTrailingSlash(entry.package)) return undefined
+  if (split === undefined || !samePackage(split.pkg, withoutTrailingSlash(entry.package))) return undefined
   const version = split.version
   const parsed = parseVersion(version)
   const takes = matcher(entry.version)

@@ -38,9 +38,94 @@ export function slashForm(iri: string): string {
   return parts?.separator === '@' && parts.version.length === 3 ? `${parts.pkg}/${parts.version.join('.')}${parts.fragment}` : iri
 }
 
-/** True when two IRIs name the same shape version, in either spelling: `.../notes@1.1.0#Note` and `.../notes/1.1.0#Note`. */
+/**
+ * True when two IRIs name the same shape version, in either spelling and at either address of its package:
+ * `.../notes@1.1.0#Note` and `.../notes/1.1.0#Note`, `https://shapehub.org/hypersona/notes@1.1.0#Note` and
+ * `https://hypersona.org/shapehub/notes@1.1.0#Note`.
+ */
 export function sameVersion(one: string, other: string): boolean {
-  return slashForm(one) === slashForm(other)
+  return registered(slashForm(one)) === registered(slashForm(other))
+}
+
+// A package has two addresses (THU-860). ShapeHub has an address of its own, https://shapehub.org, where every package
+// is {developer}/{package} and Hypersona's own packages have the developer name hypersona. A package is registered
+// under the address it had before: https://hypersona.org/shapehub/{package} for Hypersona's own, and
+// {service}/shapes/{developer}/{package} for a developer's. Both name the same package, and Hypersona reads both.
+
+/** The hosted ShapeHubs and the Hypersona each belongs to. Any other Hypersona serves ShapeHub at `{service}/shapes`. */
+const HUBS: readonly { hub: string, service: string }[] = [
+  { hub: 'https://shapehub.org', service: 'https://app.hypersona.org' },
+  { hub: 'https://staging.shapehub.org', service: 'https://app.staging.hypersona.org' },
+]
+/** Where Hypersona's own packages are registered. */
+const SHIPPED = 'https://hypersona.org/shapehub'
+/** The developer name of Hypersona's own packages on ShapeHub. Nobody else can take it. */
+const HYPERSONA = 'hypersona'
+const SEGMENT = '[a-z0-9][a-z0-9-]{0,62}'
+const AT_HUB = new RegExp(`^/(${SEGMENT})/(${SEGMENT})(?=$|[@/#])`)
+const OWN_UNDER_SHAPES = new RegExp(`^(https?://[^/]+)/shapes/${HYPERSONA}/(${SEGMENT})(?=$|[@/#])`)
+
+/**
+ * ShapeHub's address for a Hypersona: `https://shapehub.org` for `https://app.hypersona.org`, and `{service}/shapes`
+ * for any other, such as a local one. Given a ShapeHub address, the same address.
+ */
+export function shapeHubOf(service: string): string {
+  const known = HUBS.find(each => each.service === service || each.hub === service)
+  return known ? known.hub : `${service}/shapes`
+}
+
+/** The Hypersona a ShapeHub address belongs to, and any other address as it is: the opposite of {@link shapeHubOf}. */
+export function serviceOf(address: string): string {
+  return HUBS.find(each => each.hub === address)?.service ?? address
+}
+
+/**
+ * The address a package is registered under, for a package, a version or a shape named at ShapeHub's own address:
+ * `https://shapehub.org/hypersona/notes@1.1.0#Note` gives `https://hypersona.org/shapehub/notes@1.1.0#Note`, and
+ * `https://shapehub.org/sam/recipes` gives `https://app.hypersona.org/shapes/sam/recipes`. Any other IRI is returned
+ * as it is. Use it to compare, never to rewrite what a document or a package says.
+ */
+export function registered(iri: string): string {
+  for (const { hub, service } of HUBS) {
+    if (!iri.startsWith(`${hub}/`)) continue
+    const rest = iri.slice(hub.length)
+    const match = AT_HUB.exec(rest)
+    if (!match) return iri
+    const tail = rest.slice(match[0].length)
+    return match[1] === HYPERSONA ? `${SHIPPED}/${match[2]}${tail}` : `${service}/shapes/${match[1]}/${match[2]}${tail}`
+  }
+  // On a Hypersona with no ShapeHub address of its own, its own packages are also at {service}/shapes/hypersona/.
+  const own = OWN_UNDER_SHAPES.exec(iri)
+  return own ? `${SHIPPED}/${own[2]}${iri.slice(own[0].length)}` : iri
+}
+
+/**
+ * The address of a package, a version or a shape on ShapeHub, for one named by the address it is registered under on
+ * `service`: `https://hypersona.org/shapehub/notes@1.1.0#Note` gives `https://shapehub.org/hypersona/notes@1.1.0#Note`.
+ * Any other IRI is returned as it is.
+ */
+export function atShapeHub(iri: string, service = 'https://app.hypersona.org'): string {
+  const hub = shapeHubOf(serviceOf(service))
+  const known = registered(iri)
+  const shipped = new RegExp(`^/(${SEGMENT})(?=$|[@/#])`).exec(known.startsWith(`${SHIPPED}/`) ? known.slice(SHIPPED.length) : '')
+  if (shipped) return `${hub}/${HYPERSONA}/${known.slice(SHIPPED.length + 1)}`
+  const developers = `${serviceOf(service)}/shapes`
+  return known.startsWith(`${developers}/`) && AT_HUB.test(known.slice(developers.length)) ? `${hub}${known.slice(developers.length)}` : iri
+}
+
+/**
+ * Where `service` serves a file of a version, such as its context, for a file named at either address of its package:
+ * `https://shapehub.org/hypersona/notes/1.0.0/Memory.context.jsonld` gives `{service}/shapes/notes/1.0.0/Memory.context.jsonld`,
+ * the same file. An app reads the files of shapes from the Hypersona it talks to, so one origin serves all it fetches.
+ */
+export function servedBy(address: string, service: string): string {
+  const known = registered(address)
+  return known.startsWith(`${SHIPPED}/`) ? `${service}/shapes/${known.slice(SHIPPED.length + 1)}` : known
+}
+
+/** True when two addresses name the same package, at either address of it. */
+export function samePackage(one: string, other: string): boolean {
+  return registered(one) === registered(other)
 }
 
 /** The package address of a version address in either spelling, and its version: `.../notes@1.1.0` gives `.../notes`, `1.1.0`. */
@@ -68,7 +153,7 @@ export function compatibleWith(one: string, other: string): boolean {
   const a = named(one)
   const b = named(other)
   if (!a || !b) return sameVersion(one, other)
-  if (a.pkg !== b.pkg || a.fragment !== b.fragment) return false
+  if (!samePackage(a.pkg, b.pkg) || a.fragment !== b.fragment) return false
   const compared = a.version.length === 3 && b.version.length === 3 ? 1 : Math.min(a.version.length, b.version.length)
   return a.version.slice(0, compared).every((part, index) => b.version[index] === part)
 }

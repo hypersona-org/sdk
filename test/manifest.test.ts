@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import { describe, expect, it } from 'vitest'
-import { parseManifest, resolveKind } from '../src/manifest.js'
+import { packageAddress, parseManifest, resolveKind } from '../src/manifest.js'
 
 // The JSON Schema the website serves for editors, at its $id. The CLI reads the manifest with parseManifest; the two
 // must agree on what a manifest is, so each example goes through both.
@@ -64,5 +64,18 @@ describe('hypersona.json', () => {
     ['a dependency named like the published package', { ...RECALL, dependencies: { board: 'https://hypersona.org/shapehub/todo/1.4.0' } }],
   ])('refuses %s, which the schema cannot see', (_, manifest) => {
     expect(accepted(manifest).parsed).toBe(false)
+  })
+
+  it('names a package at ShapeHub\'s own address when the manifest says so, and under its Hypersona otherwise (THU-860)', () => {
+    const pkg = { name: 'pantry', version: '0.1.0' }
+    expect(packageAddress('https://app.hypersona.org', 'noor', pkg).address).toBe('https://app.hypersona.org/shapes/noor/pantry/0.1.0')
+    expect(packageAddress('https://app.hypersona.org', 'noor', { ...pkg, address: 'shapehub' })).toEqual({ home: 'https://shapehub.org/noor/pantry', address: 'https://shapehub.org/noor/pantry/0.1.0' })
+    expect(packageAddress('https://app.staging.hypersona.org', 'noor', { ...pkg, address: 'shapehub' }).home).toBe('https://staging.shapehub.org/noor/pantry')
+    // A Hypersona with no ShapeHub address of its own, such as a local one, serves ShapeHub at {service}/shapes.
+    expect(packageAddress('http://localhost:8080', 'noor', { ...pkg, address: 'shapehub' }).home).toBe('http://localhost:8080/shapes/noor/pantry')
+    const manifest = { manifestVersion: 1, publish: { ...pkg, files: ['shapes/pantry.ttl'], address: 'shapehub' }, generate: { kinds: { Item: 'pantry/Item' } } }
+    expect(accepted(manifest)).toEqual({ parsed: true, valid: true })
+    expect(resolveKind('pantry/Item', parseManifest(JSON.stringify(manifest)), 'https://app.hypersona.org', 'noor')).toBe('https://shapehub.org/noor/pantry/0.1.0#Item')
+    expect(accepted({ ...manifest, publish: { ...manifest.publish, address: 'service' } })).toEqual({ parsed: false, valid: false })
   })
 })

@@ -46,7 +46,7 @@ Do this first, before you design any data model. The shape is the contract your 
    {
      "$schema": "https://hypersona.org/schemas/hypersona.json/v1.json",
      "manifestVersion": 1,
-     "dependencies": { "{slug}": "https://hypersona.org/shapehub/{slug}/{version}" },
+     "dependencies": { "{slug}": "https://shapehub.org/hypersona/{slug}/{version}" },
      "generate": { "kinds": { "{Name}": "{slug}/{Name}" } }
    }
    ```
@@ -65,14 +65,14 @@ Propose a new package only when no listed shape describes the thing at all, not 
 **Worked example.** The person asks: "Build me a to-do app that keeps my to-dos in Hypersona."
 
 - `GET {base}/shapes` lists package `todo` in versions 1.0.0, 1.1.0, 1.2.0, 1.3.0 and 1.4.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do. 1.3.0 adds a `Status` shape for lists with statuses of their own; a plain to-do app does not need it. 1.4.0 adds optional `tags` (strings) to a to-do.
-- The pick is `todo` 1.2.0, shape IRI `https://hypersona.org/shapehub/todo@1.2.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional `due`, `starred`, `description` and `stepOf` a to-do list shows.
+- The pick is `todo` 1.2.0, shape IRI `https://shapehub.org/hypersona/todo@1.2.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional `due`, `starred`, `description` and `stepOf` a to-do list shows.
 - Name it in `hypersona.json` and pull:
 
   ```json
   {
     "$schema": "https://hypersona.org/schemas/hypersona.json/v1.json",
     "manifestVersion": 1,
-    "dependencies": { "todo": "https://hypersona.org/shapehub/todo@1.2.0" },
+    "dependencies": { "todo": "https://shapehub.org/hypersona/todo@1.2.0" },
     "generate": { "kinds": { "Todo": "todo/Todo" } }
   }
   ```
@@ -81,7 +81,7 @@ Propose a new package only when no listed shape describes the thing at all, not 
   npx hypersona pull
   ```
 
-- `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://hypersona.org/shapehub/todo@1.2.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
+- `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://shapehub.org/hypersona/todo@1.2.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
 - Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona-org/sdk/todo` is a ready binding for `todo` 1.0.0, which is the same kind; use it when the app needs none of the 1.2.0 fields.
 
 ## 2. Install
@@ -145,7 +145,7 @@ const session = new OAuthSession({
   redirectUri: `${location.origin}/`,
   store: localStorage,                           // the person comes back to a new page; stays connected after a restart
   access: {
-    datatypes: ['https://hypersona.org/shapehub/todo@1.2.0#Todo'],   // the shape you picked in step 1
+    datatypes: ['https://shapehub.org/hypersona/todo@1.2.0#Todo'],   // the shape you picked in step 1
     actions: ['read', 'create', 'modify', 'delete'],
     purpose: 'Keep your to-dos in your persona',
   },
@@ -273,7 +273,7 @@ When the person needs data that no shape covers, an agent can publish a new kind
 For a package with descriptions, named examples and skills, written in the app's `hypersona.json` and tried as a draft before release, follow the shape skill instead: `skills/hypersona-shapes/SKILL.md` in this package. The steps below publish a small kind over MCP.
 
 1. The person needs a developer name. Without one, `check_package` answers with a link to the developer area; give it to them and wait.
-2. Draft the package. The package IRI is `{base}/shapes/{developer}/{slug}` and every shape IRI is `{base}/shapes/{developer}/{slug}/{version}#{Name}`.
+2. Draft the package. The package IRI is the person's own ShapeHub address for it, which ends in `/{developer}/{slug}` with their developer name: `https://shapehub.org/{developer}/{slug}` on the hosted service. Every shape IRI is that address followed by `/{version}#{Name}`. The older address `{base}/shapes/{developer}/{slug}` names the same package and is accepted too. When the package names another address, `check_package` answers with the one to use.
 3. Call `check_package` with the Turtle until `ok` is true. Fix each error it names; hints are advice.
 4. Call `publish_package` with the same Turtle. The answer has `status` `approval_needed` and an `approvalUrl`. Give the person the link. They approve every publish.
 5. After they approved, call `publish_package` again with the same Turtle: `status` is `published`. Then `create_resource` with the new shape IRI. If the tool asks for access, show the person that link too.

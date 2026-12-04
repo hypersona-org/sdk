@@ -85,7 +85,7 @@ npx hypersona add calendar      # adds it at ^ its newest version, pins it in hy
 Updated hypersona.json
 Wrote hypersona.lock.json
 Wrote src/kinds/Event.ts from https://app.hypersona.org/shapes/calendar/1.0.0
-Added calendar: https://hypersona.org/shapehub/calendar ^1.0.0, now https://hypersona.org/shapehub/calendar@1.0.0
+Added calendar: https://shapehub.org/hypersona/calendar ^1.0.0, now https://shapehub.org/hypersona/calendar@1.0.0
   Event: calendar/Event
 ```
 

@@ -1,7 +1,7 @@
 // The app manifest, hypersona.json, and the shape package it describes. A package's shape files use relative IRIs
 // (<#Task>, <vocab#status>); the CLI resolves them against the version's address on the Hypersona it publishes to and
 // writes the hsd:Package node from the manifest, so the same files publish to staging and production.
-import { slashForm } from './shape-iri.js'
+import { shapeHubOf, slashForm } from './shape-iri.js'
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad } from 'n3'
 import { matcher } from './versions.js'
@@ -43,6 +43,13 @@ export interface PackageSpec {
   icon?: string
   /** The Turtle files that hold the package's shapes and enumerations, relative to the manifest. */
   files: string[]
+  /**
+   * Where the package's IRIs are: `shapehub` names it at ShapeHub's own address, `https://shapehub.org/{developer}/{name}`
+   * on the hosted service, which `hypersona init --publish` writes for a new package. Left out, the package keeps the
+   * address under its Hypersona, `{service}/shapes/{developer}/{name}`. A package keeps the one it was first
+   * published with: changing it would change the IRIs its files write relative to it.
+   */
+  address?: 'shapehub'
 }
 
 /** A dependency: the address of one version, or a package's address without a version and a range, such as ^1.4.0. */
@@ -121,7 +128,8 @@ function checkPublish(pkg: unknown): void {
   if (!Array.isArray(files) || files.length === 0 || !files.every((f) => typeof f === 'string' && f !== '')) {
     throw new Error('"publish.files" needs the Turtle files of the package, such as ["shape/board.ttl"]')
   }
-  unknownKeys(pkg, ['name', 'version', 'title', 'description', 'icon', 'files'], '"publish"')
+  if (pkg['address'] !== undefined && pkg['address'] !== 'shapehub') throw new Error('"publish.address" is "shapehub", or left out')
+  unknownKeys(pkg, ['name', 'version', 'title', 'description', 'icon', 'files', 'address'], '"publish"')
 }
 
 function checkDependencies(deps: unknown, publishName: string | undefined): void {
@@ -201,8 +209,9 @@ export function withoutTrailingSlash(address: string): string {
 }
 
 /** Where a version of a developer's package lives, and its package IRI. */
-export function packageAddress(service: string, developer: string, pkg: Pick<PackageSpec, 'name' | 'version'>): { home: string, address: string } {
-  const home = `${service}/shapes/${developer}/${pkg.name}`
+export function packageAddress(service: string, developer: string, pkg: Pick<PackageSpec, 'name' | 'version' | 'address'>): { home: string, address: string } {
+  const hub = pkg.address === 'shapehub' ? shapeHubOf(service) : `${service}/shapes`
+  const home = `${hub}/${developer}/${pkg.name}`
   return { home, address: `${home}/${pkg.version}` }
 }
 
