@@ -209,6 +209,13 @@ describe('typegen refuses what it cannot map', () => {
       expect((error as UnsupportedShapeError).code).toBe(feature.code)
     }
   })
+
+  it('a nested node whose context term maps to no class', () => {
+    const fixtureInput = input()
+    supportedFeatures.find(feature => feature.feature === 'nested node')!.mutate!(fixtureInput)
+    delete fixtureInput.context['@context'].Step['@id']
+    expect(() => generateShapeModule(fixtureInput)).toThrow(/the context term for the nested node Step maps to no class IRI/)
+  })
 })
 
 describe('typegen carries SHACL property hints', () => {

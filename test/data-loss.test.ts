@@ -465,3 +465,119 @@ describe('file kinds follow the major, as document kinds do (SDK-5, THU-803)', (
     await expect((await fileCollection(client, v2, { container: 'Docs' })).read(made.resource)).rejects.toMatchObject({ code: 'not-this-shape' })
   })
 })
+
+describe('a binding that names the nested shape writes each nested node typed, with short names', () => {
+  const typedShape: ShapeBinding<Suggestion> = {
+    ...suggestionShape,
+    properties: { ...suggestionShape.properties, reply: { ...suggestionShape.properties.reply!, node: { name: 'Reply', targetClass: `${DOCS}Reply` } } },
+  }
+  let typed: Collection<Suggestion>
+  let untyped: Collection<Suggestion>
+  const page = `${BASE}/p/${PERSONA}/r/page`
+  const without = (triples: Triple[]) => triples.filter(t => t.predicate !== RDF_TYPE || t.object.value !== `${DOCS}Reply`)
+  /** The statements with blank nodes named by what they say, so two writes of the same data compare equal. */
+  const comparable = (triples: Triple[]) => {
+    const label = (term: Triple['subject']) => term.kind === 'blank'
+      ? `_:${JSON.stringify(triples.filter(t => t.subject.kind === 'blank' && t.subject.value === term.value && t.predicate !== RDF_TYPE).map(t => [t.predicate, t.object.value]).sort())}`
+      : term.value
+    return triples.map(t => [label(t.subject), t.predicate, t.object.kind === 'blank' ? label(t.object) : t.object.value].join(' ')).sort()
+  }
+
+  beforeEach(async () => {
+    typed = await client.shape(typedShape, { container: 'Suggestions' })
+    untyped = await client.shape(suggestionShape, { container: 'Suggestions' })
+  })
+
+  it('writes the same statements as an untyped write, plus each node\'s class, in compact JSON-LD', async () => {
+    const data = { about: page, after: 'in February', reply: [{ text: 'First', author: 'Noor' }, { text: 'Second' }] }
+    const one = await typed.create(data)
+    const other = await untyped.create(data)
+
+    const body = JSON.parse(one.raw.text) as { reply: unknown[] }
+    expect(body.reply).toEqual([{ '@type': 'Reply', text: 'First', author: 'Noor' }, { '@type': 'Reply', text: 'Second' }])
+    const triples = await stored(one.resource)
+    expect(triples.filter(t => t.predicate === RDF_TYPE && t.object.value === `${DOCS}Reply`)).toHaveLength(2)
+    expect(comparable(without(triples)).map(line => line.replace(one.resource, 'R')))
+      .toEqual(comparable(await stored(other.resource)).map(line => line.replace(other.resource, 'R')))
+    expect((await typed.read(one.resource)).data.reply).toEqual(data.reply)
+  })
+
+  it('keeps a node\'s id, other types and facts, and writes its own class once', async () => {
+    const created = await typed.create({ about: page, reply: [{ text: 'First' }] })
+    fake.update(created.resource, JSON.stringify({
+      ...JSON.parse(created.raw.text) as Record<string, unknown>,
+      reply: [
+        { '@id': '#reply-1', '@type': [`${DOCS}Reply`, `${EX}Pinned`], [`${SCHEMA_ORG}text`]: 'Agreed', [`${SCHEMA_ORG}upvoteCount`]: 3 },
+        { [`${SCHEMA_ORG}text`]: 'Plain', [`${EX}mood`]: 'calm' },
+      ],
+    }))
+    const read = await typed.read(created.resource)
+    const updated = await typed.update(read, { ...read.data, after: 'in March' })
+
+    const written = JSON.parse(updated.raw.text) as { reply: Record<string, unknown>[] }
+    expect(written.reply[0]).toMatchObject({ '@id': '#reply-1', '@type': ['Reply', `${EX}Pinned`], text: 'Agreed' })
+    const triples = await stored(created.resource)
+    expect(about(triples, `${created.resource}#reply-1`)).toEqual(expect.arrayContaining([
+      [RDF_TYPE, `${DOCS}Reply`], [RDF_TYPE, `${EX}Pinned`], [`${SCHEMA_ORG}text`, 'Agreed'], [`${SCHEMA_ORG}upvoteCount`, '3'],
+    ]))
+    expect(triples.some(t => t.predicate === `${EX}mood` && t.object.value === 'calm')).toBe(true)
+  })
+
+  it('types a node an older SDK wrote untyped on the next update, keeping what it says', async () => {
+    const created = await untyped.create({ about: page, reply: [{ text: 'Old' }] })
+    fake.update(created.resource, JSON.stringify({
+      ...JSON.parse(created.raw.text) as Record<string, unknown>,
+      reply: [{ [`${SCHEMA_ORG}text`]: [{ '@value': 'Old' }], [`${EX}mood`]: 'calm' }],
+    }))
+    const read = await typed.read(created.resource)
+    await typed.update(read, { ...read.data, after: 'later' })
+
+    const triples = await stored(created.resource)
+    const old = triples.find(t => t.predicate === `${SCHEMA_ORG}text` && t.object.value === 'Old')!.subject
+    expect(about(triples, old.value)).toEqual(expect.arrayContaining([[RDF_TYPE, `${DOCS}Reply`], [`${EX}mood`, 'calm']]))
+  })
+
+  it('never gives a replacement among several the id of the node it replaced', async () => {
+    const created = await typed.create({ about: page, reply: [{ text: 'First' }] })
+    fake.update(created.resource, JSON.stringify({
+      ...JSON.parse(created.raw.text) as Record<string, unknown>,
+      reply: [{ '@id': '#reply-1', '@type': 'Reply', text: 'Agreed', author: 'Noor' }, { '@type': 'Reply', text: 'Plain' }],
+    }))
+    const read = await typed.read(created.resource)
+    await typed.update(read, { ...read.data, reply: [{ text: 'Plain' }, { text: 'Disagree', author: 'Carol' }] })
+
+    const triples = await stored(created.resource)
+    expect(about(triples, `${created.resource}#reply-1`)).toEqual([])
+    expect(triples.find(t => t.predicate === `${DOCS}author` && t.object.value === 'Carol')!.subject.kind).toBe('blank')
+  })
+
+  it('writes a node nested in a nested node the same way: typed and short when its binding names it, else full IRIs', async () => {
+    const by = { iri: `${EX}by`, kind: 'node' as const, required: false, properties: { name: { iri: `${SCHEMA_ORG}name`, kind: 'string' as const, required: true } } }
+    const withBy = (shape: ShapeBinding<Suggestion>, node?: { name: string, targetClass: string }): ShapeBinding<Suggestion> => ({
+      ...shape,
+      properties: { ...shape.properties, reply: { ...shape.properties.reply!, properties: { ...shape.properties.reply!.properties, by: node ? { ...by, node } : by } } },
+    })
+    const data = { about: page, reply: [{ text: 'First', by: { name: 'Noor' } }] } as unknown as Suggestion
+    const short = await (await client.shape(withBy(typedShape, { name: 'Person', targetClass: `${EX}Person` }), { container: 'Suggestions' })).create(data)
+    const full = await (await client.shape(withBy(suggestionShape), { container: 'Suggestions' })).create(data)
+
+    expect((JSON.parse(short.raw.text) as { reply: unknown[] }).reply).toEqual([{ '@type': 'Reply', text: 'First', by: { '@type': 'Person', name: 'Noor' } }])
+    expect((JSON.parse(full.raw.text) as { reply: unknown[] }).reply).toEqual([{
+      [`${SCHEMA_ORG}text`]: [{ '@value': 'First' }],
+      [`${EX}by`]: [{ [`${SCHEMA_ORG}name`]: [{ '@value': 'Noor' }] }],
+    }])
+  })
+
+  it('keeps the same through sync', async () => {
+    const created = await typed.create({ about: page, reply: [{ text: 'First' }] })
+    const sync = openSync(client, typedShape, { ...settings(), container: 'Suggestions' })
+    synced.push(sync as Synced<unknown>)
+    await sync.ready
+    const [row] = [...sync.rows.values()]
+    sync.update(row!.key, { reply: [...row!.data.reply!, { text: 'Second' }] })
+    await sync.flush()
+    expect(sync.status(row!.key)).toBe('synced')
+    const triples = await stored(sync.currentKey(row!.key) === row!.key ? created.resource : sync.currentKey(row!.key))
+    expect(triples.filter(t => t.predicate === RDF_TYPE && t.object.value === `${DOCS}Reply`)).toHaveLength(2)
+  })
+})

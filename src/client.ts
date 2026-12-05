@@ -569,22 +569,43 @@ function nodeOf(property: PropertyBinding, item: unknown, kept: NestedRest | und
   const fields = item as Record<string, unknown>
   const out: Record<string, unknown> = {}
   if (kept?.id !== undefined) out['@id'] = kept.id
+  // A binding that names the nested shape writes the node as the top-level one is written: typed with the shape's term,
+  // so the context's short names for it apply, and with plain values. One generated before writes full IRIs, untyped.
+  const typed = property.node
+  if (typed !== undefined) out['@type'] = typeOf(typed.name, kept)
   for (const [iri, values] of Object.entries(kept?.rest ?? {})) {
-    if (iri !== NESTED) out[iri] = values
+    if (iri !== NESTED && (typed === undefined || iri !== '@type')) out[iri] = values
   }
   const inner = nestedOf(kept?.rest)
   for (const [name, nested] of Object.entries(property.properties ?? {})) {
     const field = fields[name]
     if (field === undefined) continue
-    if (nested.kind === 'node') {
-      const nodes = nodesOf(nested, field, inner.filter(entry => entry.property === name))
-      out[nested.iri] = Array.isArray(nodes) ? nodes : [nodes]
-      continue
-    }
-    const values = nested.many && Array.isArray(field) ? field : [field]
-    out[nested.iri] = values.map(entry => expanded(nested, entry))
+    const [key, value] = typed === undefined ? untypedEntry(name, nested, field, inner) : typedEntry(name, nested, field, inner)
+    out[key] = value
   }
   return out
+}
+
+/** The `@type` of a typed nested node: the shape's term, then any other type the stored node had. */
+function typeOf(name: string, kept: NestedRest | undefined): unknown {
+  const keptTypes = (kept?.rest?.['@type'] ?? []) as unknown[]
+  return keptTypes.length === 0 ? name : [name, ...keptTypes]
+}
+
+/** A field of a typed nested node: its short name and its plain value, which the context coerces. */
+function typedEntry(name: string, nested: PropertyBinding, field: unknown, inner: readonly NestedRest[]): [string, unknown] {
+  if (nested.kind !== 'node') return [name, field]
+  return [name, nodesOf(nested, field, inner.filter(entry => entry.property === name))]
+}
+
+/** A field of an untyped nested node: its full IRI and expanded values, as SDK 0.5.1 writes it. */
+function untypedEntry(name: string, nested: PropertyBinding, field: unknown, inner: readonly NestedRest[]): [string, unknown] {
+  if (nested.kind === 'node') {
+    const nodes = nodesOf(nested, field, inner.filter(entry => entry.property === name))
+    return [nested.iri, Array.isArray(nodes) ? nodes : [nodes]]
+  }
+  const values = nested.many && Array.isArray(field) ? field : [field]
+  return [nested.iri, values.map(entry => expanded(nested, entry))]
 }
 
 /**
@@ -706,7 +727,8 @@ function restOf<T>(triples: Triple[], node: Term, binding: ShapeBinding<T>, reso
   const nestedRest = (object: Term, name: string, property: PropertyBinding, seen: Set<string>): NestedRest | undefined => {
     if (property.kind !== 'node' || object.kind === 'literal' || seen.has(keyOf(object))) return undefined
     const inner = property.properties ?? {}
-    const rest = described(object, inner, new Set([...seen, keyOf(object)]), undefined)
+    // The nested shape's own class is what a typed binding writes again; it is not kept, as the top-level class is not.
+    const rest = described(object, inner, new Set([...seen, keyOf(object)]), property.node?.targetClass)
     const entry: NestedRest = { property: name, seen: fingerprint(inner, readNode(triples, object, inner, resource)), rest }
     if (object.kind === 'iri') entry.id = object.value
     return entry.id !== undefined || Object.keys(rest).length > 0 ? entry : undefined

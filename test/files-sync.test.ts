@@ -60,7 +60,7 @@ const suggestionShape: ShapeBinding<Suggestion> = {
       text: { iri: 'https://schema.org/text', kind: 'string', required: true },
       author: { iri: `${DOCS}author`, kind: 'string', required: false },
       dateCreated: { iri: 'https://schema.org/dateCreated', kind: 'dateTime', required: false },
-    } },
+    }, node: { name: 'Reply', targetClass: `${DOCS}Reply` } },
   },
 }
 
@@ -472,7 +472,7 @@ describe('a kind found anywhere, with links and nested nodes (fixture server)', 
     expect(() => synced.insert({ about: 'x' })).toThrow(/no home/)
   })
 
-  it('adds a reply as a nested node with no type, and the link stays a link', async () => {
+  it('adds a reply as a nested node typed with its shape\'s term and short names, and the link stays a link', async () => {
     const resource = await leftByAnAgent(`${BASE}/p/${PERSONA}/r/page`)
     const synced = suggestions()
     await synced.ready
@@ -486,11 +486,15 @@ describe('a kind found anywhere, with links and nested nodes (fixture server)', 
     expect(written['@type']).toBe('Suggestion')
     expect(written.about).toBe(`${BASE}/p/${PERSONA}/r/page`)
     expect(written.reply).toEqual([
-      { 'https://schema.org/text': [{ '@value': 'First' }], [`${DOCS}author`]: [{ '@value': 'Agent' }] },
-      { 'https://schema.org/text': [{ '@value': 'Second' }], 'https://schema.org/dateCreated': [{ '@value': '2026-11-19T10:00:00Z', '@type': 'http://www.w3.org/2001/XMLSchema#dateTime' }] },
+      { '@type': 'Reply', text: 'First', author: 'Agent' },
+      { '@type': 'Reply', text: 'Second', dateCreated: '2026-11-19T10:00:00Z' },
     ])
+    // The context's Reply terms apply inside each reply, so the values read back as they were written.
     await synced.refresh()
-    expect(synced.rows.get(synced.currentKey(row!.key))?.data.reply).toHaveLength(2)
+    expect(synced.rows.get(synced.currentKey(row!.key))?.data.reply).toEqual([
+      { text: 'First', author: 'Agent' },
+      { text: 'Second', dateCreated: '2026-11-19T10:00:00Z' },
+    ])
   })
 })
 

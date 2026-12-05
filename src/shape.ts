@@ -21,6 +21,12 @@ export interface PropertyBinding {
   readonly many?: true
   /** Nested nodes only: the nested node's properties. */
   readonly properties?: Readonly<Record<string, PropertyBinding>>
+  /**
+   * Nested nodes only: the nested shape's term in the context (`WorkoutSet`) and its class. A binding generated with it
+   * writes each nested node with that `@type`, so the context's short names apply inside it and the node is typed in
+   * the data. A binding generated before has none, and its nested nodes are written untyped, with full IRIs.
+   */
+  readonly node?: { readonly name: string, readonly targetClass: string }
 }
 
 /**

@@ -38,11 +38,11 @@ export function generateShapeModule(input: TypegenInput): string {
   const name = typeof schema.title === 'string' ? schema.title : unsupported('no-title', '$', 'the schema has no title naming the shape')
   refuseKeywords(schema, '$', ROOT_KEYWORDS)
   const defs = schema.$defs === undefined ? {} : object(schema.$defs, '$defs', 'definitions')
-  const { terms, targetClass, nested } = contextTerms(input.context, name, nestedTitles(defs))
+  const { terms, targetClass, nested, nestedClasses } = contextTerms(input.context, name, nestedTitles(defs))
   const enums: string[] = []
   const interfaces: string[] = []
   const concepts = input.concepts === undefined ? undefined : readConceptScheme(input.concepts)
-  const shape: Shape = { name, defs, nested, enums, interfaces, concepts, done: new Set([name]) }
+  const shape: Shape = { name, defs, nested, nestedClasses, enums, interfaces, concepts, done: new Set([name]) }
   const { members, bindings } = shapeFields(shape, name, schema, terms, '    ')
 
   const constName = `${lowerFirst(name)}Shape`
@@ -78,6 +78,8 @@ interface Shape {
   defs: Json
   /** The context terms of each nested node shape, by its name. */
   nested: Record<string, Json>
+  /** The class of each nested node shape, by its name, from its term's `@id`. */
+  nestedClasses: Record<string, string>
   enums: string[]
   interfaces: string[]
   concepts?: ConceptScheme
@@ -119,6 +121,7 @@ function bindingOf(iri: string, described: Described, required: boolean, sensiti
     ...(described.values ? { values: described.values } : {}),
     ...(described.many ? { many: true } : {}),
     ...(described.properties ? { properties: described.properties } : {}),
+    ...(described.node ? { node: described.node } : {}),
   }
 }
 
@@ -161,6 +164,7 @@ interface Described {
   doc?: FieldDoc
   many?: true
   properties?: Record<string, PropertyBinding>
+  node?: { name: string, targetClass: string }
 }
 
 function describe(shape: Shape, schema: Json, term: unknown, path: string): Described {
@@ -219,7 +223,8 @@ function node(shape: Shape, schema: Json, path: string): Described {
     shape.done.add(name)
     shape.interfaces.push(`export interface ${name} {`, ...fields.members, '}', '')
   }
-  return { kind: 'node', tsType: name, properties: fields.properties }
+  const targetClass = shape.nestedClasses[name] ?? unsupported('context', path, `the context term for the nested node ${name} maps to no class IRI`)
+  return { kind: 'node', tsType: name, properties: fields.properties, node: { name, targetClass } }
 }
 
 /** The bounds ShapeHub emits for `xsd:integer`, a 64-bit whole number. As JavaScript numbers both round to 2^63. */
@@ -306,7 +311,7 @@ function nestedTitles(defs: Json): Set<string> {
   return new Set(Object.values(defs).flatMap(definition => isJson(definition) && definition.type === 'object' && typeof definition.title === 'string' ? [definition.title] : []))
 }
 
-function contextTerms(context: unknown, shape: string, nodes: Set<string>): { terms: Json, targetClass: string, nested: Record<string, Json> } {
+function contextTerms(context: unknown, shape: string, nodes: Set<string>): { terms: Json, targetClass: string, nested: Record<string, Json>, nestedClasses: Record<string, string> } {
   const outer = object(object(context, '@context', 'context')['@context'] ?? unsupported('context', '@context', 'the document has no @context'), '@context', 'context')
   const roots = Object.keys(outer)
   // ShapeHub defines one term per shape: this one, and each node shape a property nests.
@@ -317,8 +322,13 @@ function contextTerms(context: unknown, shape: string, nodes: Set<string>): { te
   const scoped = (name: string) => object(termOf(name)['@context'] ?? unsupported('context', name, 'the shape term has no nested context'), name, 'nested context')
   const term = termOf(shape)
   const targetClass = typeof term['@id'] === 'string' ? term['@id'] : unsupported('context', shape, 'the shape term maps to no class IRI')
-  const nested = Object.fromEntries(roots.filter(root => root !== shape).map(root => [root, scoped(root)]))
-  return { terms: scoped(shape), targetClass, nested }
+  const others = roots.filter(root => root !== shape)
+  const nested = Object.fromEntries(others.map(root => [root, scoped(root)]))
+  const nestedClasses = Object.fromEntries(others.flatMap((root) => {
+    const id = termOf(root)['@id']
+    return typeof id === 'string' ? [[root, id]] : []
+  }))
+  return { terms: scoped(shape), targetClass, nested, nestedClasses }
 }
 
 function termIri(term: unknown, property: string, path: string): string {
