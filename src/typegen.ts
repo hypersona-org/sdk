@@ -453,7 +453,7 @@ function sortByOrder(shape: string, fields: [string, unknown][]): [string, unkno
     return fields
   }
   return ranked
-    .sort((left, right) => {
+    .toSorted((left, right) => {
       if (left.order !== undefined && right.order !== undefined && left.order !== right.order) {
         return left.order - right.order
       }
@@ -511,7 +511,8 @@ function docComment(doc: FieldDoc | undefined): string {
     blocks.push(doc.description.split('\n'))
   }
   const lines = blocks.flatMap((block, index) => index === 0 ? block : ['', ...block])
-  return `  /**\n${lines.map(line => line.length === 0 ? '   *' : `   * ${line.replaceAll('*/', '*\\/')}`).join('\n')}\n   */\n`
+  const body = lines.map(line => line.length === 0 ? '   *' : '   * ' + line.replaceAll('*/', String.raw`*\/`))
+  return `  /**\n${body.join('\n')}\n   */\n`
 }
 
 function quoted(module: string): string {

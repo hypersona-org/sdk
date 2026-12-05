@@ -996,7 +996,7 @@ describe('request hardening (fake OP)', () => {
     }
     const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: spy })
     await s.complete(op.authorize((await s.start()).href))
-    expect(inits.length).toBe(3)
+    expect(inits).toHaveLength(3)
     for (const init of inits) {
       expect(init.redirect).toBe('error')
       expect(init.credentials).toBe('omit')
