@@ -53,7 +53,7 @@ function service(versions: Version[] = TODO, base = BASE, iri: (v: Version) => s
         return new Response(`<${base}/shapes/acme/pantry/0.1.0#Item> a <https://hypersona.org/sdk/domain#Shape> .\n<${base}/shapes/acme/pantry/0.1.0#Shelf> a <https://hypersona.org/sdk/domain#Shape> .`)
       }
       return new Response(null, { status: 404 })
-    }) as typeof fetch,
+    }),
     env: { HYPERSONA_BASE_URL: base },
     out: (line) => out.push(line),
     err: (line) => err.push(line),

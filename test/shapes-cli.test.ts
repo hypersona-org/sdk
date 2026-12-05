@@ -25,7 +25,7 @@ function io(answer: (call: Call) => Response, env: Record<string, string | undef
         throw new TypeError('fetch failed')
       }
       return response
-    }) as typeof fetch,
+    }),
     env,
     out: line => out.push(line),
     err: line => err.push(line),

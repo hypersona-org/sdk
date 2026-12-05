@@ -939,7 +939,7 @@ const listen = (handler: Parameters<typeof createServer>[1]): Promise<{ server: 
 
 const hangs: typeof fetch = (_input, init) =>
   new Promise((_resolve, reject) => {
-    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason))
+    init?.signal?.addEventListener('abort', () => reject(init.signal?.reason as Error))
   })
 
 describe('redirects (real local servers)', () => {

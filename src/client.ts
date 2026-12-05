@@ -484,7 +484,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
    */
   const written = async (resource: string, text: string, before: Rest | undefined): Promise<Rest | undefined> => {
     try {
-      return (await parse(resource, { text, mediaType: JSON_LD, etag: '' } as Fetched)).rest
+      return (await parse(resource, { text, mediaType: JSON_LD, etag: '' })).rest
     }
     catch {
       return before
@@ -588,7 +588,7 @@ function nodeOf(property: PropertyBinding, item: unknown, kept: NestedRest | und
 
 /** The `@type` of a typed nested node: the shape's term, then any other type the stored node had. */
 function typeOf(name: string, kept: NestedRest | undefined): unknown {
-  const keptTypes = (kept?.rest?.['@type'] ?? []) as unknown[]
+  const keptTypes = (kept?.rest?.['@type'] ?? [])
   return keptTypes.length === 0 ? name : [name, ...keptTypes]
 }
 

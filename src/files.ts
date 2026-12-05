@@ -17,6 +17,7 @@ import { ShapeMismatchError } from './shape.js'
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 const XSD = 'http://www.w3.org/2001/XMLSchema#'
 const TURTLE = 'text/turtle'
+// eslint-disable-next-line @typescript-eslint/unbound-method -- N3's DataFactory functions do not use this
 const { namedNode, literal, quad } = DataFactory
 
 /** A kind of file, with the properties its metadata may say about it. */
@@ -85,7 +86,7 @@ interface Place {
 function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<FileData<D>> {
   const { lws } = client
   const adopted = adopting(lws, kind.iri, place.container, place.adopt)
-  const details = Object.entries(kind.details ?? {}) as [string, PropertyBinding][]
+  const details = Object.entries<PropertyBinding>(kind.details ?? {})
   for (const [name, property] of details) {
     if (property.kind === 'node' || property.kind === 'enum') throw new RangeError(`${kind.name} detail ${name} is a ${property.kind}, which metadata does not carry here`)
   }

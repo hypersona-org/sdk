@@ -556,7 +556,7 @@ function existingManifest(file: string, io: ShapesIo): ReturnType<typeof loadMan
 
 /** The dependencies among `names` pinned to one address, by name: where update finds them before it sets a range. */
 function pinnedAddresses(names: string[], dependencies: Record<string, Dependency>): Map<string, string> {
-  return new Map(names.flatMap((name) => (typeof dependencies[name] === 'string' ? [[name, dependencies[name] as string]] : [])))
+  return new Map(names.flatMap((name) => (typeof dependencies[name] === 'string' ? [[name, dependencies[name]]] : [])))
 }
 
 /** Pulls what moved unless --no-pull. False when a binding did not pull. */
@@ -705,7 +705,7 @@ async function save({ file, manifest, text, base, flags }: Saving, bindings: str
   }
   const lockFile = lockFileOf(file)
   let resolution
-  let before: Record<string, string> = {}
+  let before: Record<string, string>
   try {
     const lock = readLock(lockFile)
     before = Object.fromEntries(Object.entries(lock?.dependencies ?? {}).map(([name, entry]) => [name, entry.resolved]))

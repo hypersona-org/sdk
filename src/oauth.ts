@@ -764,7 +764,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
   private async underLock<T>(work: () => Promise<T>): Promise<T> {
     const locks = typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { locks?: LockManager }).locks
     if (this.options.store === undefined || locks === undefined) return work()
-    return locks.request(`${this.key()}:refresh`, work) as Promise<T>
+    return locks.request(`${this.key()}:refresh`, work)
   }
 
   private async refresh(): Promise<string | undefined> {

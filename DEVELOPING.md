@@ -4,7 +4,8 @@ This page is for people who work on `@hypersona-org/sdk` in the Hypersona reposi
 
 ```bash
 npm ci
-npm test            # typecheck, build, vitest, plain-JS import test, pack contents
+npm run lint        # ESLint (typescript-eslint, type-aware; eslint.config.js)
+npm test            # typecheck, lint, build, vitest, plain-JS import test, pack contents
 npm run generate    # rewrite src/generated/ (the Connect assets and the todo binding)
 npm run generate:support  # rewrite the shape feature table in the docs reference page from the typegen tests
 npm pack            # the tarball an outside developer would install

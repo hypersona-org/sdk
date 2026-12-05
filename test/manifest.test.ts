@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { Ajv2020 } from 'ajv/dist/2020.js'
 import { describe, expect, it } from 'vitest'
-import { packageAddress, parseManifest, resolveKind } from '../src/manifest.js'
+import { assemblePackage, packageAddress, parseManifest, resolveKind } from '../src/manifest.js'
 
 // The JSON Schema the website serves for editors, at its $id. The CLI reads the manifest with parseManifest; the two
 // must agree on what a manifest is, so each example goes through both.
@@ -77,5 +77,23 @@ describe('hypersona.json', () => {
     expect(accepted(manifest)).toEqual({ parsed: true, valid: true })
     expect(resolveKind('pantry/Item', parseManifest(JSON.stringify(manifest)), 'https://app.hypersona.org', 'noor')).toBe('https://shapehub.org/noor/pantry/0.1.0#Item')
     expect(accepted({ ...manifest, publish: { ...manifest.publish, address: 'service' } })).toEqual({ parsed: false, valid: false })
+  })
+})
+
+describe('errors keep their cause', () => {
+  it('says a manifest that is not JSON is not JSON, and keeps the parse error', () => {
+    let thrown: unknown
+    try { parseManifest('{ not json') } catch (error) { thrown = error }
+    expect(thrown).toBeInstanceOf(Error)
+    expect((thrown as Error).message).toMatch(/^it is not JSON: /u)
+    expect((thrown as Error).cause).toBeInstanceOf(SyntaxError)
+  })
+
+  it('says package files that are not Turtle are not Turtle, and keeps the parse error', () => {
+    const spec = parseManifest(JSON.stringify({ manifestVersion: 1, publish: { name: 'pantry', version: '0.1.0', files: ['shapes/pantry.ttl'] } })).publish!
+    let thrown: unknown
+    try { assemblePackage(spec, [{ file: 'shapes/pantry.ttl', turtle: '<#A> a .' }], 'https://app.hypersona.org', 'noor') } catch (error) { thrown = error }
+    expect((thrown as Error).message).toMatch(/^shapes\/pantry\.ttl is not Turtle: /u)
+    expect((thrown as Error).cause).toBeInstanceOf(Error)
   })
 })

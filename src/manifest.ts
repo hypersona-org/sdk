@@ -91,7 +91,7 @@ export function parseManifest(text: string): Manifest {
     value = JSON.parse(text)
   }
   catch (error) {
-    throw new Error(`it is not JSON: ${error instanceof Error ? error.message : String(error)}`)
+    throw new Error(`it is not JSON: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
   }
   if (!isObject(value)) throw new Error('it is not a JSON object')
   checkTop(value)
@@ -170,7 +170,7 @@ function checkGenerate(gen: unknown, packages: string[]): void {
     const match = typeof kind === 'string' ? KIND.exec(kind) : null
     if (!match) throw new Error(`"generate.kinds.${name}" needs a kind written package/Kind, such as "todo/Todo"`)
     if (!packages.includes(match[1]!)) {
-      throw new Error(`"generate.kinds.${name}" is ${kind}, but "${match[1]}" is neither the package under "publish" nor a name under "dependencies"`)
+      throw new Error(`"generate.kinds.${name}" is ${String(kind)}, but "${match[1]}" is neither the package under "publish" nor a name under "dependencies"`)
     }
   }
 }
@@ -261,7 +261,7 @@ export function assemblePackage(pkg: PackageSpec, sources: { file: string, turtl
       })
     }
     catch (error) {
-      throw new Error(`${file} is not Turtle: ${error instanceof Error ? error.message : String(error)}`)
+      throw new Error(`${file} is not Turtle: ${error instanceof Error ? error.message : String(error)}`, { cause: error })
     }
     if (parsed.some((q) => q.predicate.value === RDF_TYPE && q.object.value === `${HSD}Package`)) {
       throw new Error(`${file} declares an hsd:Package. The manifest describes the package, so leave it out`)
@@ -273,6 +273,7 @@ export function assemblePackage(pkg: PackageSpec, sources: { file: string, turtl
     .filter((q) => q.predicate.value === RDF_TYPE && (q.object.value === `${HSD}Shape` || q.object.value === `${HSD}Enumeration`) && own(q.subject.value))
     .map((q) => q.subject.value))].sort(byCodeUnit)
   if (contained.length === 0) throw new Error(`the package files hold no hsd:Shape or hsd:Enumeration at ${address}#. Write a shape as <#Name>`)
+  // eslint-disable-next-line @typescript-eslint/unbound-method -- N3's DataFactory functions do not use this
   const { namedNode, literal, quad } = DataFactory
   const node = namedNode(home)
   const meta: Quad[] = [

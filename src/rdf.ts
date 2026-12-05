@@ -30,7 +30,7 @@ export function isRdf(mediaType: string): boolean {
 export async function parseRdf(text: string, mediaType: string, base: string, loadContext: ContextLoader): Promise<Triple[]> {
   const type = essence(mediaType)
   if (type === 'application/ld+json') {
-    const quads = await jsonld.toRDF(JSON.parse(text), {
+    const quads = await jsonld.toRDF(JSON.parse(text) as JsonLd, {
       base,
       documentLoader: async (url: string) => ({ contextUrl: undefined, documentUrl: url, document: await loadContext(url) as JsonLd }),
     }) as unknown as RdfjsQuad[]

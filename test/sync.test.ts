@@ -94,7 +94,7 @@ const open: Synced<Todo>[] = []
 function sync(options: SyncOptions<Todo> = {}): Synced<Todo> {
   const synced = openSync(client, todoShape, {
     container: 'Todos',
-    store: device as DeviceStore,
+    store: device,
     outbox,
     leaderElection: leader,
     onlineDetector: new Online(),
@@ -120,7 +120,7 @@ function slowly(store: MemoryStore): DeviceStore {
     },
     set: (key: string, value: string) => store.set(key, value),
     delete: (key: string) => store.delete(key),
-  } as unknown as DeviceStore
+  }
 }
 
 async function until(check: () => boolean, what: string) {
@@ -159,6 +159,18 @@ describe('offline-first sync (fixture server)', () => {
     expect(synced.rows.get(synced.currentKey(row.key))?.resource).toBe(stored()[0]![0])
   })
 
+  it('keeps its device copy in memory when the page has no IndexedDB or localStorage', async () => {
+    const synced = sync({ store: undefined })
+    await synced.ready
+    const row = synced.insert(milk)
+    await synced.flush()
+    expect(synced.status(row.key)).toBe('synced')
+    expect(stored()).toHaveLength(1)
+    // The copy is saved a moment after a change, and a disconnect removes it.
+    await new Promise(resolve => setTimeout(resolve, 300))
+    await synced.disconnect()
+  })
+
   // THU-802: a row is keyed alike on every device, and the key it had before it was stored keeps naming it here.
   it('keys a row made here by its resource once stored, as another device does, and the old key keeps naming it', async () => {
     const synced = sync()
@@ -176,7 +188,7 @@ describe('offline-first sync (fixture server)', () => {
     expect(synced.status(row.key)).toBe('synced')
     expect(JSON.parse(fake.resources.get(resource)!.body)).toMatchObject({ '@id': '', name: 'Buy oat milk' })
 
-    const other = openSync(client, todoShape, { container: 'Todos', store: new MemoryStore() as DeviceStore, outbox: new MemoryStore(), leaderElection: leader, onlineDetector: new Online(), refreshEvery: 0, broadcast: false })
+    const other = openSync(client, todoShape, { container: 'Todos', store: new MemoryStore(), outbox: new MemoryStore(), leaderElection: leader, onlineDetector: new Online(), refreshEvery: 0, broadcast: false })
     open.push(other)
     await other.ready
     await other.refresh()

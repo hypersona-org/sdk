@@ -290,7 +290,7 @@ function enumeration(schema: Json, term: unknown, path: string): { kind: 'enum',
   if (!Array.isArray(schema.enum) || schema.enum.length === 0 || !schema.enum.every(v => typeof v === 'string')) {
     return unsupported('enum', path, 'only non-empty string enumerations are supported')
   }
-  const names = (schema.enum as string[]).filter(value => !value.includes(':'))
+  const names = (schema.enum).filter(value => !value.includes(':'))
   const vocabulary = typeof term === 'object' && term !== null && typeof (term as Json)['@context'] === 'object' ? (term as Json)['@context'] as Json : {}
   const values: Record<string, string> = {}
   for (const short of names) {

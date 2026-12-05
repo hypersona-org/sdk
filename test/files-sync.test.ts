@@ -567,6 +567,13 @@ describe('the files of a kind as a collection (fixture server)', () => {
       .rejects.toThrow(RangeError)
   })
 
+  it('keeps a kind with no details of its own', async () => {
+    const plain: FileKind<{ title: string }> = { iri: typedKind.iri, name: typedKind.name, mediaType: typedKind.mediaType }
+    const notes = await fileCollection(client, plain)
+    const made = await notes.create({ body: 'plain note' })
+    expect((await notes.read(made.resource)).raw.text).toBe('plain note')
+  })
+
   it('reads the kind wherever the search finds it, with no container of its own', async () => {
     const before = fake.resources.size
     const anywhere = await fileCollection(client, typedKind, { anywhere: true })

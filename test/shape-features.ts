@@ -133,6 +133,7 @@ export const supportedFeatures: SupportedFeature[] = [
     feature: 'whole number with the bounds of its datatype',
     detail: 'An `integer` with exactly the 64-bit `minimum` and `maximum` ShapeHub emits for `xsd:integer` is emitted as `number` of kind `integer`. Other bounds are refused.',
     mutate: (input) => {
+  // eslint-disable-next-line no-loss-of-precision -- the 64-bit limits are the point of this fixture
       input.schema.properties.position = { type: 'integer', minimum: -9223372036854775808, maximum: 9223372036854775807 }
       input.context['@context'].Todo['@context'].position = 'https://schema.org/position'
     },
@@ -227,6 +228,7 @@ export const refusedFeatures: RefusedFeature[] = [
     feature: 'minimum',
     code: 'keyword',
     detail: 'An integer property with `minimum`.',
+  // eslint-disable-next-line no-loss-of-precision -- the 64-bit limits are the point of this fixture
     mutate: (input) => { input.schema.properties.name = { type: 'integer', minimum: 0, maximum: 9223372036854775807 } },
   },
   {

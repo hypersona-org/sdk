@@ -254,7 +254,8 @@ interface Snapshot<T> {
 type Handles = {
   begin: () => void
   write: (message: { type: WriteKind, value: never }) => void
-  commit: () => void
+  // TanStack's receipt (true or a promise); the callers here never wait for it, as before.
+  commit: () => unknown
 }
 
 class RetryableError extends Error {
@@ -919,7 +920,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       else if (type === 'update') updateAgain(key, changesOf(mutation))
       else remove(key)
     }
-    const kind = mutation.type as FailedWrite['kind']
+    const kind = mutation.type
     const wanted = kind === 'delete' ? undefined : mutation.modified
     const home = await collection().catch(error => classify(error, [key], kind, again(kind), wanted))
     try {
@@ -927,9 +928,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (mutation.type === 'delete') return await removeStored(home, key)
       if (rebase.delete(key) && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
-        return await updateStored(home, key, changedFrom(now, (mutation.modified.data ?? {}) as Record<string, unknown>), now)
+        return await updateStored(home, key, changedFrom(now, (mutation.modified.data ?? {})), now)
       }
-      await updateStored(home, key, changesOf(mutation), ((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>)
+      await updateStored(home, key, changesOf(mutation), ((mutation.original as Row<T>).data ?? {}))
     }
     catch (error) {
       if (error instanceof RetryableError || error instanceof NonRetriableError) throw error
@@ -958,7 +959,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** The properties this mutation changed, from the row before it to the row after. */
   const changesOf = (mutation: PendingMutation<Row<T>>): Partial<Record<keyof T & string, unknown>> =>
-    changedFrom(((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>, (mutation.modified.data ?? {}) as Record<string, unknown>)
+    changedFrom(((mutation.original as Row<T>).data ?? {}), (mutation.modified.data ?? {}))
 
   /** This device's changes on top of what is stored now. A property both sides changed stays stored unless `onConflict` says mine. */
   const mergeMine = (key: string, original: Record<string, unknown>, theirs: Record<string, unknown>,
@@ -1602,12 +1603,14 @@ function defaultStore(): DeviceStore {
   if (typeof localStorage !== 'undefined') return new LocalStorageAdapter('hypersona-sync:')
   const memory = new Map<string, string>()
   return {
-    get: async key => memory.get(key) ?? null,
-    set: async (key, value) => {
+    get: key => Promise.resolve(memory.get(key) ?? null),
+    set: (key, value) => {
       memory.set(key, value)
+      return Promise.resolve()
     },
-    delete: async (key) => {
+    delete: (key) => {
       memory.delete(key)
+      return Promise.resolve()
     },
   }
 }

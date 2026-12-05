@@ -81,9 +81,10 @@
   "scripts": {
     "build": "tsc -p tsconfig.build.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
+    "lint": "eslint .",
     "generate": "node scripts/connect-assets.mjs && npm run build && node dist/bin.js --schema fixtures/todo-1.0.0/Todo.schema.json --context fixtures/todo-1.0.0/Todo.context.jsonld --slug todo --version 1.0.0 --iri https://hypersona.org/shapehub/todo@1.0.0#Todo --concepts ../../src/main/resources/shapehub-documents/todo/status/1.0.0.jsonld --out src/generated/todo.ts",
     "generate:support": "GENERATE_SUPPORT=1 vitest run test/typegen.test.ts",
-    "test": "npm run typecheck && npm run build && vitest run --coverage && node test/plain-js.mjs && node test/pack.mjs",
+    "test": "npm run typecheck && npm run lint && npm run build && vitest run --coverage && node test/plain-js.mjs && node test/pack.mjs",
     "coverage": "vitest run --coverage",
     "prepack": "npm run build && node scripts/legacy-skill.mjs",
     "prepublishOnly": "node scripts/prepublish-check.mjs && npm test"
@@ -107,14 +108,18 @@
     }
   },
   "devDependencies": {
+    "@eslint/js": "^10.0.1",
     "@tanstack/db": "1.0.0-rc.1.6",
     "@tanstack/offline-transactions": "1.2.1",
     "@types/jsonld": "^1.5.15",
     "@types/n3": "^1.26.0",
     "@types/node": "^24.19.2",
     "@vitest/coverage-v8": "^5.1.1",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
     "happy-dom": "^21.0.4",
     "typescript": "~6.0.3",
+    "typescript-eslint": "^8.74.0",
     "vitest": "^5.1.0"
   },
   "overrides": {
