@@ -2,6 +2,13 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.6.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.5.1...sdk-v0.6.0) (2026-12-05)
+
+
+### Features
+
+* **sdk:** write nested nodes typed with their shape's term and short names ([#811](https://github.com/thundr-be/hypersona-app/issues/811)) ([5a01fed](https://github.com/thundr-be/hypersona-app/commit/5a01fedcba1dd8854877ea492eb522b13171cd61))
+
 ## [0.5.1](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.5.0...sdk-v0.5.1) (2026-12-04)
 
 
