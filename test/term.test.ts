@@ -5,7 +5,7 @@ vi.mock('node:readline/promises', () => ({
 }))
 
 import { COMMANDS, commandHelp, suggest, USAGE } from '../src/help.js'
-import { count, short } from '../src/say.js'
+import { count, item, plain, refuse, short } from '../src/say.js'
 import { chooseLook, processTerminal, code, docsLine, elapsed, fit, headline, inCi, nextLine, paint, spinner, visible, type Terminal } from '../src/term.js'
 
 const TTY = { stdout: true, stderr: true, stdin: true }
@@ -125,6 +125,29 @@ describe('words', () => {
     expect(short('https://hypersona.org/shapehub/todo/1.5.0#Todo')).toBe('todo@1.5.0#Todo')
     expect(short('https://shapehub.org/noor/pantry/0.1.0')).toBe('noor/pantry@0.1.0')
     expect(short('https://app.example/shapes/noor/pantry/0.1.0')).toBe('noor/pantry@0.1.0')
+  })
+})
+
+describe('text from the service', () => {
+  const ESC = String.fromCodePoint(27)
+  const BEL = String.fromCodePoint(7)
+  const CSI = String.fromCodePoint(0x9b)
+
+  it('loses its control characters but keeps tabs', () => {
+    expect(plain(`a${ESC}]0;title${BEL}b${CSI}2Jc\td\ne`)).toBe('a]0;titleb2Jc\tde')
+  })
+
+  it('is printed without them, while the colours this CLI paints stay', () => {
+    const lines: string[] = []
+    const io = { out: (line: string) => lines.push(line), err: (line: string) => lines.push(line), term: term('rich', true) }
+    refuse(io, `No such package${ESC}[2J.`)
+    item(io, 'fail', `bad${ESC}[31m`, `note${BEL}`)
+    expect(lines[0]).toContain('No such package[2J.')
+    expect(lines[0]).not.toContain(`${ESC}[2J`)
+    expect(lines[1]).toContain('bad[31m')
+    expect(lines[1]).not.toContain(`bad${ESC}`)
+    expect(lines[1]).not.toContain(BEL)
+    expect(lines.join('')).toContain(ESC)
   })
 })
 

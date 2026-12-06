@@ -486,6 +486,30 @@ describe('the command line', () => {
     expect(plain.out.at(-1)).toBe('Next: hypersona add <package>')
   })
 
+  it('with colour keeps its own colours whole and drops control characters the service sends', async () => {
+    const term = (): Terminal => ({ look: 'rich', color: true, columns: 80, now: () => 0, started: 0 })
+    // A colour code that lost its ESC would show as [2m: drop every whole escape, then look for one.
+    const bare = (line: string) => /\[\d+(;\d+)*m/.test(line.split(`${String.fromCodePoint(27)}[`).join(''))
+    const added = service()
+    expect(await runCli(['add', 'todo', '--manifest', join(app(), 'hypersona.json')], { ...added.io, terminal: term })).toBe(0)
+    expect(added.out[1]).toBe('  \x1b[2mresolved to 2.0.0, 2 kinds added\x1b[0m')
+    expect(added.out.some(bare)).toBe(false)
+    const listed = service()
+    const hostile: ShapesIo = {
+      ...listed.io,
+      fetch: (async (url: string, init?: RequestInit) => {
+        if (!String(url).endsWith('/api/catalog')) return listed.io.fetch(url, init)
+        return Response.json({ packagePicks: [{ address: 'todo', title: 'Todo', description: 'Due\x1b]0;owned\x07 dates\x1b[2J.', shapes: ['To-do'] }] })
+      }) as typeof fetch,
+    }
+    expect(await runCli(['search', 'due'], { ...hostile, terminal: term })).toBe(0)
+    expect(listed.out[1]).toContain('Due]0;owned dates[2J.')
+    expect(listed.out.join('\n')).not.toContain('\x07')
+    expect(listed.out.join('\n')).not.toContain('\x1b]0;')
+    expect(listed.out.join('\n')).not.toContain('\x1b[2J')
+    expect(listed.out[0]).toContain('\x1b[1mtodo')
+  })
+
   it('init asks for the package and developer in a terminal, and never with flags or without one', async () => {
     const dir = app()
     const manifest = join(dir, 'hypersona.json')

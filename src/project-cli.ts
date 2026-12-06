@@ -8,7 +8,7 @@ import { Parser } from 'n3'
 import { parseManifest, withoutTrailingSlash, type Dependency, type Manifest } from './manifest.js'
 import { LOCK_FILE, listings, getJson, lockFileOf, majorMove, newest, readLock, resolveDependencies, writeLock, type Listing } from './resolve.js'
 import { DEFAULT_BASE, pull, runShapes, safeAddress, showHelp, wrongUsage, type Pulled, type ShapesIo } from './shapes-cli.js'
-import { count, detail, done, item, next, refuse, short, warning } from './say.js'
+import { count, detail, done, item, next, plain, refuse, short, warning } from './say.js'
 import { command as known, suggest } from './help.js'
 import { paint, type LookFlags, type Terminal } from './term.js'
 import { matcher, parseVersion } from './versions.js'
@@ -369,12 +369,19 @@ function printResults(results: SearchResult[], words: string[], total: number, i
     if (words.length) next(io, '`hypersona search` with fewer words, or none to see them all', 'shapes/')
     return
   }
-  const width = Math.min(28, Math.max(...results.map((result) => result.package.length)))
-  const versions = Math.max(...results.map((result) => result.latest.length))
+  const width = Math.min(28, Math.max(...results.map((result) => plain(result.package).length)))
+  const versions = Math.max(...results.map((result) => plain(result.latest).length))
   for (const result of results) {
-    const kinds = result.kinds.length > 4 ? `${result.kinds.slice(0, 3).join(', ')} +${result.kinds.length - 3}` : result.kinds.join(', ') || 'no kinds'
-    io.out(`  ${paint(io.term, 'bold', result.package.padEnd(width))}  ${paint(io.term, 'dim', result.latest.padEnd(versions))}  ${kinds}`)
-    if (result.description) detail(io, `${' '.repeat(width + versions + 4)}${paint(io.term, 'dim', cut(io, result.description, width + versions + 6))}`)
+    // Everything in a listing comes from the service: clean it before painting.
+    const names = result.kinds.map(plain)
+    const kinds = names.length > 4 ? `${names.slice(0, 3).join(', ')} +${names.length - 3}` : names.join(', ') || 'no kinds'
+    const name = paint(io.term, 'bold', plain(result.package).padEnd(width))
+    const version = paint(io.term, 'dim', plain(result.latest).padEnd(versions))
+    io.out(`  ${name}  ${version}  ${kinds}`)
+    if (result.description) {
+      const described = paint(io.term, 'dim', cut(io, plain(result.description), width + versions + 6))
+      io.out(`  ${' '.repeat(width + versions + 4)}${described}`)
+    }
   }
   const more = total > results.length ? ` ${total - results.length} more: add words, or raise --limit.` : ''
   io.out('')
@@ -450,7 +457,7 @@ function reportAdd({ short: name, before, chosen, done: saved, added, skipped, p
   const kinds = Object.keys(added).length
   done(io, `${addVerb(before, chosen.dependency)} ${name} ${range}`)
   const addedKinds = kinds ? ', ' + count(kinds, 'kind') + ' added' : ''
-  detail(io, paint(io.term, 'dim', `resolved to ${chosen.version}${addedKinds}`))
+  detail(io, `resolved to ${chosen.version}${addedKinds}`, 1, false, true)
   addedItems(saved, added, skipped, didPull, io)
   next(io, addNext(added, didPull), 'apps/read-and-write/')
 }
