@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { Lws, LwsError } from '../src/lws.js'
+import { Lws, LwsError, links } from '../src/lws.js'
 
 function responding(body: unknown): typeof fetch {
   return async () => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
@@ -303,5 +303,44 @@ describe('notifications', () => {
     const stopped = new AbortController()
     stopped.abort()
     await expect(refusedFetch.listen('http://s.example/n/1', () => undefined, { signal: stopped.signal })).resolves.toBeUndefined()
+  })
+})
+
+describe('links', () => {
+  // The expression the scan replaced, kept here as the reference it must agree with.
+  function reference(header: string, rel: string): string[] {
+    return [...header.matchAll(/<([^>]*)>\s*((?:;[^;,]+)*)/g)]
+      .filter(([, , params]) => /;\s*rel="?([^";]+)"?/i.exec(params ?? '')?.[1]?.split(/\s+/).includes(rel))
+      .map(([, target]) => target!)
+  }
+
+  const headers = [
+    '<https://a.example/m>; rel="describedby"',
+    '<a>; rel=next, <b>; rel="prev next"',
+    '<a,b>;rel="next";type="text/turtle", <c> ; rel=next',
+    '<a>;;rel=next, <b>;rel=next',
+    '<a>; rel=next;',
+    '<a<b>; rel=next',
+    '<a>rel=next, <b>\t;\trel="next"',
+    '<a>; title="x, y"; rel=next',
+    '<unclosed; rel=next',
+    'no links at all',
+    '',
+  ]
+
+  it.each(headers)('agrees with the regular expression for %j', (header) => {
+    for (const rel of ['next', 'describedby', 'prev']) {
+      expect(links(new Headers({ Link: header }), rel)).toEqual(reference(header, rel))
+    }
+  })
+
+  it('returns nothing without a Link header', () => {
+    expect(links(new Headers(), 'next')).toEqual([])
+  })
+
+  it('stays fast on a long header without a closing bracket', () => {
+    const started = performance.now()
+    links(new Headers({ Link: '<'.repeat(50_000) }), 'next')
+    expect(performance.now() - started).toBeLessThan(1_000)
   })
 })

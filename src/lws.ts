@@ -659,9 +659,42 @@ export function links(headers: Headers, rel: string): string[] {
   if (!header) {
     return []
   }
-  return [...header.matchAll(/<([^>]*)>\s*((?:;[^;,]+)*)/g)]
-    .filter(([, , params]) => /;\s*rel="?([^";]+)"?/i.exec(params ?? '')?.[1]?.split(/\s+/).includes(rel))
-    .map(([, target]) => target!)
+  return linkValues(header)
+    .filter(([, params]) => /;\s*rel="?([^";]+)"?/i.exec(params)?.[1]?.split(/\s+/).includes(rel))
+    .map(([target]) => target)
+}
+
+/**
+ * Each `<target>` of a Link header with the parameters that follow it: every `;` that one or more characters other
+ * than `;` and `,` follow. A scan, not a regular expression, so a long header without `>` stays linear.
+ */
+function linkValues(header: string): Array<[string, string]> {
+  const values: Array<[string, string]> = []
+  let at = header.indexOf('<')
+  while (at !== -1) {
+    const close = header.indexOf('>', at + 1)
+    if (close === -1) {
+      break
+    }
+    let start = close + 1
+    while (start < header.length && /\s/.test(header.charAt(start))) {
+      start++
+    }
+    let end = start
+    while (header.charAt(end) === ';') {
+      let next = end + 1
+      while (next < header.length && header.charAt(next) !== ';' && header.charAt(next) !== ',') {
+        next++
+      }
+      if (next === end + 1) {
+        break
+      }
+      end = next
+    }
+    values.push([header.slice(at + 1, close), header.slice(start, end)])
+    at = header.indexOf('<', end)
+  }
+  return values
 }
 
 /** One `follow`: the subscription it holds, how long it waits before the next try, and how it ended. */
