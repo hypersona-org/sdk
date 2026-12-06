@@ -2,6 +2,18 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.7.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.6.0...sdk-v0.7.0) (2026-12-06)
+
+
+### Features
+
+* **sdk:** clearer hypersona CLI output, rich in a terminal and plain in CI ([#820](https://github.com/thundr-be/hypersona-app/issues/820)) ([b0b508e](https://github.com/thundr-be/hypersona-app/commit/b0b508ed8219ed9766da0226666ba36592ea96be))
+
+
+### Bug Fixes
+
+* **sdk:** print text from the service without control characters ([#822](https://github.com/thundr-be/hypersona-app/issues/822)) ([8d9ed3e](https://github.com/thundr-be/hypersona-app/commit/8d9ed3ed12312842d3e17b2d5015036f458334a5))
+
 ## [0.6.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.5.1...sdk-v0.6.0) (2026-12-05)
 
 
