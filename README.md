@@ -78,17 +78,21 @@ npx hypersona search calendar   # finds packages on ShapeHub
 npx hypersona add calendar      # adds it at ^ its newest version, pins it in hypersona.lock.json
 ```
 
-`add` prints what it changed:
+`add` prints the outcome first, then what it changed, then what comes next:
 
 ```text
-Updated hypersona.json
-Wrote hypersona.lock.json
-Wrote src/kinds/Event.ts from https://app.hypersona.org/shapes/calendar/1.0.0
-Added calendar: https://shapehub.org/hypersona/calendar ^1.0.0, now https://shapehub.org/hypersona/calendar@1.0.0
-  Event: calendar/Event
+✓ Added calendar ^1.0.0  1.2s
+  resolved to 1.0.0, 1 kind added
+  + Event  src/kinds/Event.ts
+  ~ hypersona.json
+  + hypersona.lock.json  commit it
+
+Next: import { eventShape } from './kinds/Event.js', then client.shape(eventShape)
 ```
 
-The same command line checks and publishes a shape package of your own. In a build, the [ShapeHub GitHub Action](https://github.com/hypersona-org/shapehub-action) runs it for you. `npx hypersona help` lists every command, and each one takes `--json`.
+In a terminal the same words come with colour, a spinner while it waits on ShapeHub, and a link to the docs page for the step. In CI, in a pipe or when a coding agent runs it, the output is plain; `--plain`, `--no-color` (or `NO_COLOR`) and `--quiet` choose that yourself, and `--json` prints one JSON object. Run in a terminal with no flags, `init` asks whether you publish a package of your own.
+
+The same command line checks and publishes a shape package of your own. In a build, the [ShapeHub GitHub Action](https://github.com/hypersona-org/shapehub-action) runs it for you. `npx hypersona help` lists every command, and `npx hypersona help <command>` explains one.
 
 ## Let a coding agent do it
 

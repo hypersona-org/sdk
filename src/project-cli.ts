@@ -7,7 +7,10 @@ import { dirname, join, resolve } from 'node:path'
 import { Parser } from 'n3'
 import { parseManifest, withoutTrailingSlash, type Dependency, type Manifest } from './manifest.js'
 import { LOCK_FILE, listings, getJson, lockFileOf, majorMove, newest, readLock, resolveDependencies, writeLock, type Listing } from './resolve.js'
-import { DEFAULT_BASE, USAGE, pull, runShapes, safeAddress, type ShapesIo } from './shapes-cli.js'
+import { DEFAULT_BASE, pull, runShapes, safeAddress, showHelp, wrongUsage, type Pulled, type ShapesIo } from './shapes-cli.js'
+import { count, detail, done, item, next, refuse, short, warning } from './say.js'
+import { command as known, suggest } from './help.js'
+import { paint, type LookFlags, type Terminal } from './term.js'
 import { matcher, parseVersion } from './versions.js'
 
 export const SCHEMA_URL = 'https://hypersona.org/schemas/hypersona.json/v1.json'
@@ -22,51 +25,121 @@ const STARTER_VERSION = '0.1.0'
 type Result = Record<string, unknown>
 interface Done { code: number, result?: Result }
 
+/** What runCli needs besides ShapesIo: the terminal to paint for, made once the flags are read. */
+export interface CliIo extends ShapesIo {
+  terminal?: (flags: LookFlags) => Terminal
+}
+
+const GLOBAL = new Set(['--json', '--plain', '--no-color', '--quiet'])
+
 /**
  * Runs the hypersona CLI and returns the exit code: 0 when fine, 1 when refused or failed, 2 on wrong usage. With
  * --json anywhere in argv, it prints one JSON object instead of lines: `ok`, the command's own fields, the lines it
- * would have printed under `messages`, and on failure `error` with a code and the message.
+ * would have printed under `messages`, `durationMs`, and on failure `error` with a code and the message. --plain,
+ * --no-color and --quiet set the look of the lines (term.ts).
  */
-export async function runCli(argv: string[], io: ShapesIo): Promise<number> {
-  const asJson = argv.includes('--json')
-  const args = argv.filter((arg) => arg !== '--json')
-  if (!asJson) return (await dispatch(args, io)).code
+export async function runCli(argv: string[], io: CliIo): Promise<number> {
+  const has = (flag: string) => argv.includes(flag)
+  const args = argv.filter((arg) => !GLOBAL.has(arg))
+  const started = performance.now()
+  if (has('--json')) return json(args, io, started)
+  const term = io.term ?? io.terminal?.({ plain: has('--plain'), noColor: has('--no-color') })
+  let stop = term?.spin && spins(args) ? term.spin(spinLabel(args)) : undefined
+  const halt = () => {
+    stop?.()
+    stop = undefined
+  }
+  const shown: ShapesIo = {
+    ...io,
+    ...(term ? { term } : {}),
+    out: (line) => {
+      halt()
+      if (!has('--quiet')) io.out(line)
+    },
+    err: (line) => {
+      halt()
+      io.err(line)
+    },
+  }
+  try {
+    return (await dispatch(args, shown)).code
+  }
+  finally {
+    halt()
+  }
+}
+
+async function json(args: string[], io: ShapesIo, started: number): Promise<number> {
   const messages: string[] = []
   const errors: string[] = []
-  const quiet: ShapesIo = { ...io, out: (line) => messages.push(line), err: (line) => errors.push(line) }
+  const recorded: Result = {}
+  const quiet: ShapesIo = {
+    fetch: io.fetch, env: io.env, ...(io.sleep ? { sleep: io.sleep } : {}),
+    out: (line) => line && messages.push(line), err: (line) => line && errors.push(line),
+    record: (fields) => Object.assign(recorded, fields),
+  }
   const { code, result } = await dispatch(args, quiet)
-  const answer: Result = { ok: code === 0, ...result, messages }
+  const answer: Result = { ok: code === 0, ...recorded, ...result, messages, durationMs: Math.round(performance.now() - started) }
   if (code !== 0) answer['error'] = { code: code === 2 ? 'usage' : 'failed', message: errors.join('\n') }
   else if (errors.length) answer['warnings'] = errors
   io.out(JSON.stringify(answer, null, 2))
   return code
 }
 
+const SPINNING: Record<string, string> = {
+  search: 'Searching ShapeHub', add: 'Adding', update: 'Resolving versions', pull: 'Pulling bindings', check: 'Checking',
+  publish: 'Publishing', release: 'Releasing', status: 'Reading the status',
+}
+
+/** The words before the flags: the command, legacy spelling dropped. */
+const commandOf = (args: string[]) => (args[0] === 'shapes' ? args[1] : args[0])
+
+/** Only commands that wait on the network get a spinner, and never one that asks for help. */
+const spins = (args: string[]) => Object.hasOwn(SPINNING, commandOf(args) ?? '') && !args.includes('--help') && !args.includes('-h')
+
+function spinLabel(args: string[]): string {
+  const name = commandOf(args)!
+  const what = args[name === args[0] ? 1 : 2]
+  if (name === 'add' && what && !what.startsWith('--')) return `Adding ${what}`
+  if (name === 'publish' && args.includes('--draft')) return 'Saving the draft'
+  return SPINNING[name]!
+}
+
 async function dispatch(argv: string[], io: ShapesIo): Promise<Done> {
   // The older spelling, `hypersona shapes <command>`. Its init writes a package file, as it always did.
   const legacy = argv[0] === 'shapes'
   const [command, ...rest] = legacy ? argv.slice(1) : argv
+  if (command === undefined) return usage(io, undefined)
+  if (command === 'help' || command === '--help' || command === '-h') return { code: showHelp(io, rest[0]) }
+  if (rest.includes('--help') || rest.includes('-h')) return { code: showHelp(io, command) }
   if (legacy && command === 'init') return { code: await runShapes(argv, io) }
-  if (command === 'help' || command === '--help' || command === '-h') {
-    io.out(USAGE)
-    return { code: 0 }
-  }
-  if (command === 'init' || command === 'search' || command === 'add' || command === 'update') {
+  const own = OWN[command]
+  if (own) {
     const parsed = options(rest)
-    if (!parsed) return usage(io)
-    if (command === 'init') return init(parsed, io)
-    if (command === 'search') return search(parsed, io)
-    if (command === 'add') return add(parsed, io)
-    return update(parsed, io)
+    return parsed ? own(parsed, io) : usage(io, command)
   }
-  if (command && ['check', 'publish', 'release', 'status', 'build', 'pull'].includes(command)) {
+  if (['check', 'publish', 'release', 'status', 'build', 'pull'].includes(command)) {
     return { code: await runShapes(['shapes', command, ...rest], io) }
   }
-  return usage(io)
+  return usage(io, command)
 }
 
-function usage(io: ShapesIo): Done {
-  io.err(USAGE)
+/** The commands that work on the app's manifest, which this file runs itself. */
+const OWN: Record<string, (parsed: Options, io: ShapesIo) => Done | Promise<Done>> = {
+  init: (parsed, io) => init(parsed, io),
+  search: (parsed, io) => search(parsed, io),
+  add: (parsed, io) => add(parsed, io),
+  update: (parsed, io) => update(parsed, io),
+}
+
+/** Wrong usage of a command, or no such command, with the one that was likely meant. */
+function usage(io: ShapesIo, command: string | undefined): Done {
+  if (command === undefined || known(command)) return { code: wrongUsage(io, command) }
+  const meant = suggest(command)
+  if (!meant) return { code: wrongUsage(io, command) }
+  refuse(io, `hypersona has no command ${command}. Did you mean \`hypersona ${meant}\`?`)
+  io.err('')
+  io.err(`See every command with ${paint(io.term, 'cyan', 'hypersona help')}.`)
   return { code: 2 }
 }
 
@@ -99,15 +172,20 @@ function serviceOf(flags: Record<string, string>, io: ShapesIo, manifest?: Manif
 
 function unsafe(base: string, io: ShapesIo): Done | undefined {
   if (safeAddress(base)) return undefined
-  io.err(`The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
+  refuse(io, `The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
   return { code: 2 }
 }
 
 // ---- init ----
 
-function init({ words, flags }: Options, io: ShapesIo): Done {
-  if (words.length) return usage(io)
+async function init({ words, flags }: Options, io: ShapesIo): Promise<Done> {
+  if (words.length) return usage(io, 'init')
   const file = flags['manifest'] ?? 'hypersona.json'
+  if (Object.keys(flags).every((flag) => flag === 'manifest') && io.term?.ask && !existsSync(file)) {
+    await askInit(io.term.ask, flags)
+    // The time it took is the writing, not the typing.
+    io.term.started = io.term.now()
+  }
   const publish = flags['publish']
   const developer = flags['developer']
   const refused = badSlug('--publish', publish, 'pantry', io) ?? badSlug('--developer', developer, 'noor', io)
@@ -116,9 +194,24 @@ function init({ words, flags }: Options, io: ShapesIo): Done {
   const unsafeBase = base === undefined ? undefined : unsafe(base, io)
   if (unsafeBase) return unsafeBase
   if (existsSync(file)) {
-    io.err(`${file} exists. Nothing was written. Add packages to it with: hypersona add <package>`)
+    refuse(io, `${file} exists. Nothing was written. Add packages to it with: hypersona add <package>`)
     return { code: 1 }
   }
+  const { manifest, written } = writeInit(file, { base, developer, publish }, io)
+  if (publish === undefined) {
+    done(io, `Wrote ${file}`)
+    next(io, '`hypersona search <words>`, then `hypersona add <package>`', 'start/quickstart/')
+  }
+  else {
+    done(io, `Started the package ${publish} ${STARTER_VERSION}`)
+    for (const path of written) item(io, 'add', path)
+    next(io, `describe your kinds in shapes/${publish}.ttl, then run \`hypersona check\``, 'shapes/first-package/')
+  }
+  return { code: 0, result: { manifest: file, written, manifestContent: manifest } }
+}
+
+/** Writes the manifest init starts, and with a package to publish its first shape. Answers both and the files written. */
+function writeInit(file: string, { base, developer, publish }: { base?: string, developer?: string, publish?: string }, io: ShapesIo): { manifest: Manifest, written: string[] } {
   const manifest: Manifest = { $schema: SCHEMA_URL, manifestVersion: 1 }
   if (base !== undefined) manifest.service = base
   if (developer !== undefined) manifest.developer = developer
@@ -129,17 +222,33 @@ function init({ words, flags }: Options, io: ShapesIo): Done {
     if (starter) written.push(starter)
   }
   writeManifest(file, manifest)
-  for (const path of written) io.out(`Wrote ${path}`)
-  io.out(publish === undefined
-    ? 'Next: hypersona search <words>, then hypersona add <package>'
-    : `Next: describe your kinds in shapes/${publish}.ttl, then run hypersona check`)
-  return { code: 0, result: { manifest: file, written, manifestContent: manifest } }
+  return { manifest, written }
+}
+
+/**
+ * In a terminal, init with no flags asks what the flags would have said: the package to publish, if any, and the
+ * developer name it goes under. An empty answer skips it. A name that is not a slug is asked again, twice at most.
+ */
+async function askInit(ask: (question: string) => Promise<string>, flags: Record<string, string>): Promise<void> {
+  const slug = async (question: string): Promise<string | undefined> => {
+    for (let tries = 0; tries < 3; tries++) {
+      const answer = (await ask(question)).toLowerCase()
+      if (answer === '' || SLUG.test(answer)) return answer || undefined
+      question = 'Lowercase letters, digits and dashes, such as pantry. Try again, or press Enter to skip:'
+    }
+    return undefined
+  }
+  const publish = await slug('Do you publish a shape package of your own? Its name, or press Enter to skip:')
+  if (publish === undefined) return
+  flags['publish'] = publish
+  const developer = await slug('Your developer name from the developer area, or press Enter to add it later:')
+  if (developer !== undefined) flags['developer'] = developer
 }
 
 /** The usage answer for a --publish or --developer that is not a slug, or undefined when it is one or absent. */
 function badSlug(flag: string, value: string | undefined, example: string, io: ShapesIo): Done | undefined {
   if (value === undefined || SLUG.test(value)) return undefined
-  io.err(`Give ${flag} in lowercase letters, digits and dashes, such as ${example}.`)
+  refuse(io, `Give ${flag} in lowercase letters, digits and dashes, such as ${example}.`)
   return { code: 2 }
 }
 
@@ -148,7 +257,7 @@ function writeStarter(file: string, name: string, io: ShapesIo): string | undefi
   const shapes = `shapes/${name}.ttl`
   const path = join(dirname(resolve(file)), shapes)
   if (existsSync(path)) {
-    io.err(`${shapes} exists, so it was kept as it is.`)
+    warning(io, `${shapes} exists, so it was kept as it is.`)
     return undefined
   }
   mkdirSync(dirname(path), { recursive: true })
@@ -206,7 +315,7 @@ async function cards(base: string, io: ShapesIo): Promise<Map<string, Card>> {
 async function search({ words, flags }: Options, io: ShapesIo): Promise<Done> {
   const limit = flags['limit'] === undefined ? 20 : Number(flags['limit'])
   if (!Number.isInteger(limit) || limit < 1) {
-    io.err('Give --limit as a whole number of 1 or more.')
+    refuse(io, 'Give --limit as a whole number of 1 or more.')
     return { code: 2 }
   }
   const base = serviceOf(flags, io, manifestIfAny(flags['manifest'] ?? 'hypersona.json'))
@@ -218,7 +327,7 @@ async function search({ words, flags }: Options, io: ShapesIo): Promise<Done> {
     [listed, catalog] = await Promise.all([listings(base, io), cards(base, io)])
   }
   catch (error) {
-    io.err(error instanceof Error ? error.message : String(error))
+    refuse(io, error instanceof Error ? error.message : String(error))
     return { code: 1 }
   }
   const wanted = words.map((word) => word.toLowerCase())
@@ -253,16 +362,30 @@ function matching(listed: Listing[], catalog: Map<string, Card>, wanted: string[
 
 interface SearchResult { package: string, latest: string, title: string | null, description: string | null, kinds: string[], add: string }
 
+/** One line a package, name and version and kinds in columns, its description under it, cut to the terminal. */
 function printResults(results: SearchResult[], words: string[], total: number, io: ShapesIo): void {
-  if (results.length === 0) io.out(words.length ? `ShapeHub lists no package that matches ${words.join(' ')}.` : 'ShapeHub lists no packages.')
-  for (const result of results) {
-    const title = result.title ? `  ${result.title}` : ''
-    const description = result.description ? `: ${result.description}` : ''
-    io.out(`${result.package} ${result.latest}${title}${description}`)
-    io.out(`  kinds: ${result.kinds.join(', ') || 'none'}`)
-    io.out(`  ${result.add}`)
+  if (results.length === 0) {
+    detail(io, words.length ? `ShapeHub lists no package that matches ${words.join(' ')}.` : 'ShapeHub lists no packages.', 0)
+    if (words.length) next(io, '`hypersona search` with fewer words, or none to see them all', 'shapes/')
+    return
   }
-  if (total > results.length) io.out(`${total - results.length} more. Add words, or raise --limit.`)
+  const width = Math.min(28, Math.max(...results.map((result) => result.package.length)))
+  const versions = Math.max(...results.map((result) => result.latest.length))
+  for (const result of results) {
+    const kinds = result.kinds.length > 4 ? `${result.kinds.slice(0, 3).join(', ')} +${result.kinds.length - 3}` : result.kinds.join(', ') || 'no kinds'
+    io.out(`  ${paint(io.term, 'bold', result.package.padEnd(width))}  ${paint(io.term, 'dim', result.latest.padEnd(versions))}  ${kinds}`)
+    if (result.description) detail(io, `${' '.repeat(width + versions + 4)}${paint(io.term, 'dim', cut(io, result.description, width + versions + 6))}`)
+  }
+  const more = total > results.length ? ` ${total - results.length} more: add words, or raise --limit.` : ''
+  io.out('')
+  io.out(paint(io.term, 'dim', count(total, 'package') + '.' + more))
+  next(io, results.length === 1 ? `\`${results[0]!.add}\`` : '`hypersona add <package>`', 'apps/read-and-write/')
+}
+
+/** A description cut to what is left of the terminal's width. Piped output keeps it whole. */
+function cut(io: ShapesIo, text: string, indent: number): string {
+  const width = io.term?.columns
+  return width && text.length + indent > width ? `${text.slice(0, Math.max(10, width - indent - 1)).trimEnd()}…` : text
 }
 
 // ---- add ----
@@ -272,7 +395,7 @@ interface Chosen { name: string, slug: string, dependency: Dependency, version: 
 
 async function add({ words, flags }: Options, io: ShapesIo): Promise<Done> {
   const [spec, ...picked] = words
-  if (!spec) return usage(io)
+  if (!spec) return usage(io, 'add')
   const file = flags['manifest'] ?? 'hypersona.json'
   const read = loadManifest(file, io)
   if (!read) return { code: 2 }
@@ -281,7 +404,7 @@ async function add({ words, flags }: Options, io: ShapesIo): Promise<Done> {
   if (typeof base !== 'string') return base
   const chosen = await choose(spec, flags, base, io)
   if (typeof chosen === 'string') {
-    io.err(chosen)
+    refuse(io, chosen)
     return { code: 1 }
   }
   const short = flags['as'] ?? chosen.slug
@@ -297,12 +420,12 @@ async function add({ words, flags }: Options, io: ShapesIo): Promise<Done> {
   const bindings = addKinds(manifest, short, picks.kinds)
   const done = await save({ file, manifest, text: read.text, base, flags }, bindings.all, [short], io)
   if (done.code !== 0 && done.code !== 3) return { code: done.code }
-  reportAdd(short, before, chosen, done, bindings.added, picks.skipped, io)
+  reportAdd({ short, before, chosen, done, added: bindings.added, skipped: picks.skipped, pulled: flags['no-pull'] !== 'true' }, io)
   return {
     code: done.code === 3 ? 1 : 0,
     result: {
       manifest: file, name: short, package: chosen.name, dependency: chosen.dependency, version: chosen.version, resolved: chosen.address,
-      previous: before ?? null, kinds: bindings.added, files: picks.skipped, lock: done.lock, pulled: done.pulled,
+      previous: before ?? null, kinds: bindings.added, files: picks.skipped, lock: done.lock, pulled: done.pulled.map((one) => one.path),
     },
   }
 }
@@ -310,18 +433,46 @@ async function add({ words, flags }: Options, io: ShapesIo): Promise<Done> {
 /** True when the short name already names another package, after saying so. */
 function otherPackage(short: string, before: Dependency | undefined, chosen: Chosen, io: ShapesIo): boolean {
   if (before === undefined || packageOf(before) === packageOf(chosen.dependency)) return false
-  io.err(`"dependencies.${short}" is already ${describe(before)}. Give this package another short name with --as.`)
+  refuse(io, `"dependencies.${short}" is already ${describe(before)}. Give this package another short name with --as.`)
   return true
 }
 
-/** What add says it did: a move to another major version, the dependency, and the kinds it bound or left out. */
-function reportAdd(short: string, before: Dependency | undefined, chosen: Chosen, done: { before?: Record<string, string> },
-  added: Record<string, string>, skipped: string[], io: ShapesIo): void {
-  const was = typeof before === 'string' ? before : before && done.before?.[short]
-  if (was) warnMajor(short, was, chosen.address, io)
-  io.out(`${addVerb(before, chosen.dependency)} ${short}: ${describe(chosen.dependency)}, now ${chosen.address}`)
-  for (const [binding, kind] of Object.entries(added)) io.out(`  ${binding}: ${kind}`)
-  if (skipped.length) io.out(`  ${skipped.join(', ')}: kinds of file, read and written with fileCollection, so no binding`)
+/** What add did, for the lines it prints. */
+interface AddReport {
+  short: string, before: Dependency | undefined, chosen: Chosen, done: Saved, added: Record<string, string>, skipped: string[], pulled: boolean
+}
+
+/** What add says it did: the dependency and the version it resolved to, the bindings and files, then what is next. */
+function reportAdd({ short: name, before, chosen, done: saved, added, skipped, pulled: didPull }: AddReport, io: ShapesIo): void {
+  const was = typeof before === 'string' ? before : before && saved.before?.[name]
+  if (was) warnMajor(name, was, chosen.address, io)
+  const range = typeof chosen.dependency === 'string' ? short(chosen.dependency) : chosen.dependency.version
+  const kinds = Object.keys(added).length
+  done(io, `${addVerb(before, chosen.dependency)} ${name} ${range}`)
+  const addedKinds = kinds ? ', ' + count(kinds, 'kind') + ' added' : ''
+  detail(io, paint(io.term, 'dim', `resolved to ${chosen.version}${addedKinds}`))
+  addedItems(saved, added, skipped, didPull, io)
+  next(io, addNext(added, didPull), 'apps/read-and-write/')
+}
+
+/** The bindings add pulled, or would have, the files it wrote and the kinds of file it left out. */
+function addedItems(saved: Saved, added: Record<string, string>, skipped: string[], didPull: boolean, io: ShapesIo): void {
+  const width = Math.max(0, ...saved.pulled.map((one) => one.binding.length), ...Object.keys(added).map((binding) => binding.length))
+  for (const one of saved.pulled) item(io, one.created ? 'add' : 'change', one.binding, one.path, { width })
+  if (!didPull) for (const binding of Object.keys(added)) item(io, 'note', binding, 'not pulled (--no-pull)', { width })
+  for (const file of saved.files) item(io, file.created ? 'add' : 'change', file.path, file.path.endsWith(LOCK_FILE) ? 'commit it' : '')
+  if (skipped.length) item(io, 'note', skipped.join(', '), 'kinds of file: read and write them with fileCollection, so no binding')
+}
+
+/** What comes after add: using the first binding it pulled, committing, or pulling. */
+function addNext(added: Record<string, string>, didPull: boolean): string {
+  if (!didPull) return '`hypersona pull` writes the bindings'
+  const [binding, kind] = Object.entries(added)[0] ?? []
+  const name = kind?.split('/').pop()
+  if (!binding || !name) return 'commit hypersona.json and hypersona.lock.json'
+  // typegen names the binding's constant after the kind: Recipe gives recipeShape.
+  const constant = name[0]!.toLowerCase() + name.slice(1) + 'Shape'
+  return `\`import { ${constant} } from './kinds/${binding}.js'\`, then \`client.shape(${constant})\``
 }
 
 /** The service to use, or the refusal of one that is not safe to send to. */
@@ -345,23 +496,23 @@ async function choose(spec: string, flags: Record<string, string>, base: string,
 /** The refusal of kinds named after the package that it does not hold, or after the address of one kind. */
 function wrongKinds(spec: string, chosen: Chosen, picked: string[], io: ShapesIo): Done | undefined {
   if (chosen.kind !== undefined && picked.length) {
-    io.err(`${spec} names one kind already. Give either the address of a kind or kinds after the package.`)
+    refuse(io, `${spec} names one kind already. Give either the address of a kind or kinds after the package.`)
     return { code: 2 }
   }
   const missing = picked.filter((kind) => !chosen.kinds.includes(kind))
   if (missing.length === 0) return undefined
-  io.err(`${chosen.name} ${chosen.version} has no kind ${missing.join(', ')}. Its kinds: ${chosen.kinds.join(', ') || 'none'}.`)
+  refuse(io, `${chosen.name} ${chosen.version} has no kind ${missing.join(', ')}. Its kinds: ${chosen.kinds.join(', ') || 'none'}.`)
   return { code: 1 }
 }
 
 /** The refusal of a short name that is no slug or is the package under "publish". */
 function wrongName(short: string, manifest: Manifest, io: ShapesIo): Done | undefined {
   if (!SLUG.test(short)) {
-    io.err('Give --as in lowercase letters, digits and dashes, such as todo.')
+    refuse(io, 'Give --as in lowercase letters, digits and dashes, such as todo.')
     return { code: 2 }
   }
   if (manifest.publish?.name !== short) return undefined
-  io.err(`"${short}" is the package under "publish". Give the dependency another short name with --as.`)
+  refuse(io, `"${short}" is the package under "publish". Give the dependency another short name with --as.`)
   return { code: 1 }
 }
 
@@ -375,7 +526,7 @@ async function kindsToBind(base: string, chosen: Chosen, picked: string[], io: S
   const named = asked.filter((kind) => files.has(kind))
   if (named.length) {
     const one = named.length === 1
-    io.err(`${named.join(', ')} ${one ? 'is a kind' : 'are kinds'} of file, which get no binding: read and write ${one ? 'it' : 'them'} with fileCollection. Add the kind of ${one ? 'its' : 'their'} details instead, if there is one.`)
+    refuse(io, `${named.join(', ')} ${one ? 'is a kind' : 'are kinds'} of file, which get no binding: read and write ${one ? 'it' : 'them'} with fileCollection. Add the kind of ${one ? 'its' : 'their'} details instead, if there is one.`)
     return { code: 1 }
   }
   if (asked.length) return { kinds: asked, skipped: [] }
@@ -488,6 +639,9 @@ const packageOf = (dependency: Dependency) => typeof dependency === 'string'
   ? withoutTrailingSlash(slashForm(withoutTrailingSlash(dependency))).replace(/\/[^/]+$/, '')
   : withoutTrailingSlash(dependency.package)
 
+/** The range of a dependency, or the address it is pinned to. */
+const rangeOf = (dependency: Dependency) => (typeof dependency === 'string' ? short(dependency) : dependency.version)
+
 /** A dependency in words: its address, or its package and range. */
 const describe = (dependency: Dependency) => typeof dependency === 'string' ? dependency : `${withoutTrailingSlash(dependency.package)} ${dependency.version}`
 
@@ -521,7 +675,7 @@ const pascal = (text: string) => text.split(/[-_]/).filter(Boolean).map((part) =
  */
 async function update({ words, flags }: Options, io: ShapesIo): Promise<Done> {
   const file = flags['manifest'] ?? 'hypersona.json'
-  if (flags['as'] !== undefined || flags['exact'] !== undefined) return usage(io)
+  if (flags['as'] !== undefined || flags['exact'] !== undefined) return usage(io, 'update')
   const read = existingManifest(file, io)
   if (!read) return { code: 2 }
   const manifest = read.manifest
@@ -538,19 +692,28 @@ async function update({ words, flags }: Options, io: ShapesIo): Promise<Done> {
   const done = await save({ file, manifest, text: read.text, base, flags }, [], refresh, io)
   if (done.code !== 0 && done.code !== 3) return { code: done.code }
   const updated = movesOf(refresh, done, pinnedBefore, dependencies, kept, io)
-  const pulled: string[] = []
+  const pulled: Pulled[] = []
   const code = done.code === 3 || !(await pullUnless(flags, file, base, manifest, updated, pulled, io)) ? 1 : 0
-  for (const change of updated) io.out(`Moved ${change.name} to ${change.to}${was(change.from)}`)
-  for (const stay of kept) io.out(`Kept ${stay.name}: ${stay.reason}`)
-  return { code, result: { manifest: file, updated, kept, lock: done.lock, pulled } }
+  reportUpdate(updated, kept, done.files, pulled, io)
+  return { code, result: { manifest: file, updated, kept, lock: done.lock, pulled: pulled.map((one) => one.path) } }
 }
 
-const was = (from: string | null) => (from ? ` (was ${from})` : '')
+/** What update says: what moved, from which version to which, what stayed and why, and the files it wrote. */
+function reportUpdate(updated: { name: string, from: string | null, to: string }[], kept: { name: string, reason: string }[],
+  files: { path: string, created: boolean }[], pulled: Pulled[], io: ShapesIo): void {
+  done(io, updated.length ? `Updated ${count(updated.length, 'dependency', 'dependencies')}` : 'Every dependency is up to date')
+  const width = Math.max(0, ...[...updated, ...kept].map((one) => one.name.length))
+  for (const change of updated) item(io, 'change', change.name, change.from ? `${short(change.from)} → ${short(change.to)}` : short(change.to), { width })
+  for (const stay of kept) item(io, 'note', stay.name, stay.reason, { width })
+  for (const one of pulled) item(io, one.created ? 'add' : 'change', one.path)
+  for (const file of files) item(io, file.created ? 'add' : 'change', file.path, file.path.endsWith(LOCK_FILE) ? 'commit it' : '')
+  if (updated.length) next(io, 'commit hypersona.json, hypersona.lock.json and the bindings', 'shapes/versions/')
+}
 
 /** The manifest at `file`, or undefined after saying there is none or what is wrong with it. */
 function existingManifest(file: string, io: ShapesIo): ReturnType<typeof loadManifest> {
   if (existsSync(file)) return loadManifest(file, io)
-  io.err(`There is no ${file}. Make one with: hypersona init`)
+  refuse(io, `There is no ${file}. Make one with: hypersona init`)
   return undefined
 }
 
@@ -561,7 +724,7 @@ function pinnedAddresses(names: string[], dependencies: Record<string, Dependenc
 
 /** Pulls what moved unless --no-pull. False when a binding did not pull. */
 async function pullUnless(flags: Record<string, string>, file: string, base: string, manifest: Manifest,
-  updated: { name: string }[], pulled: string[], io: ShapesIo): Promise<boolean> {
+  updated: { name: string }[], pulled: Pulled[], io: ShapesIo): Promise<boolean> {
   return flags['no-pull'] === 'true' || await pullMoved(file, base, manifest, updated, pulled, io)
 }
 
@@ -576,7 +739,7 @@ function movesOf(refresh: string[], done: { lock?: Record<string, string>, befor
       updated.push({ name, from: from ?? null, to })
       if (from) warnMajor(name, from, to, io)
     }
-    else if (to) kept.push({ name, reason: `newest that ${describe(dependencies[name]!)} takes` })
+    else if (to) kept.push({ name, reason: `${short(to)} is the newest that ${rangeOf(dependencies[name]!)} takes` })
   }
   return updated
 }
@@ -589,11 +752,11 @@ function askedRanges(words: string[], dependencies: Record<string, Dependency>, 
     const name = at < 0 ? word : word.slice(0, at)
     const range = at < 0 ? '' : word.slice(at + 1)
     if (!Object.hasOwn(dependencies, name)) {
-      io.err(`"dependencies" has no ${name}. Add it with: hypersona add ${name}`)
+      refuse(io, `"dependencies" has no ${name}. Add it with: hypersona add ${name}`)
       return { code: 1 }
     }
     if (range && !matcher(range)) {
-      io.err(`${range} is not a version. Give 1.4.0, ^1.4, ~1.4.2, 1.x or latest.`)
+      refuse(io, `${range} is not a version. Give 1.4.0, ^1.4, ~1.4.2, 1.x or latest.`)
       return { code: 2 }
     }
     asked.set(name, range)
@@ -620,7 +783,7 @@ async function setRanges(names: string[], asked: Map<string, string>, dependenci
 /** Sets the range asked for one dependency; the reason it stays as it is, or undefined when it was set or needs none. */
 function setRange(name: string, range: string | undefined, dependencies: Record<string, Dependency>, listed: Listing[]): string | undefined {
   const dependency = dependencies[name]!
-  if (!range) return typeof dependency === 'string' ? `pinned to ${dependency}. Give ${name}@<range> to move it` : undefined
+  if (!range) return typeof dependency === 'string' ? `pinned to ${short(dependency)}. Give ${name}@<range> to move it` : undefined
   const newestListed = listed.find((found) => samePackage(found.iri, packageOf(dependency)))?.versions[0]
   if (typeof dependency === 'string') {
     if (!newestListed) return `ShapeHub does not list ${packageOf(dependency)}, so it stays at ${dependency}`
@@ -633,19 +796,19 @@ function setRange(name: string, range: string | undefined, dependencies: Record<
 }
 
 /** Pulls the bindings of the dependencies that moved. False when a binding did not pull, after saying so. */
-async function pullMoved(file: string, base: string, manifest: Manifest, updated: { name: string }[], pulled: string[],
+async function pullMoved(file: string, base: string, manifest: Manifest, updated: { name: string }[], pulled: Pulled[],
   io: ShapesIo): Promise<boolean> {
   const moved = Object.entries(manifest.generate?.kinds ?? {})
     .filter(([, kind]) => updated.some((change) => kind.startsWith(`${change.name}/`))).map(([binding]) => binding)
   if (moved.length === 0) return true
   if (await pull(file, base, undefined, false, io, moved, pulled) === 0) return true
-  io.err(`${file} and ${LOCK_FILE} are saved. Pull the bindings again with: hypersona pull`)
+  refuse(io, `${file} and ${LOCK_FILE} are saved. Pull the bindings again with \`hypersona pull\`.`)
   return false
 }
 
 function warnMajor(name: string, from: string, to: string, io: ShapesIo): void {
   const sentence = majorMove(name, from, to)
-  if (sentence) io.err(sentence)
+  if (sentence) warning(io, sentence)
 }
 
 async function listingsOrNothing(base: string, io: ShapesIo): Promise<Listing[]> {
@@ -676,7 +839,7 @@ function loadManifest(file: string, io: ShapesIo): { manifest: Manifest, text: s
     return { manifest: parseManifest(text), text }
   }
   catch (error) {
-    io.err(`${file} is not a manifest: ${error instanceof Error ? error.message : String(error)}`)
+    refuse(io, `${file} is not a manifest: ${error instanceof Error ? error.message : String(error)}`)
     return undefined
   }
 }
@@ -694,14 +857,16 @@ function writeManifest(file: string, manifest: Manifest): void {
 /** The manifest save writes, where, against which service, and with which flags. */
 interface Saving { file: string, manifest: Manifest, text: string | undefined, base: string, flags: Record<string, string> }
 
-async function save({ file, manifest, text, base, flags }: Saving, bindings: string[], refresh: string[],
-  io: ShapesIo): Promise<{ code: number, pulled: string[], lock?: Record<string, string>, before?: Record<string, string> }> {
+/** What save did: its code, the bindings pulled, the files it wrote, and the lock before and after. */
+interface Saved { code: number, pulled: Pulled[], files: { path: string, created: boolean }[], lock?: Record<string, string>, before?: Record<string, string> }
+
+async function save({ file, manifest, text, base, flags }: Saving, bindings: string[], refresh: string[], io: ShapesIo): Promise<Saved> {
   try {
     parseManifest(JSON.stringify(manifest))
   }
   catch (error) {
-    io.err(`Nothing was written: the manifest would not be valid, because ${error instanceof Error ? error.message : String(error)}`)
-    return { code: 2, pulled: [] }
+    refuse(io, `Nothing was written: the manifest would not be valid, because ${error instanceof Error ? error.message : String(error)}`)
+    return { code: 2, pulled: [], files: [] }
   }
   const lockFile = lockFileOf(file)
   let resolution
@@ -712,18 +877,20 @@ async function save({ file, manifest, text, base, flags }: Saving, bindings: str
     resolution = await resolveDependencies(manifest, lock, base, io, { refresh })
   }
   catch (error) {
-    io.err(`Nothing was written: ${error instanceof Error ? error.message : String(error)}`)
-    return { code: 1, pulled: [] }
+    refuse(io, `Nothing was written: ${error instanceof Error ? error.message : String(error)}`)
+    return { code: 1, pulled: [], files: [] }
   }
+  const files: { path: string, created: boolean }[] = []
+  const written = `${JSON.stringify(manifest, null, 2)}\n`
+  if (written !== text) files.push({ path: file, created: text === undefined })
   writeManifest(file, manifest)
-  io.out(`${text === undefined ? 'Wrote' : 'Updated'} ${file}`)
   if (resolution.changed) {
+    files.push({ path: lockFile, created: !existsSync(lockFile) })
     writeLock(lockFile, resolution.lock)
-    io.out(`Wrote ${lockFile}`)
   }
-  const pulled: string[] = []
-  if (flags['no-pull'] === 'true' || bindings.length === 0) return { code: 0, pulled, lock: resolution.resolved, before }
+  const pulled: Pulled[] = []
+  if (flags['no-pull'] === 'true' || bindings.length === 0) return { code: 0, pulled, files, lock: resolution.resolved, before }
   const code = await pull(file, base, undefined, false, io, bindings, pulled)
-  if (code !== 0) io.err(`${file} is saved. Pull the bindings again with: hypersona pull`)
-  return { code: code === 0 ? 0 : 3, pulled, lock: resolution.resolved, before }
+  if (code !== 0) refuse(io, `${file} is saved. Pull the bindings again with \`hypersona pull\`.`)
+  return { code: code === 0 ? 0 : 3, pulled, files, lock: resolution.resolved, before }
 }

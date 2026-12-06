@@ -6,6 +6,9 @@ import { Parser } from 'n3'
 import type { Quad, Term } from 'n3'
 import { generateShapeModule } from './typegen.js'
 import { LOCK_FILE, lockFileOf, majorMove, readLock, resolveDependencies, writeLock } from './resolve.js'
+import { count, detail, docs, done, failed, fix, item, next, refuse, short, warning } from './say.js'
+import { command, commandHelp, USAGE as USAGE_TEXT } from './help.js'
+import type { Terminal } from './term.js'
 
 /** What the command reads and writes, so that a test can stand in for the network, the disk and the terminal. */
 export interface ShapesIo {
@@ -15,6 +18,10 @@ export interface ShapesIo {
   err: (line: string) => void
   /** Waits before a retry. Default: a timer. */
   sleep?: (ms: number) => Promise<void>
+  /** The terminal the output goes to, which sets its look (term.ts). None: quiet, no colour, no time. */
+  term?: Terminal
+  /** Takes the fields a command answers besides its exit code, for --json. */
+  record?: (fields: Record<string, unknown>) => void
 }
 
 interface Finding { code: string, message: string }
@@ -40,76 +47,7 @@ interface Released { address?: string, status?: string, review?: string }
 interface VersionRecord { developer?: string, slug?: string, version?: string, address?: string, sha256?: string, status?: string, reviewed?: boolean }
 interface Problem { detail?: string, code?: string, errors?: Finding[], hints?: Finding[] }
 
-export const USAGE = `Usage:
-  hypersona init [--publish <package>] [--developer <name>] [--base <url>] [--manifest <file>]
-  hypersona search [<words>...] [--base <url>] [--limit <n>]
-  hypersona add <package>[@<version>] [<Kind>...] [--as <name>] [--exact] [--manifest <file>] [--base <url>] [--no-pull]
-  hypersona update [<name>[@<version>]...] [--manifest <file>] [--base <url>] [--no-pull]
-  hypersona pull [--manifest <file>] [--developer <name>] [--base <url>] [--check]
-  hypersona check [<file>] [--manifest <file>] [--base <url>] [--draft]
-  hypersona publish [<file>] [--manifest <file>] [--base <url>] [--draft]
-  hypersona release [--manifest <file>] [--package <name> --version <version>] [--base <url>]
-  hypersona status [--manifest <file>] [--package <name> --version <version>] [--base <url>]
-  hypersona build [--manifest <file>] [--developer <name>] [--base <url>] [--out <file>]
-
-Every command takes --json: it then prints one JSON object, also when it fails.
-The exit code is 0 when fine, 1 when refused or failed, 2 on wrong usage.
-
-init writes hypersona.json, and with --publish a package of your own with one
-shape to start from. It never asks anything and never overwrites a file.
-
-search lists the packages ShapeHub lists for everyone whose name, title,
-description or kinds match every word, with each package's newest version, its
-kinds and the add command for it. Without words it lists them all.
-
-add puts a package under "dependencies" in hypersona.json (it writes the file
-when there is none), its kinds under "generate", and then pulls their bindings.
-<package> is a name, such as todo, a developer's package, such as acme/recipes,
-or the address of one version or one kind. A name is written as the package's
-address and a range of versions, as npm reads it: the one given after @ (1.4.0,
-^1.4, ~1.4.2, 1.x), or ^ and the newest version. --exact writes the newest
-version that matches as one version. hypersona.lock.json pins the version each
-range resolved to; commit it. An address is written as that exact address, also
-for a draft. Name kinds to add only those; without, every kind of the package is
-added, except kinds of file, which you read and write with fileCollection.
-Adding a package again changes its range.
-
-update resolves each range, or the ones named, again to the newest version the
-range takes, and pulls again. <name>@<version> sets a new range first, and turns
-a dependency pinned to one address into a range; such a dependency is otherwise
-kept. Moving to another major version means other kinds for consent, and says so.
-
-pull writes a typed binding for each kind under "generate", from the JSON Schema
-and JSON-LD context ShapeHub serves, sending no credential, at the versions
-hypersona.lock.json pins (it pins a range that is not pinned yet). With --check
-it writes nothing and exits 1 when a binding is not what ShapeHub serves or a
-range is not pinned.
-
-search, add, update and pull read the service from --base, HYPERSONA_BASE_URL or
-"service" in the manifest, default https://app.hypersona.org.
-
-check and publish read the service address from --base or HYPERSONA_BASE_URL,
-and the publish credential from HYPERSONA_PUBLISH_TOKEN. Without <file>, they
-build the package under "publish" in hypersona.json (or --manifest): its files
-with relative IRIs resolved against the version's address, under the developer
-name of the credential.
-
-publish --draft saves the package as a draft at the address of its version. Only
-your own account can use a draft, and publishing it again replaces it. release
-fixes the draft as the published version, which never changes: the package and
-version under "publish" in the manifest, or --package and --version. publish
-without --draft publishes at once, and fixes a draft that is at that version
-with the package it sends.
-
-status says whether that version is a draft or published, and whether Hypersona
-reviewed it, and gives the release command for a draft. It reads the same
-package and version as release, and the same credential, to know your developer
-name. The package page under Your shapes in Hypersona shows the same, with a
-Release button.
-
-build writes that package's Turtle (to --out, or prints it) without sending it.
-
-The older spelling hypersona shapes <command> still works.`
+export { USAGE_TEXT as USAGE }
 
 export type { Manifest } from './manifest.js'
 
@@ -127,8 +65,7 @@ export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
     || (command === 'init' && !named) || (['pull', 'build', 'release', 'status'].includes(command) && named)
     || (options['draft'] && command !== 'check' && command !== 'publish')
     || (options['version'] !== undefined && command !== 'release' && command !== 'status')) {
-    io.err(USAGE)
-    return 2
+    return wrongUsage(io, command)
   }
   const base = withoutTrailingSlash(options['base'] ?? io.env['HYPERSONA_BASE_URL'] ?? '')
   if (command === 'init') {
@@ -150,26 +87,54 @@ export async function runShapes(argv: string[], io: ShapesIo): Promise<number> {
   return send(command as 'check' | 'publish', options['draft'] === 'true', named, manifestFile, base, io)
 }
 
+/**
+ * Says that a command was used wrongly and shows how that command is used, or for no known command the closest one.
+ * Answers exit code 2.
+ */
+export function wrongUsage(io: ShapesIo, name: string | undefined): number {
+  const help = command(name)
+  if (help) {
+    refuse(io, `That is not how \`hypersona ${help.name}\` is used.`)
+    io.err('')
+    io.err(`Usage: ${help.usage}`)
+    fix(io, `See \`hypersona help ${help.name}\` for what it does.`, help.docs)
+    return 2
+  }
+  refuse(io, name ? `hypersona has no command ${name}.` : 'Give a command.')
+  fix(io, 'See every command with `hypersona help`.')
+  return 2
+}
+
+/** The help of one command, or of all, on stdout. */
+export function showHelp(io: ShapesIo, name: string | undefined): number {
+  const help = name === undefined ? undefined : commandHelp(name)
+  if (name !== undefined && !help) return wrongUsage(io, name)
+  io.out(help ?? USAGE_TEXT)
+  const page = command(name)?.docs
+  if (page) docs(io, page)
+  return 0
+}
+
 /** The address to send the publish credential to and the credential, or the exit code after saying what is missing. */
 function destination(base: string, io: ShapesIo): { token: string } | number {
   if (!base) {
-    io.err('Give the service address with --base or HYPERSONA_BASE_URL.')
+    refuse(io, 'Give the service address with --base or HYPERSONA_BASE_URL.')
     return 2
   }
   if (!safeAddress(base)) {
-    io.err(`The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
+    refuse(io, `The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
     return 2
   }
   const token = io.env['HYPERSONA_PUBLISH_TOKEN']
   if (!token) {
-    io.err('Set HYPERSONA_PUBLISH_TOKEN to a publish credential. Make one in the developer area.')
+    refuse(io, 'Set HYPERSONA_PUBLISH_TOKEN to a publish credential. Make one in the developer area.')
     return 2
   }
   return { token }
 }
 
 /** A version of the caller's own: where it is and the credential that names its developer. */
-interface Owned { slug: string, version: string, address: string, token: string }
+interface Owned { developer: string, slug: string, version: string, address: string, token: string }
 
 /**
  * The version that release and status act on: the manifest's package and version, or the ones named, at the address
@@ -177,7 +142,7 @@ interface Owned { slug: string, version: string, address: string, token: string 
  */
 async function ownVersion(command: string, manifestFile: string, named: string | undefined, version: string | undefined, base: string, io: ShapesIo): Promise<Owned | number> {
   if ((named === undefined) !== (version === undefined)) {
-    io.err(`Give both --package and --version, or neither to ${command} the package under "publish" in the manifest.`)
+    refuse(io, `Give both --package and --version, or neither to ${command} the package under "publish" in the manifest.`)
     return 2
   }
   let slug = named
@@ -186,7 +151,7 @@ async function ownVersion(command: string, manifestFile: string, named: string |
     const manifest = readManifest(manifestFile, io)
     if (!manifest) return 2
     if (!manifest.publish) {
-      io.err(`Give --package and --version, or describe the package under "publish" in ${manifestFile}.`)
+      refuse(io, `Give --package and --version, or describe the package under "publish" in ${manifestFile}.`)
       return 2
     }
     slug = manifest.publish.name
@@ -198,7 +163,7 @@ async function ownVersion(command: string, manifestFile: string, named: string |
   const developer = await developerOf(base, to.token, io)
   if (!developer) return 1
   const address = `${base}/shapes/${encodeURIComponent(developer)}/${encodeURIComponent(slug)}/${encodeURIComponent(version!)}`
-  return { slug, version: version!, address, token: to.token }
+  return { developer, slug, version: version!, address, token: to.token }
 }
 
 /** Fixes a draft as the published version: the manifest's package and version, or the ones named. */
@@ -215,17 +180,21 @@ async function release(manifestFile: string, named: string | undefined, version:
     })
   }
   catch (error) {
-    io.err(`Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
+    refuse(io, `Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
     return 1
   }
   const body = await json(response) as Released & Problem
   if (response.status !== 200) {
     return refused(body, response.status, io)
   }
-  io.out(`Released ${body.address}`)
-  io.out(body.review === 'reviewed'
+  const address = body.address ?? owned.address
+  io.record?.({ package: owned.slug, version: owned.version, address, status: 'published', reviewed: body.review === 'reviewed' })
+  done(io, `Released ${owned.slug} ${owned.version}`)
+  detail(io, address)
+  detail(io, body.review === 'reviewed'
     ? 'It never changes from here. Hypersona reviewed it, so it is listed for everyone.'
     : 'It never changes from here. Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.')
+  next(io, `apps use it with \`hypersona add ${owned.developer}/${owned.slug}\``, 'shapes/versions/')
   return 0
 }
 
@@ -239,7 +208,7 @@ async function status(manifestFile: string, named: string | undefined, version: 
     response = await io.fetch(owned.address, { headers: { 'Accept': 'application/json' }, redirect: 'error' })
   }
   catch (error) {
-    io.err(`Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
+    refuse(io, `Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
     return 1
   }
   const body = await json(response) as VersionRecord & Problem
@@ -247,16 +216,21 @@ async function status(manifestFile: string, named: string | undefined, version: 
     return refused(body, response.status, io)
   }
   const name = `${owned.slug} ${owned.version}`
+  const address = body.address ?? owned.address
+  io.record?.({ package: owned.slug, version: owned.version, address, status: body.status ?? null, reviewed: body.reviewed === true })
   if (body.status === 'draft') {
-    io.out(`${name} is a draft at ${body.address ?? owned.address}`)
-    io.out('Only your own account can use it, and publishing it with --draft again replaces it.')
-    io.out(`Release it with: hypersona release --package ${owned.slug} --version ${owned.version}`)
+    done(io, `${name} is a draft`)
+    detail(io, address)
+    detail(io, 'Only your own account can use it, and publishing it with --draft again replaces it.')
+    next(io, `\`hypersona release --package ${owned.slug} --version ${owned.version}\` fixes it for good`, 'shapes/versions/')
     return 0
   }
-  io.out(`${name} is published at ${body.address ?? owned.address}`)
-  io.out(body.reviewed === true
+  done(io, `${name} is published`)
+  detail(io, address)
+  detail(io, body.reviewed === true
     ? 'It never changes. Hypersona reviewed it, so it is listed for everyone.'
     : 'It never changes. Anyone with its address can use it. It is listed for everyone after Hypersona reviews it.')
+  docs(io, 'shapes/versions/')
   return 0
 }
 
@@ -269,7 +243,7 @@ async function send(command: 'check' | 'publish', draft: boolean, file: string |
     manifest = readManifest(manifestFile, io)
     if (!manifest) return 2
     if (!manifest.publish) {
-      io.err(`Give the package file, or describe the package under "publish" in ${manifestFile}.`)
+      refuse(io, `Give the package file, or describe the package under "publish" in ${manifestFile}.`)
       return 2
     }
   }
@@ -294,7 +268,7 @@ async function post(command: 'check' | 'publish', draft: boolean, base: string, 
     if (saves && response.status === 200 && body.ok) {
       const address = body.address
       if (typeof address !== 'string' || !ownAddress(address, base)) {
-        io.err(`The service named no address under ${base}/shapes/ or ${shapeHubOf(base)}/ for this version. Nothing was saved.`)
+        refuse(io, `The service named no address under ${base}/shapes/ or ${shapeHubOf(base)}/ for this version. Nothing was saved.`)
         return 1
       }
       response = await deliver(address, 'PUT', token, turtle, io)
@@ -302,7 +276,7 @@ async function post(command: 'check' | 'publish', draft: boolean, base: string, 
     }
   }
   catch (error) {
-    io.err(`Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
+    refuse(io, `Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
     return 1
   }
   if (onlyVersionExists(body)) {
@@ -351,10 +325,14 @@ async function alreadyPublished(turtle: string, base: string, io: ShapesIo): Pro
   }
   if (!served) return undefined
   if (served.size === local.size && [...local].every((statement) => served.has(statement))) {
-    io.out(`${address} is already published with the same package. Nothing to do.`)
+    io.record?.({ address, status: 'published', unchanged: true })
+    done(io, `${short(address)} is already published with the same package`)
+    detail(io, 'Nothing to do.')
     return 0
   }
-  io.err(`${address} is already published, and this package differs from it. A published version never changes: raise the version.`)
+  io.record?.({ address, status: 'published', unchanged: false })
+  failed(io, `${short(address)} is already published, and this package differs from it`)
+  fix(io, 'A published version never changes: raise the version in hypersona.json and the package, then publish again.', 'shapes/new-version/')
   return 1
 }
 
@@ -397,7 +375,7 @@ async function manifestTurtle(manifestFile: string, manifest: Manifest, base: st
   const developer = await developerOf(base, token, io)
   if (!developer) return 1
   if (manifest.developer && manifest.developer !== developer) {
-    io.err(`${manifestFile} names the developer ${manifest.developer}, but this publish credential publishes under ${developer}. Nothing was sent.`)
+    refuse(io, `${manifestFile} names the developer ${manifest.developer}, but this publish credential publishes under ${developer}. Nothing was sent.`)
     return 2
   }
   return assemble(manifestFile, manifest, base, developer, io) ?? 2
@@ -408,7 +386,7 @@ function fileTurtle(file: string, io: ShapesIo): string | number {
     return readFileSync(file, 'utf8')
   }
   catch {
-    io.err(`Cannot read ${file}.`)
+    refuse(io, `Cannot read ${file}.`)
     return 2
   }
 }
@@ -416,11 +394,17 @@ function fileTurtle(file: string, io: ShapesIo): string | number {
 /** Prints why the service refused: its findings, or its sentence and code. */
 function refused(problem: Problem, status: number, io: ShapesIo): number {
   const errors = problem.errors ?? []
+  io.record?.({ errors, hints: problem.hints ?? [], ...(problem.code ? { code: problem.code } : {}) })
   if (errors.length === 0) {
-    const detail = problem.detail ?? 'The service answered ' + status + '.'
-    io.err(problem.code ? `${detail} (${problem.code})` : detail)
+    const sentence = problem.detail ?? 'The service answered ' + status + '.'
+    refuse(io, problem.code ? `${sentence} (${problem.code})` : sentence)
+    if (problem.hints?.length) findings([], problem.hints, io)
+    if (problem.code) fix(io, `See what ${problem.code} means.`, 'reference/errors/')
+    return 1
   }
+  failed(io, `The service refused the package: ${count(errors.length, 'error')}`)
   findings(errors, problem.hints ?? [], io)
+  fix(io, 'Fix the errors, then run `hypersona check` again.', 'shapes/package-terms/')
   return 1
 }
 
@@ -440,69 +424,111 @@ export function safeAddress(base: string): boolean {
 }
 
 function report(result: Report, published: boolean, io: ShapesIo): number {
-  findings(result.errors ?? [], result.hints ?? [], io)
+  const errors = result.errors ?? []
+  const hints = result.hints ?? []
+  const name = result.slug && result.version ? `${result.slug} ${result.version}` : 'The package'
+  io.record?.({
+    developer: result.developer ?? null, package: result.slug ?? null, version: result.version ?? null, address: result.address ?? null,
+    previous: result.previous ?? null, draft: result.draft === true, replacesDraft: result.replacesDraft === true,
+    status: statusOf(result, published), errors, hints, changes: result.changes ?? [],
+  })
   if (!result.ok) {
+    failed(io, `${name} has ${[count(errors.length, 'error'), ...(hints.length ? [count(hints.length, 'hint')] : [])].join(' and ')}`)
+    findings(errors, hints, io)
+    fix(io, 'Fix the errors, then run `hypersona check` again.', 'shapes/package-terms/')
     return 1
   }
-  for (const line of outcome(result, published)) io.out(line)
-  const changes = result.changes ?? []
-  if (result.previous) {
-    io.out(changes.length === 0 ? `No changes against ${result.previous}.` : `Changes against ${result.previous}:`)
-  }
-  for (const change of changes) {
-    const what = change.property ? `${change.shape}.${change.property}` : change.shape
-    const detail = change.change === 'changed' ? `: ${change.was} -> ${change.now}` : ''
-    io.out(`  ${change.change} ${what}${detail}`)
-  }
+  const [title, ...lines] = outcome(result, published, name)
+  done(io, title!)
+  for (const line of lines) detail(io, line)
+  changes(result, io)
+  if (hints.length) findings([], hints, io)
+  if (!published) next(io, result.draft ? '`hypersona publish --draft` saves it' : '`hypersona publish` publishes it', 'shapes/publish/')
+  else if (result.draft) next(io, '`hypersona release` fixes this version for good', 'shapes/versions/')
+  else next(io, `apps use it with \`hypersona add ${addName(result)}\``, 'shapes/versions/')
   return 0
 }
 
-/** What a check would do, or what a publish did, in the words of a draft or of a published version. */
-function outcome(result: Report, published: boolean): string[] {
+/** What a check or publish left the version as: checked, a draft or published, or null when refused. */
+function statusOf(result: Report, published: boolean): string | null {
+  if (!result.ok) return null
+  if (!published) return 'checked'
+  return result.draft ? 'draft' : 'published'
+}
+
+/** The name an app adds a published package by: developer/package, or the package alone when the developer is unknown. */
+function addName(result: Report): string {
+  if (result.developer && result.slug) return result.developer + '/' + result.slug
+  return result.slug ?? '<package>'
+}
+
+const CHANGE_MARKS: Record<string, 'add' | 'remove'> = { added: 'add', removed: 'remove' }
+
+/** What changed against the version before, as a diff under the answer. */
+function changes(result: Report, io: ShapesIo): void {
+  if (!result.previous) return
+  const list = result.changes ?? []
+  const previous = short(result.previous)
+  if (list.length === 0) {
+    detail(io, `No changes against ${previous}.`)
+    return
+  }
+  detail(io, `Against ${previous}:`)
+  const names = list.map((change) => (change.property ? `${change.shape}.${change.property}` : change.shape))
+  const width = Math.max(...names.map((what) => what.length))
+  list.forEach((change, i) => {
+    const which = CHANGE_MARKS[change.change] ?? 'change'
+    const note = change.change === 'changed' ? `${change.was} → ${change.now}` : ''
+    item(io, which, names[i]!, note, { width, depth: 2 })
+  })
+}
+
+/** What a check would do, or what a publish did: the first line, then the lines under it. */
+function outcome(result: Report, published: boolean, name: string): string[] {
   const { address, draft, replacesDraft } = result
   if (!published) {
-    const fine = `${result.slug} ${result.version} is fine.`
-    if (draft) return [`${fine} It would ${replacesDraft ? 'replace your draft' : 'be saved as a draft'} at ${address}`]
-    return [`${fine} It would be published at ${address}${replacesDraft ? ', in place of your draft there' : ''}`]
+    if (draft) return [`${name} is fine`, `It would ${replacesDraft ? 'replace your draft' : 'be saved as a draft'} at ${address}`]
+    return [`${name} is fine`, `It would be published at ${address}${replacesDraft ? ', in place of your draft there' : ''}`]
   }
   if (draft) {
     return [
-      `${replacesDraft ? 'Replaced' : 'Saved'} the draft ${address}`,
-      'Only your own account can use it. Publish it with --draft again to replace it, or fix it with: hypersona shapes release',
+      replacesDraft ? `Replaced the draft of ${name}` : `Saved ${name} as a draft`,
+      `${address}`,
+      'Only your own account can use it. Publishing it with --draft again replaces it.',
     ]
   }
   return [
-    `Published ${address}${replacesDraft ? ', in place of your draft there' : ''}`,
+    `Published ${name}`,
+    `${address}${replacesDraft ? ', in place of your draft there' : ''}`,
     'Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.',
   ]
 }
 
+/** The service's findings, errors first, codes in one column, on stderr. */
 function findings(errors: Finding[], hints: Finding[], io: ShapesIo): void {
-  for (const error of errors) {
-    io.err(`error ${error.code}: ${error.message}`)
-  }
-  for (const hint of hints) {
-    io.err(`hint ${hint.code}: ${hint.message}`)
-  }
+  const width = Math.max(0, ...[...errors, ...hints].map((finding) => finding.code.length))
+  for (const error of errors) item(io, 'fail', error.code, error.message, { width, toErr: true })
+  for (const hint of hints) item(io, 'warn', hint.code, hint.message, { width, toErr: true })
 }
 
 function init(file: string, options: Record<string, string>, base: string, io: ShapesIo): number {
   const developer = options['developer']
   const slug = options['package']
   if (!developer || !slug || !SLUG.test(developer) || !SLUG.test(slug)) {
-    io.err('Give --developer and --package, in lowercase letters, numbers and hyphens.')
+    refuse(io, 'Give --developer and --package, in lowercase letters, numbers and hyphens.')
     return 2
   }
   if (!base) {
-    io.err('Give the service address with --base or HYPERSONA_BASE_URL. Package addresses start with it.')
+    refuse(io, 'Give the service address with --base or HYPERSONA_BASE_URL. Package addresses start with it.')
     return 2
   }
   if (existsSync(file)) {
-    io.err(`${file} exists. Nothing was written.`)
+    refuse(io, `${file} exists. Nothing was written.`)
     return 1
   }
   writeFileSync(file, starter(base, developer, slug))
-  io.out(`Wrote ${file}. Edit it, then run: hypersona check ${file}`)
+  done(io, `Wrote ${file}`)
+  next(io, `edit it, then run \`hypersona check ${file}\``, 'shapes/first-package/')
   return 0
 }
 
@@ -564,14 +590,14 @@ function readManifest(file: string, io: ShapesIo): Manifest | undefined {
     text = readFileSync(file, 'utf8')
   }
   catch {
-    io.err(`Cannot read ${file}. It starts with {"manifestVersion": 1}, such as {"manifestVersion": 1, "dependencies": {"todo": "${SHAPEHUB}todo/1.4.0"}, "generate": {"kinds": {"Todo": "todo/Todo"}}}.`)
+    refuse(io, `Cannot read ${file}. It starts with {"manifestVersion": 1}, such as {"manifestVersion": 1, "dependencies": {"todo": "${SHAPEHUB}todo/1.4.0"}, "generate": {"kinds": {"Todo": "todo/Todo"}}}.`)
     return undefined
   }
   try {
     return parseManifest(text)
   }
   catch (error) {
-    io.err(`${file} is not a manifest: ${error instanceof Error ? error.message : String(error)}`)
+    refuse(io, `${file} is not a manifest: ${error instanceof Error ? error.message : String(error)}`)
     return undefined
   }
 }
@@ -586,7 +612,7 @@ function assemble(manifestFile: string, manifest: Manifest, base: string, develo
       sources.push({ file, turtle: readFileSync(join(root, file), 'utf8') })
     }
     catch {
-      io.err(`Cannot read ${file}, which ${manifestFile} lists under "publish.files".`)
+      refuse(io, `Cannot read ${file}, which ${manifestFile} lists under "publish.files".`)
       return undefined
     }
   }
@@ -594,7 +620,7 @@ function assemble(manifestFile: string, manifest: Manifest, base: string, develo
     return assemblePackage(pkg, sources, base, developer)
   }
   catch (error) {
-    io.err(error instanceof Error ? error.message : String(error))
+    refuse(io, error instanceof Error ? error.message : String(error))
     return undefined
   }
 }
@@ -611,7 +637,7 @@ async function developerOf(base: string, token: string, io: ShapesIo): Promise<s
     })
   }
   catch (error) {
-    io.err(`Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
+    refuse(io, `Cannot reach ${base}: ${error instanceof Error ? error.message : String(error)}`)
     return undefined
   }
   const body = await json(response) as Report & Problem
@@ -624,17 +650,17 @@ function build(manifestFile: string, given: string, developerFlag: string | unde
   const manifest = readManifest(manifestFile, io)
   if (!manifest) return 2
   if (!manifest.publish) {
-    io.err(`${manifestFile} has no "publish" package to build.`)
+    refuse(io, `${manifestFile} has no "publish" package to build.`)
     return 2
   }
   const developer = developerFlag ?? manifest.developer
   if (!developer || !SLUG.test(developer)) {
-    io.err(`Name the developer with --developer or "developer" in ${manifestFile}: the package address holds it.`)
+    refuse(io, `Name the developer with --developer or "developer" in ${manifestFile}: the package address holds it.`)
     return 2
   }
   const base = given || withoutTrailingSlash(manifest.service ?? '') || DEFAULT_BASE
   if (!safeAddress(base)) {
-    io.err(`The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
+    refuse(io, `The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
     return 2
   }
   const turtle = assemble(manifestFile, manifest, base, developer, io)
@@ -642,7 +668,8 @@ function build(manifestFile: string, given: string, developerFlag: string | unde
   if (out) {
     mkdirSync(dirname(out), { recursive: true })
     writeFileSync(out, turtle)
-    io.out(`Wrote ${out} for ${packageAddress(base, developer, manifest.publish).address}`)
+    done(io, `Wrote ${out}`)
+    detail(io, `for ${packageAddress(base, developer, manifest.publish).address}`)
   }
   else {
     io.out(turtle)
@@ -674,28 +701,32 @@ export function shapeAddress(given: string, base: string): { address: string, sl
   return { address, slug, version, name }
 }
 
+/** A binding pull wrote: the file, its name under "generate", and whether the file is new. */
+export interface Pulled { path: string, binding: string, created: boolean }
+
 /**
  * Writes, or with check compares, the binding of each kind under "generate". `only` keeps the bindings named, so
- * add and update pull what they changed and nothing else. `written` collects the files written.
+ * add and update pull what they changed and nothing else, and say so themselves. `written` collects what was written.
  */
 export async function pull(file: string, given: string, developerFlag: string | undefined, check: boolean, io: ShapesIo,
-  only?: string[], written?: string[]): Promise<number> {
+  only?: string[], written: Pulled[] = []): Promise<number> {
   const manifest = readManifest(file, io)
   if (!manifest) return 2
   const base = given || withoutTrailingSlash(manifest.service ?? '') || DEFAULT_BASE
   if (!safeAddress(base)) {
-    io.err(`The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
+    refuse(io, `The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
     return 2
   }
   const kinds = Object.entries(manifest.generate?.kinds ?? {}).filter(([name]) => !only || only.includes(name))
   if (kinds.length === 0) {
     if (only) return 0
-    io.err(`${file} lists no kinds under "generate".`)
+    refuse(io, `${file} lists no kinds under "generate". Add a package with \`hypersona add <package>\`.`)
     return 2
   }
   const developer = developerFlag ?? manifest.developer
   const folder = manifest.generate?.folder ?? 'src/kinds'
-  const resolved = await pinned(file, manifest, base, check, io)
+  const lockWritten: string[] = []
+  const resolved = await pinned(file, manifest, base, check, io, lockWritten)
   if (!resolved) return check ? 1 : 2
   const targets: Target[] = []
   for (const [name, kind] of kinds) {
@@ -705,48 +736,83 @@ export async function pull(file: string, given: string, developerFlag: string | 
   }
   // Every kind is fetched at once; what each gave is then written, or compared, in the manifest's order.
   const modules = await Promise.all(targets.map((target) => moduleOf(target, io)))
-  let failed = 0
+  const outdated: Target[] = []
+  let unread = 0
   targets.forEach((target, i) => {
     const generated = modules[i]
-    if (generated === undefined || !settle(target, generated, check, io)) failed++
-    else if (!check) written?.push(target.out)
+    if (generated === undefined) unread++
+    else if (check) {
+      if (!same(target, generated)) outdated.push(target)
+    }
+    else written.push(write(target, generated))
   })
-  if (check && failed === 0) io.out(`Every binding matches what ShapeHub serves.`)
-  return failed === 0 ? 0 : 1
+  if (only === undefined) {
+    io.record?.({ service: base, pulled: written.map((one) => one.path), outdated: outdated.map((target) => target.out), lock: resolved })
+    pulled({ check, targets, written, outdated, unread, lockWritten }, io)
+  }
+  return unread + outdated.length === 0 ? 0 : 1
 }
 
-interface Target { shape: string, out: string, where: NonNullable<ReturnType<typeof shapeAddress>> }
+interface Target { binding: string, shape: string, out: string, where: NonNullable<ReturnType<typeof shapeAddress>> }
+
+/** What pull says when run on its own: what it wrote, or what does not match, and the next step. */
+function pulled({ check, targets, written, outdated, unread, lockWritten }: { check: boolean, targets: Target[], written: Pulled[],
+  outdated: Target[], unread: number, lockWritten: string[] }, io: ShapesIo): void {
+  const total = targets.length
+  if (unread) {
+    failed(io, `${unread} of ${count(total, 'binding')} could not be read from ShapeHub`)
+    fix(io, 'Run `hypersona pull` again in a moment: a version released a moment ago can take a minute to reach every server.', 'apps/read-and-write/')
+    return
+  }
+  if (check) {
+    if (outdated.length === 0) {
+      done(io, `Every binding matches what ShapeHub serves`)
+      detail(io, count(total, 'binding'))
+      return
+    }
+    failed(io, `${outdated.length} of ${count(total, 'binding')} ${outdated.length === 1 ? 'is' : 'are'} not what ShapeHub serves`)
+    const width = Math.max(...outdated.map((target) => target.out.length))
+    for (const target of outdated) item(io, 'change', target.out, short(target.shape), { width, toErr: true })
+    fix(io, 'Run `hypersona pull` and commit the result.', 'apps/read-and-write/')
+    return
+  }
+  done(io, `Pulled ${count(written.length, 'binding')}`)
+  const width = Math.max(...written.map((one) => one.binding.length))
+  written.forEach((one, i) => item(io, one.created ? 'add' : 'change', one.binding, `${one.path}  ${short(targets[i]!.shape)}`, { width }))
+  for (const lock of lockWritten) item(io, 'add', lock, 'commit it')
+  docs(io, 'apps/read-and-write/')
+}
 
 /**
  * The version each dependency with a range resolves to, from hypersona.lock.json, which it writes when a range is not
  * pinned yet. With check it writes nothing and fails when the lock does not pin every range.
  */
-async function pinned(file: string, manifest: Manifest, base: string, check: boolean, io: ShapesIo): Promise<Record<string, string> | undefined> {
+async function pinned(file: string, manifest: Manifest, base: string, check: boolean, io: ShapesIo, lockWritten: string[]): Promise<Record<string, string> | undefined> {
   const lockFile = lockFileOf(file)
   try {
     const lock = readLock(lockFile)
     const resolution = await resolveDependencies(manifest, lock, base, io, { frozen: check })
     if (resolution.changed && check) {
-      io.err(`${lockFile} pins dependencies the manifest no longer asks for. Run hypersona pull, and commit ${LOCK_FILE}.`)
+      refuse(io, `${lockFile} pins dependencies the manifest no longer asks for. Run \`hypersona pull\`, and commit ${LOCK_FILE}.`)
       return undefined
     }
     if (resolution.changed) {
       writeLock(lockFile, resolution.lock)
-      io.out(`Wrote ${lockFile}`)
+      lockWritten.push(lockFile)
     }
-    for (const move of resolution.majors) io.err(majorMove(move.name, move.from, move.to)!)
+    for (const move of resolution.majors) warning(io, majorMove(move.name, move.from, move.to)!)
     return resolution.resolved
   }
   catch (error) {
-    io.err(error instanceof Error ? error.message : String(error))
+    refuse(io, error instanceof Error ? error.message : String(error))
     return undefined
   }
 }
 
-/** Where one `generate.kinds` entry is served and where its binding goes, or undefined after saying what is wrong. */
 /** What a kind of the manifest is read against: the manifest, the service, the developer and the resolved ranges. */
 interface KindContext { manifest: Manifest, base: string, developer: string | undefined, resolved: Record<string, string> }
 
+/** Where one `generate.kinds` entry is served and where its binding goes, or undefined after saying what is wrong. */
 function targetOf(name: string, kind: string, { manifest, base, developer, resolved }: KindContext, out: string,
   io: ShapesIo): Target | undefined {
   let shape: string
@@ -754,19 +820,19 @@ function targetOf(name: string, kind: string, { manifest, base, developer, resol
     shape = resolveKind(kind, manifest, base, developer, resolved)
   }
   catch (error) {
-    io.err(`"generate.kinds.${name}": ${error instanceof Error ? error.message : String(error)}`)
+    refuse(io, `"generate.kinds.${name}": ${error instanceof Error ? error.message : String(error)}`)
     return undefined
   }
   const where = shapeAddress(shape, base)
   if (!where) {
-    io.err(`"generate.kinds.${name}" is ${kind}, whose package address has no version.`)
+    refuse(io, `"generate.kinds.${name}" is ${kind}, whose package address has no version.`)
     return undefined
   }
   if (!safeAddress(where.address)) {
-    io.err(`${shape}: ShapeHub addresses must start with https://. Plain http is only for localhost and 127.0.0.1.`)
+    refuse(io, `${shape}: ShapeHub addresses must start with https://. Plain http is only for localhost and 127.0.0.1.`)
     return undefined
   }
-  return { shape, out, where }
+  return { binding: name, shape, out, where }
 }
 
 /** The binding module of one kind, from the schema and context ShapeHub serves, or undefined after saying why not. */
@@ -779,23 +845,21 @@ async function moduleOf({ shape, where }: Target, io: ShapesIo): Promise<string 
     return generateShapeModule({ schema, context, slug: where.slug, version: where.version, iri: shape, bindingModule: '@hypersona-org/sdk' })
   }
   catch (error) {
-    io.err(`${shape}: ${error instanceof Error ? error.message : String(error)}`)
+    refuse(io, `${short(shape)}: ${error instanceof Error ? error.message : String(error)}`)
     return undefined
   }
 }
 
-/** Writes the binding, or with --check compares it with the file. False when the file is not what ShapeHub serves. */
-function settle({ shape, out, where }: Target, generated: string, check: boolean, io: ShapesIo): boolean {
-  if (check) {
-    const current = existsSync(out) ? readFileSync(out, 'utf8') : undefined
-    if (current === generated) return true
-    io.err(`${out} is not what ShapeHub serves for ${shape}. Run: hypersona pull`)
-    return false
-  }
+/** True when the binding on disk is what ShapeHub serves. */
+function same({ out }: Target, generated: string): boolean {
+  return existsSync(out) && readFileSync(out, 'utf8') === generated
+}
+
+function write({ binding, out }: Target, generated: string): Pulled {
+  const created = !existsSync(out)
   mkdirSync(dirname(out), { recursive: true })
   writeFileSync(out, generated)
-  io.out(`Wrote ${out} from ${where.address}`)
-  return true
+  return { path: out, binding, created }
 }
 
 /** Waits before each retry of a shape file that answered 404: a version published a moment ago can still be on its way. */

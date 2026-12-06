@@ -6,6 +6,7 @@ import { describe, expect, it } from 'vitest'
 import { assemblePackage, parseManifest } from '../src/manifest.js'
 import { relativeStarter, runCli } from '../src/project-cli.js'
 import { starter, type ShapesIo } from '../src/shapes-cli.js'
+import type { Terminal } from '../src/term.js'
 import { matcher, parseVersion } from '../src/versions.js'
 
 const BASE = 'https://hypersona.example'
@@ -109,10 +110,17 @@ describe('hypersona search', () => {
   it('matches every word against names, titles, descriptions and kinds, and says how to add each', async () => {
     const { io, out } = service()
     expect(await runCli(['search', 'due', 'date'], io)).toBe(0)
-    expect(out).toEqual(['todo 2.0.0  Todo: To-dos with a due date, a star and steps.', '  kinds: Todo, Status', '  hypersona add todo'])
+    expect(out).toEqual([
+      '  todo  2.0.0  Todo, Status',
+      '               To-dos with a due date, a star and steps.',
+      '',
+      '1 package.',
+      '',
+      'Next: hypersona add todo',
+    ])
     const kinds = service()
     expect(await runCli(['search', 'recipe'], kinds.io)).toBe(0)
-    expect(kinds.out[0]).toMatch(/^acme\/recipes 1\.0\.0/)
+    expect(kinds.out[0]).toMatch(/^ {2}acme\/recipes {2}1\.0\.0 {2}/)
   })
 
   it('answers one JSON object with --json, also when nothing matches', async () => {
@@ -133,7 +141,7 @@ describe('hypersona search', () => {
     const { io, out } = service()
     const plain: ShapesIo = { ...io, fetch: ((url: string, init?: RequestInit) => (String(url).endsWith('/api/catalog') ? Promise.resolve(new Response(null, { status: 503 })) : io.fetch(url, init))) as typeof fetch }
     expect(await runCli(['search', 'status', '--limit', '1'], plain)).toBe(0)
-    expect(out[0]).toBe('todo 2.0.0')
+    expect(out.slice(0, 4)).toEqual(['  todo  2.0.0  Todo, Status', '', '1 package.', ''])
   })
 })
 
@@ -156,7 +164,10 @@ describe('hypersona add', () => {
     })
     expect(readFileSync(join(dir, 'src', 'kinds', 'Todo.ts'), 'utf8')).toContain(`${SHAPEHUB}/todo@2.0.0#Todo`)
     expect(existsSync(join(dir, 'src', 'kinds', 'Status.ts'))).toBe(true)
-    expect(out).toContain(`Added todo: ${SHAPEHUB}/todo ^2.0.0, now ${SHAPEHUB}/todo@2.0.0`)
+    expect(out.slice(0, 2)).toEqual(['✓ Added todo ^2.0.0', '  resolved to 2.0.0, 2 kinds added'])
+    expect(out).toContain(`  + Todo    ${join(dir, 'src', 'kinds', 'Todo.ts')}`)
+    expect(out).toContain(`  + ${join(dir, 'hypersona.lock.json')}  commit it`)
+    expect(out.at(-1)).toBe("Next: import { todoShape } from './kinds/Todo.js', then client.shape(todoShape)")
   })
 
   it('takes a range or one version, and only the kinds named', async () => {
@@ -194,7 +205,9 @@ describe('hypersona add', () => {
     const { io, out } = service(notes)
     expect(await runCli(['add', 'notes', '--manifest', manifest, '--no-pull'], io)).toBe(0)
     expect(read(manifest).generate.kinds).toEqual({ MemoryDetails: 'notes/MemoryDetails' })
-    expect(out).toContain('  Note, Memory: kinds of file, read and written with fileCollection, so no binding')
+    expect(out).toContain('  · Note, Memory  kinds of file: read and write them with fileCollection, so no binding')
+    expect(out).toContain('  · MemoryDetails  not pulled (--no-pull)')
+    expect(out.at(-1)).toBe('Next: hypersona pull writes the bindings')
     const named = service(notes)
     expect(await runCli(['add', 'notes', 'Memory', '--manifest', manifest], named.io)).toBe(1)
     expect(named.err[0]).toContain('Memory is a kind of file')
@@ -215,7 +228,7 @@ describe('hypersona add', () => {
     expect(unknown.err[0]).toContain('hypersona search spaceship')
     const kind = service()
     expect(await runCli(['add', 'todo', 'Rocket', '--manifest', manifest], kind.io)).toBe(1)
-    expect(kind.err[0]).toBe('todo 2.0.0 has no kind Rocket. Its kinds: Todo, Status.')
+    expect(kind.err[0]).toBe('✗ todo 2.0.0 has no kind Rocket. Its kinds: Todo, Status.')
     const range = service()
     expect(await runCli(['add', 'todo@^3', '--manifest', manifest], range.io)).toBe(1)
     expect(range.err[0]).toContain('Its versions: 2.0.0, 1.2.0, 1.1.0, 1.0.0')
@@ -315,13 +328,14 @@ describe('the lock file', () => {
     expect(pulled.urls[0]).toBe(`${BASE}/shapes/todo/2.0.0/Todo.schema.json`)
     const updated = service(newer)
     expect(await runCli(['update', '--manifest', manifest], updated.io)).toBe(0)
-    expect(updated.out).toContain(`Moved todo to ${SHAPEHUB}/todo@2.1.0 (was ${SHAPEHUB}/todo@2.0.0)`)
+    expect(updated.out[0]).toBe('✓ Updated 1 dependency')
+    expect(updated.out).toContain('  ~ todo  todo@2.0.0 → todo@2.1.0')
     expect(updated.err).toEqual([])
     expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo@2.1.0`)
     expect(readFileSync(join(dir, 'src', 'kinds', 'Todo.ts'), 'utf8')).toContain(`${SHAPEHUB}/todo@2.1.0#Todo`)
     const major = service(newer)
     expect(await runCli(['update', 'todo@^3', '--manifest', manifest, '--no-pull'], major.io)).toBe(0)
-    expect(major.err).toEqual(['todo moves from major version 2 to 3, which ShapeHub treats as other kinds: people are asked to allow them again, and things saved under 2.x are not found as 3.x.'])
+    expect(major.err).toEqual(['! todo moves from major version 2 to 3, which ShapeHub treats as other kinds: people are asked to allow them again, and things saved under 2.x are not found as 3.x.'])
     expect(read(manifest).dependencies.todo.version).toBe('^3')
     expect(read(join(dir, 'hypersona.lock.json')).dependencies.todo.resolved).toBe(`${SHAPEHUB}/todo@3.0.0`)
   })
@@ -365,7 +379,7 @@ describe('the lock file', () => {
     writeFileSync(manifest, JSON.stringify(edited))
     const pulled = service()
     expect(await runCli(['pull', '--manifest', manifest], pulled.io)).toBe(0)
-    expect(pulled.err).toEqual(['todo moves from major version 1 to 2, which ShapeHub treats as other kinds: people are asked to allow them again, and things saved under 1.x are not found as 2.x.'])
+    expect(pulled.err).toEqual(['! todo moves from major version 1 to 2, which ShapeHub treats as other kinds: people are asked to allow them again, and things saved under 1.x are not found as 2.x.'])
   })
 
   it('update name@latest writes ^ and the newest version, as add does', async () => {
@@ -393,7 +407,8 @@ describe('the lock file', () => {
     writeFileSync(manifest, JSON.stringify({ manifestVersion: 1, dependencies: { todo: `${SHAPEHUB}/todo/1.0.0` } }))
     const kept = service(newer)
     expect(await runCli(['update', '--manifest', manifest], kept.io)).toBe(0)
-    expect(kept.out.join('\n')).toContain('Kept todo: pinned to')
+    expect(kept.out[0]).toBe('✓ Every dependency is up to date')
+    expect(kept.out[1]).toBe('  · todo  pinned to todo@1.0.0. Give todo@<range> to move it')
     expect(read(manifest).dependencies.todo).toBe(`${SHAPEHUB}/todo/1.0.0`)
     expect(await runCli(['update', 'todo@^1', '--manifest', manifest], service(newer).io)).toBe(0)
     expect(read(manifest).dependencies.todo).toEqual({ package: `${SHAPEHUB}/todo`, version: '^1' })
@@ -410,6 +425,100 @@ describe('the command line', () => {
     expect(await runCli(['launch'], service().io)).toBe(2)
     expect(await runCli([], service().io)).toBe(2)
     expect(await runCli(['add', 'todo', '--force'], service().io)).toBe(2)
+  })
+
+  it('shows one command\'s help, and for a typo the command that was likely meant', async () => {
+    const one = service()
+    expect(await runCli(['help', 'release'], one.io)).toBe(0)
+    expect(one.out[0]).toMatch(/^Usage: hypersona release /)
+    const flag = service()
+    expect(await runCli(['add', '--help'], flag.io)).toBe(0)
+    expect(flag.out[0]).toMatch(/^Usage: hypersona add /)
+    const typo = service()
+    expect(await runCli(['publsh'], typo.io)).toBe(2)
+    expect(typo.err).toEqual(['✗ hypersona has no command publsh. Did you mean hypersona publish?', '', 'See every command with hypersona help.'])
+    const none = service()
+    expect(await runCli([], none.io)).toBe(2)
+    expect(none.err[0]).toBe('✗ Give a command.')
+    const wrong = service()
+    expect(await runCli(['add', 'todo', '--force'], wrong.io)).toBe(2)
+    expect(wrong.err.slice(0, 3)).toEqual(['✗ That is not how hypersona add is used.', '', expect.stringMatching(/^Usage: hypersona add /)])
+    expect(wrong.err.at(-1)).toBe('Docs: https://developer.hypersona.org/apps/read-and-write/')
+  })
+
+  it('prints only what went wrong with --quiet', async () => {
+    const manifest = join(app(), 'hypersona.json')
+    const quiet = service()
+    expect(await runCli(['add', 'todo', '--manifest', manifest, '--quiet'], quiet.io)).toBe(0)
+    expect(quiet.out).toEqual([])
+    expect(read(manifest).dependencies.todo).toBeDefined()
+    const failing = service()
+    expect(await runCli(['add', 'rocket', '--manifest', manifest, '--quiet'], failing.io)).toBe(1)
+    expect(failing.err[0]).toContain('lists no package rocket')
+  })
+
+  it('in the rich look shows badges, a spinner while it waits, the next step and the docs page', async () => {
+    const manifest = join(app(), 'hypersona.json')
+    const spun: string[] = []
+    let stopped = 0
+    const term: Terminal = {
+      look: 'rich', color: true, columns: 80, now: () => 0, started: 0,
+      spin: (label) => {
+        spun.push(label)
+        return () => stopped++
+      },
+    }
+    const { io, out } = service()
+    expect(await runCli(['add', 'todo', '--manifest', manifest], { ...io, terminal: () => term })).toBe(0)
+    expect(spun).toEqual(['Adding todo'])
+    expect(stopped).toBeGreaterThan(0)
+    expect(out[0]).toBe('\x1b[1;30;42m ✓ \x1b[0m \x1b[1mAdded todo ^2.0.0\x1b[0m')
+    expect(out.at(-2)).toContain('\x1b[1mNext:')
+    expect(out.at(-1)).toContain('\x1b]8;;https://developer.hypersona.org/apps/read-and-write/')
+    // --plain gives the same words in the quiet look, and no spinner.
+    const plain = service()
+    let asked: unknown
+    expect(await runCli(['search', '--plain'], { ...plain.io, terminal: (flags) => {
+      asked = flags
+      return { look: 'quiet', color: false, now: () => 0, started: 0 }
+    } })).toBe(0)
+    expect(asked).toEqual({ plain: true, noColor: false })
+    expect(plain.out.at(-1)).toBe('Next: hypersona add <package>')
+  })
+
+  it('init asks for the package and developer in a terminal, and never with flags or without one', async () => {
+    const dir = app()
+    const manifest = join(dir, 'hypersona.json')
+    const questions: string[] = []
+    const answers = ['My Pantry', 'pantry', 'noor']
+    const term: Terminal = { look: 'rich', color: false, now: () => 0, started: 0, ask: async (question) => {
+      questions.push(question)
+      return answers.shift() ?? ''
+    } }
+    const { io, out } = service()
+    expect(await runCli(['init', '--manifest', manifest], { ...io, terminal: () => term })).toBe(0)
+    expect(questions).toHaveLength(3)
+    expect(questions[1]).toContain('Lowercase letters, digits and dashes')
+    expect(read(manifest)).toMatchObject({ developer: 'noor', publish: { name: 'pantry' } })
+    expect(out[0]).toBe('✓ Started the package pantry 0.1.0')
+    const skipped = join(app(), 'hypersona.json')
+    const none: Terminal = { ...term, ask: async () => '' }
+    expect(await runCli(['init', '--manifest', skipped], { ...service().io, terminal: () => none })).toBe(0)
+    expect(read(skipped).publish).toBeUndefined()
+    const flagged = join(app(), 'hypersona.json')
+    const never: Terminal = { ...term, ask: async () => { throw new Error('init asked although flags were given') } }
+    expect(await runCli(['init', '--manifest', flagged, '--developer', 'noor'], { ...service().io, terminal: () => never })).toBe(0)
+  })
+
+  it('answers --json with the fields a script needs and the time it took', async () => {
+    const manifest = join(app(), 'hypersona.json')
+    const { io, out } = service()
+    expect(await runCli(['add', 'todo', '--manifest', manifest, '--json'], { ...io, terminal: () => { throw new Error('no terminal for --json') } })).toBe(0)
+    const answer = JSON.parse(out.join('\n'))
+    expect(answer).toMatchObject({ ok: true, name: 'todo', version: '2.0.0' })
+    expect(typeof answer.durationMs).toBe('number')
+    expect(answer.messages[0]).toBe('✓ Added todo ^2.0.0')
+    expect(answer.messages).not.toContain('')
   })
 
   it('still runs the older spelling hypersona shapes <command>, whose init writes a package file', async () => {

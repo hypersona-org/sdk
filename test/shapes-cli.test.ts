@@ -53,7 +53,8 @@ describe('hypersona shapes (fake service)', () => {
     const { fake, calls, out, err } = io(() => json(200, { ok: true, slug: 'recipes', version: '0.1.0', address: `${BASE}/shapes/ruben/recipes/0.1.0`, errors: [], hints: [], changes: [] }))
     expect(await runShapes(['shapes', 'check', file], fake)).toBe(0)
     expect(calls).toEqual([{ url: `${BASE}/shapes/checks`, method: 'POST', authorization: `Bearer ${TOKEN}`, contentType: 'text/turtle', body: readFileSync(file, 'utf8'), redirect: 'error' }])
-    expect(out[0]).toContain(`${BASE}/shapes/ruben/recipes/0.1.0`)
+    expect(out.slice(0, 2)).toEqual(['✓ recipes 0.1.0 is fine', `  It would be published at ${BASE}/shapes/ruben/recipes/0.1.0`])
+    expect(out.at(-1)).toBe('Next: hypersona publish publishes it')
     expect(err).toEqual([])
   })
 
@@ -64,7 +65,15 @@ describe('hypersona shapes (fake service)', () => {
       hints: [{ code: 'no_target_class', message: 'Shape Thing has no class.' }],
     }))
     expect(await runShapes(['shapes', 'check', packageFile()], fake)).toBe(1)
-    expect(err).toEqual(['error wrong_package_iri: The package IRI must be X.', 'error invalid_version: Three numbers.', 'hint no_target_class: Shape Thing has no class.'])
+    expect(err).toEqual([
+      '✗ The package has 2 errors and 1 hint',
+      '  ✗ wrong_package_iri  The package IRI must be X.',
+      '  ✗ invalid_version    Three numbers.',
+      '  ! no_target_class    Shape Thing has no class.',
+      '',
+      'Fix the errors, then run hypersona check again.',
+      'Docs: https://developer.hypersona.org/shapes/package-terms/',
+    ])
   })
 
   it('publish prints the address and what changed', async () => {
@@ -74,21 +83,37 @@ describe('hypersona shapes (fake service)', () => {
     }))
     expect(await runShapes(['shapes', 'publish', packageFile(), '--base', BASE], fake)).toBe(0)
     expect(calls[0]?.url).toBe(`${BASE}/shapes`)
-    expect(out).toEqual([`Published ${BASE}/shapes/ruben/recipes/1.1.0`, 'Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.', 'Changes against 1.0.0:', '  added Recipe.servings', '  changed Recipe.name: a -> b', '  removed Old'])
+    expect(out).toEqual([
+      '✓ Published recipes 1.1.0',
+      `  ${BASE}/shapes/ruben/recipes/1.1.0`,
+      '  Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.',
+      '  Against 1.0.0:',
+      '    + Recipe.servings',
+      '    ~ Recipe.name      a → b',
+      '    - Old',
+      '',
+      'Next: apps use it with hypersona add recipes',
+    ])
   })
 
   it('publish reports a refusal with its findings, or its sentence and code', async () => {
     const refused = io(() => json(422, { detail: 'The package has 1 error.', code: 'kind_changed', errors: [{ code: 'kind_changed', message: 'Shape Recipe changed its class.' }], hints: [] }))
     expect(await runShapes(['shapes', 'publish', packageFile()], refused.fake)).toBe(1)
-    expect(refused.err).toEqual(['error kind_changed: Shape Recipe changed its class.'])
+    expect(refused.err).toEqual([
+      '✗ The service refused the package: 1 error',
+      '  ✗ kind_changed  Shape Recipe changed its class.',
+      '',
+      'Fix the errors, then run hypersona check again.',
+      'Docs: https://developer.hypersona.org/shapes/package-terms/',
+    ])
 
     const exists = io(() => json(409, { detail: '1.0.0 is already published. Use 1.0.1 or later.', code: 'version_exists' }))
     expect(await runShapes(['shapes', 'publish', packageFile()], exists.fake)).toBe(1)
-    expect(exists.err).toEqual(['1.0.0 is already published. Use 1.0.1 or later. (version_exists)'])
+    expect(exists.err).toEqual(['✗ 1.0.0 is already published. Use 1.0.1 or later. (version_exists)', '', 'See what version_exists means.', 'Docs: https://developer.hypersona.org/reference/errors/'])
 
     const plain = io(() => new Response('nope', { status: 502 }))
     expect(await runShapes(['shapes', 'publish', packageFile()], plain.fake)).toBe(1)
-    expect(plain.err).toEqual(['The service answered 502.'])
+    expect(plain.err).toEqual(['✗ The service answered 502.'])
 
     const down = io(() => { throw new Error('connect refused') })
     expect(await runShapes(['shapes', 'check', packageFile()], down.fake)).toBe(1)
@@ -107,7 +132,7 @@ describe('hypersona shapes (fake service)', () => {
     for (const command of ['check', 'publish']) {
       const same = serving(turtle.replace(/\n\n/g, '\n'))
       expect(await runShapes(['shapes', command, file], same.fake), command).toBe(0)
-      expect(same.out).toEqual([`${address} is already published with the same package. Nothing to do.`])
+      expect(same.out).toEqual(['✓ ruben/recipes@0.1.0 is already published with the same package', '  Nothing to do.'])
       expect(same.calls[1]).toMatchObject({ url: address, authorization: null, redirect: 'error' })
       const changed = serving(turtle.replace('hsd:minCount 1', 'hsd:minCount 0'))
       expect(await runShapes(['shapes', command, file], changed.fake), command).toBe(1)
@@ -139,7 +164,8 @@ describe('hypersona shapes (fake service)', () => {
     for (const argv of [[], ['shapes'], ['shapes', 'delete', 'x.ttl'], ['shapes', 'init'], ['shapes', 'pull', 'x.json'], ['shapes', 'pull', '--bogus'], ['shapes', 'check', '--base'], ['shapes', 'check', 'x.ttl', '--bogus', '1'], ['shapes', 'check', 'x.ttl', '--base']]) {
       const { fake, calls, err } = io(() => json(200, {}))
       expect(await runShapes(argv, fake)).toBe(2)
-      expect(err[0]).toContain('Usage')
+      expect(err[0]).toMatch(/^✗ /)
+      expect(err.join('\n')).toContain('hypersona help')
       expect(calls).toEqual([])
     }
     const noBase = io(() => json(200, {}), { HYPERSONA_PUBLISH_TOKEN: TOKEN })
@@ -159,7 +185,7 @@ describe('hypersona shapes (fake service)', () => {
     const written = readFileSync(file, 'utf8')
     expect(written).toContain(`<${BASE}/shapes/ruben/recipes> a hsd:Package`)
     expect(written).toContain(`@prefix :       <${BASE}/shapes/ruben/recipes/0.1.0#> .`)
-    expect(out[0]).toContain('hypersona check')
+    expect(out).toEqual([`✓ Wrote ${file}`, '', `Next: edit it, then run hypersona check ${file}`])
     expect(await runShapes(['shapes', 'init', file, '--developer', 'ruben', '--package', 'recipes'], fake)).toBe(1)
     expect(readFileSync(file, 'utf8')).toBe(written)
     expect(await runShapes(['shapes', 'init', file + '2', '--developer', 'Ruben', '--package', 'recipes'], fake)).toBe(2)
@@ -267,18 +293,24 @@ describe('hypersona shapes (fake service)', () => {
     expect(saved.calls.map(c => `${c.method} ${c.url}`)).toEqual([`POST ${BASE}/shapes/checks`, `PUT ${address}`])
     expect(saved.calls.every(c => c.authorization === `Bearer ${TOKEN}` && c.contentType === 'text/turtle' && c.redirect === 'error')).toBe(true)
     expect(saved.calls[1]?.body).toBe(saved.calls[0]?.body)
-    expect(saved.out).toEqual([`Saved the draft ${address}`, 'Only your own account can use it. Publish it with --draft again to replace it, or fix it with: hypersona shapes release'])
+    expect(saved.out).toEqual([
+      '✓ Saved recipes 0.1.0 as a draft',
+      `  ${address}`,
+      '  Only your own account can use it. Publishing it with --draft again replaces it.',
+      '',
+      'Next: hypersona release fixes this version for good',
+    ])
 
     const replaced = io(call => (call.method === 'PUT' ? json(200, { ...draft, draft: true, replacesDraft: true }) : ACCOUNT('ruben')(call)))
     expect(await runShapes(['shapes', 'publish', '--draft', '--base', BASE, '--manifest', project({ publish: PACKAGE })], replaced.fake)).toBe(0)
     expect(replaced.calls.map(c => `${c.method} ${c.url}`)).toEqual([`POST ${BASE}/shapes/checks`, `POST ${BASE}/shapes/checks`, `PUT ${BASE}/shapes/ruben/board/1.0.0`])
-    expect(replaced.out[0]).toBe(`Replaced the draft ${address}`)
+    expect(replaced.out.slice(0, 2)).toEqual(['✓ Replaced the draft of recipes 0.1.0', `  ${address}`])
 
     // A package with an error is never put, and the credential never goes to an address outside the service.
     const broken = io(() => json(200, { ...draft, ok: false, errors: [{ code: 'invalid_version', message: 'Not a version' }] }))
     expect(await runShapes(['shapes', 'publish', packageFile(), '--draft'], broken.fake)).toBe(1)
     expect(broken.calls.map(c => c.method)).toEqual(['POST'])
-    expect(broken.err).toEqual(['error invalid_version: Not a version'])
+    expect(broken.err.slice(0, 2)).toEqual(['✗ recipes 0.1.0 has 1 error', '  ✗ invalid_version  Not a version'])
     const elsewhere = io(() => json(200, { ...draft, address: 'https://elsewhere.example/shapes/ruben/recipes/0.1.0' }))
     expect(await runShapes(['shapes', 'publish', packageFile(), '--draft'], elsewhere.fake)).toBe(1)
     expect(elsewhere.calls.map(c => c.url)).toEqual([`${BASE}/shapes/checks`])
@@ -287,19 +319,19 @@ describe('hypersona shapes (fake service)', () => {
     const checked = io(() => json(200, { ...draft, replacesDraft: true }))
     expect(await runShapes(['shapes', 'check', packageFile(), '--draft'], checked.fake)).toBe(0)
     expect(checked.calls.map(c => `${c.method} ${c.url}`)).toEqual([`POST ${BASE}/shapes/checks`])
-    expect(checked.out).toEqual([`recipes 0.1.0 is fine. It would replace your draft at ${address}`])
+    expect(checked.out).toEqual(['✓ recipes 0.1.0 is fine', `  It would replace your draft at ${address}`, '', 'Next: hypersona publish --draft saves it'])
     const fresh = io(() => json(200, { ...draft, replacesDraft: false }))
     expect(await runShapes(['shapes', 'check', packageFile(), '--draft'], fresh.fake)).toBe(0)
-    expect(fresh.out).toEqual([`recipes 0.1.0 is fine. It would be saved as a draft at ${address}`])
+    expect(fresh.out.slice(0, 2)).toEqual(['✓ recipes 0.1.0 is fine', `  It would be saved as a draft at ${address}`])
 
     // Without --draft, a draft at that version is fixed with the package that is sent.
     const fixed = io(() => json(201, { ...draft, draft: false, replacesDraft: true }))
     expect(await runShapes(['shapes', 'publish', packageFile()], fixed.fake)).toBe(0)
     expect(fixed.calls.map(c => `${c.method} ${c.url}`)).toEqual([`POST ${BASE}/shapes`])
-    expect(fixed.out[0]).toBe(`Published ${address}, in place of your draft there`)
+    expect(fixed.out.slice(0, 2)).toEqual(['✓ Published recipes 0.1.0', `  ${address}, in place of your draft there`])
     const wouldFix = io(() => json(200, { ...draft, draft: false, replacesDraft: true }))
     expect(await runShapes(['shapes', 'check', packageFile()], wouldFix.fake)).toBe(0)
-    expect(wouldFix.out).toEqual([`recipes 0.1.0 is fine. It would be published at ${address}, in place of your draft there`])
+    expect(wouldFix.out.slice(0, 2)).toEqual(['✓ recipes 0.1.0 is fine', `  It would be published at ${address}, in place of your draft there`])
   })
 
   it('release patches the status of the manifest\'s package, or of the package and version named, to published', async () => {
@@ -310,18 +342,24 @@ describe('hypersona shapes (fake service)', () => {
     expect(released.calls[0]).toMatchObject({ url: `${BASE}/shapes/checks`, method: 'POST', body: '' })
     expect(released.calls[1]).toEqual({ url: address, method: 'PATCH', authorization: `Bearer ${TOKEN}`, contentType: 'application/merge-patch+json', body: '{"status":"published"}', redirect: 'error' })
     expect(released.calls).toHaveLength(2)
-    expect(released.out).toEqual([`Released ${address}`, 'It never changes from here. Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.'])
+    expect(released.out).toEqual([
+      '✓ Released board 1.0.0',
+      `  ${address}`,
+      '  It never changes from here. Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.',
+      '',
+      'Next: apps use it with hypersona add ruben/board',
+    ])
     expect(released.err).toEqual([])
 
     const version404 = (call: Call) => (call.method === 'PATCH' ? json(404, { detail: 'You have no draft or version at ruben/board/1.0.0', code: 'no_such_version' }) : ACCOUNT('ruben')(call))
     const named = io(version({ address: `${BASE}/shapes/ruben/recipes/2.0.0`, status: 'published', review: 'reviewed' }))
     expect(await runShapes(['shapes', 'release', '--package', 'recipes', '--version', '2.0.0', '--base', BASE], named.fake)).toBe(0)
     expect(named.calls[1]?.url).toBe(`${BASE}/shapes/ruben/recipes/2.0.0`)
-    expect(named.out[1]).toContain('Hypersona reviewed it')
+    expect(named.out[2]).toContain('Hypersona reviewed it')
 
     const missing = io(version404)
     expect(await runShapes(['shapes', 'release', '--manifest', project({ publish: PACKAGE })], missing.fake)).toBe(1)
-    expect(missing.err).toEqual(['You have no draft or version at ruben/board/1.0.0 (no_such_version)'])
+    expect(missing.err[0]).toBe('✗ You have no draft or version at ruben/board/1.0.0 (no_such_version)')
     const unreachable = io(() => { throw new TypeError('fetch failed') })
     expect(await runShapes(['shapes', 'release', '--manifest', project({ publish: PACKAGE })], unreachable.fake)).toBe(1)
     expect(unreachable.err[0]).toContain(`Cannot reach ${BASE}`)
@@ -336,18 +374,20 @@ describe('hypersona shapes (fake service)', () => {
     expect(draft.calls[1]).toMatchObject({ url: address, authorization: null, redirect: 'error' })
     expect(draft.calls).toHaveLength(2)
     expect(draft.out).toEqual([
-      `board 1.0.0 is a draft at ${address}`,
-      'Only your own account can use it, and publishing it with --draft again replaces it.',
-      'Release it with: hypersona release --package board --version 1.0.0',
+      '✓ board 1.0.0 is a draft',
+      `  ${address}`,
+      '  Only your own account can use it, and publishing it with --draft again replaces it.',
+      '',
+      'Next: hypersona release --package board --version 1.0.0 fixes it for good',
     ])
 
     const reviewed = io(answer({ developer: 'ruben', slug: 'recipes', version: '2.0.0', address: `${BASE}/shapes/ruben/recipes/2.0.0`, sha256: 'abc123', status: 'published', reviewed: true }))
     expect(await runShapes(['shapes', 'status', '--package', 'recipes', '--version', '2.0.0'], reviewed.fake)).toBe(0)
     expect(reviewed.calls[1]?.url).toBe(`${BASE}/shapes/ruben/recipes/2.0.0`)
-    expect(reviewed.out).toEqual([`recipes 2.0.0 is published at ${BASE}/shapes/ruben/recipes/2.0.0`, 'It never changes. Hypersona reviewed it, so it is listed for everyone.'])
+    expect(reviewed.out).toEqual(['✓ recipes 2.0.0 is published', `  ${BASE}/shapes/ruben/recipes/2.0.0`, '  It never changes. Hypersona reviewed it, so it is listed for everyone.'])
     const waiting = io(answer({ developer: 'ruben', slug: 'board', version: '1.0.0', address, sha256: 'abc123', status: 'published', reviewed: false }))
     expect(await runShapes(['shapes', 'status', '--manifest', project({ publish: PACKAGE })], waiting.fake)).toBe(0)
-    expect(waiting.out[1]).toContain('after Hypersona reviews it')
+    expect(waiting.out[2]).toContain('after Hypersona reviews it')
 
     const missing = io(answer({ detail: 'ShapeHub holds no package ruben/board 1.0.0', code: 'not_found' }, 404))
     expect(await runShapes(['shapes', 'status', '--manifest', project({ publish: PACKAGE })], missing.fake)).toBe(1)
@@ -365,7 +405,8 @@ describe('hypersona shapes (fake service)', () => {
     for (const argv of [['shapes', 'release', 'recipes.ttl'], ['shapes', 'release', '--draft'], ['shapes', 'pull', '--draft'], ['shapes', 'build', '--draft'], ['shapes', 'check', 'x.ttl', '--version', '1.0.0']]) {
       const { fake, calls, err } = io(() => json(200, {}))
       expect(await runShapes(argv, fake)).toBe(2)
-      expect(err[0]).toContain('Usage')
+      expect(err[0]).toMatch(/^✗ That is not how hypersona (release|pull|build|check) is used\.$/)
+      expect(err.some((line) => line.startsWith('Usage: hypersona '))).toBe(true)
       expect(calls).toEqual([])
     }
     const half = io(() => json(200, {}))
@@ -415,7 +456,7 @@ describe('ShapeHub at its own address (THU-860)', () => {
       const saved = hosted(call => (call.method === 'PUT' ? json(201, { ...draft, draft: true, replacesDraft: false }) : json(200, { ...draft, replacesDraft: false })))
       expect(await runShapes(['shapes', 'publish', file(), '--draft'], saved.fake)).toBe(0)
       expect(saved.calls.map(c => `${c.method} ${c.url}`)).toEqual([`POST ${APP}/shapes/checks`, `PUT ${address}`])
-      expect(saved.out[0]).toBe(`Saved the draft ${address}`)
+      expect(saved.out.slice(0, 2)).toEqual(['✓ Saved recipes 0.1.0 as a draft', `  ${address}`])
     }
     // The credential never goes to another host, or to the ShapeHub of another service.
     for (const address of ['https://shapehub.org.evil.example/ruben/recipes/0.1.0', 'https://staging.shapehub.org/ruben/recipes/0.1.0', 'https://shapehub.org']) {

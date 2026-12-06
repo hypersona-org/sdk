@@ -132,7 +132,7 @@ Agents get a shape's skills, and the package's, in `get_shape` once Hypersona ha
 npx hypersona check
 ```
 
-Fix every error and read every hint. The codes for descriptions, examples and skills:
+It prints `✓` and the version's address when the package is fine, or `✗` and one line per finding: `✗` for an error, `!` for a hint, each with its code. Add `--json` to read `errors`, `hints` and `changes` as fields. Fix every error and read every hint. The codes for descriptions, examples and skills:
 
 | Code | Means |
 | --- | --- |
