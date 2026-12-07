@@ -96,7 +96,7 @@
     "n3": "^2.13.12"
   },
   "peerDependencies": {
-    "@tanstack/db": "1.0.0-rc.1.6",
+    "@tanstack/db": "1.0.0-rc.1.7",
     "@tanstack/offline-transactions": "^1.2.1"
   },
   "peerDependenciesMeta": {
@@ -109,7 +109,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@tanstack/db": "1.0.0-rc.1.6",
+    "@tanstack/db": "1.0.0-rc.1.7",
     "@tanstack/offline-transactions": "1.2.1",
     "@types/jsonld": "^1.5.15",
     "@types/n3": "^1.26.0",
