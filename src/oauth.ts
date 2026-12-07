@@ -18,7 +18,7 @@ export type OAuthErrorCode =
   | 'no_pending_authorization'
   | 'invalid_token_response'
   | 'server_error'
-  | string
+  | (string & Record<never, never>)
 
 /**
  * An OAuth failure. `code` is the server's `error` value for token endpoint and authorization
