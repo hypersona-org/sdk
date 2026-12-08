@@ -124,7 +124,7 @@ Never change the unit of an item that has one: add a new item instead.""" .
 - At most 10 skills in a package.
 - For a skill of the whole package, attach it to the package's address, which is `<../pantry>` from the files (the package name after `../`): `<../pantry> hsd:skill <#pantry-conventions> .` Do not give that node a type: the manifest writes the package node.
 
-Agents get a shape's skills, and the package's, in `get_shape` once Hypersona has reviewed the package, or always for the developer's own account. Each skill is also served as `https://shapehub.org/{developer}/{name}@{version}/skills/{skill}/SKILL.md`, and at the older address `{base}/shapes/{developer}/{name}/{version}/skills/{skill}/SKILL.md`.
+Agents of the developer's own account get a shape's skills, and the package's, in `get_shape`, as reference about the data. Another person's agent does not get them from `get_shape`, even after Hypersona reviewed the package. Each skill is also served as `https://shapehub.org/{developer}/{name}@{version}/skills/{skill}/SKILL.md`, and at the older address `{base}/shapes/{developer}/{name}/{version}/skills/{skill}/SKILL.md`.
 
 ## 6. Check
 
