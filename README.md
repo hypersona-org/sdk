@@ -96,7 +96,7 @@ The same command line checks and publishes a shape package of your own. In a bui
 
 ## Let a coding agent do it
 
-The package ships two agent skills. `skills/hypersona/` teaches a coding agent such as Claude Code to add Hypersona to an app; `skills/hypersona-shapes/` teaches it to write a shape package. Run `npx skills sync` in a project that has the SDK installed, then ask your agent for the app you want.
+The package ships two agent skills. `skills/hypersona/` teaches a coding agent such as Claude Code to add Hypersona to an app; `skills/hypersona-shapes/` teaches it to write a shape package. In Claude Code or Codex, install the Hypersona plugin from the `hypersona-org/plugins` marketplace for both skills and the Hypersona MCP server. With any other agent, run `npx skills sync` in a project that has the SDK installed. Then ask your agent for the app you want.
 
 ## What the server decides
 
