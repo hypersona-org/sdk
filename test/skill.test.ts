@@ -41,18 +41,23 @@ describe('skills/hypersona/SKILL.md', () => {
     expect(headings).toContain('6. Read and write a shape')
   })
 
-  it('has a to-do manifest whose pull writes the todo 1.2.0 binding', async () => {
-    const manifest = /```json\n(\s*\{[^`]*"todo": "https:\/\/shapehub\.org\/hypersona\/todo@1\.2\.0"[^`]*\})\n\s*```/.exec(body)?.[1]
+  it('has a to-do manifest whose pull writes the todo 1.5.0 binding', async () => {
+    const manifest = /```json\n(\s*\{[^`]*"todo": \{ "package": "https:\/\/shapehub\.org\/hypersona\/todo", "version": "\^1\.5\.0" \}[^`]*\})\n\s*```/.exec(body)?.[1]
     expect(manifest).toBeDefined()
-    expect(body).toContain('npx hypersona pull')
+    expect(body).toContain('npx hypersona add todo Todo')
     const dir = mkdtempSync(join(tmpdir(), 'skill-'))
     writeFileSync(join(dir, 'hypersona.json'), manifest ?? '')
-    const fixture = (name: string) => readFileSync(new URL(`../fixtures/todo-1.2.0/${name}`, import.meta.url), 'utf8')
+    // What `hypersona add` pins: the newest 1.x when the skill was written.
+    writeFileSync(join(dir, 'hypersona.lock.json'), JSON.stringify({
+      lockVersion: 1,
+      dependencies: { todo: { package: 'https://shapehub.org/hypersona/todo', version: '^1.5.0', resolved: 'https://shapehub.org/hypersona/todo@1.5.0' } },
+    }))
+    const fixture = (name: string) => readFileSync(new URL(`../fixtures/todo-1.5.0/${name}`, import.meta.url), 'utf8')
     const urls: string[] = []
     const fetch = (async (input: string | URL | Request) => {
       const url = String(input)
       urls.push(url)
-      const name = /\/shapes\/todo\/1\.2\.0\/(Todo\.(schema\.json|context\.jsonld))$/.exec(url)?.[1]
+      const name = /\/shapes\/todo\/1\.5\.0\/(Todo\.(schema\.json|context\.jsonld))$/.exec(url)?.[1]
       return name ? new Response(fixture(name), { status: 200 }) : new Response('', { status: 404 })
     }) as typeof globalThis.fetch
     const err: string[] = []
@@ -62,7 +67,7 @@ describe('skills/hypersona/SKILL.md', () => {
     expect(urls).toHaveLength(2)
     const generated = readFileSync(join(dir, 'src/kinds/Todo.ts'), 'utf8')
     expect(generated).toContain("import type { ShapeBinding } from '@hypersona-org/sdk'")
-    expect(generated).toContain('iri: "https://shapehub.org/hypersona/todo@1.2.0#Todo"')
+    expect(generated).toContain('iri: "https://shapehub.org/hypersona/todo@1.5.0#Todo"')
     expect(generated).toContain('starred?: boolean')
     expect(generated).toContain('export const todoShape')
   })

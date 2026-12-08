@@ -40,23 +40,26 @@ Do this first, before you design any data model. The shape is the contract your 
 
 2. **Pick the shape that fits what the app stores.** Match on `name` and `targetClass` first, then read the `schema` to compare fields. A shape that fits loosely is still the right pick: leave out what you do not need and keep app-only state (window size, sort order) outside the person's data. Of several versions of one package, take the newest. Versions with the same first number are one kind of data, and a grant on one covers them all.
 
-3. **Name it in `hypersona.json` and pull its binding.** The manifest at the root of the app says which packages the app reuses and which kinds it codes against:
+3. **Add it to `hypersona.json` and pull its binding.** The manifest at the root of the app says which packages the app reuses and which kinds it codes against. `add` writes it for you, pins the version in `hypersona.lock.json`, and pulls:
+
+   ```shell
+   npm install @hypersona-org/sdk
+   npx hypersona init
+   npx hypersona add {slug} {Name}
+   ```
+
+   The manifest then holds a version range, which `hypersona.lock.json` pins to one version. Commit both:
 
    ```json
    {
      "$schema": "https://hypersona.org/schemas/hypersona.json/v1.json",
      "manifestVersion": 1,
-     "dependencies": { "{slug}": "https://shapehub.org/hypersona/{slug}/{version}" },
+     "dependencies": { "{slug}": { "package": "https://shapehub.org/hypersona/{slug}", "version": "^{version}" } },
      "generate": { "kinds": { "{Name}": "{slug}/{Name}" } }
    }
    ```
 
-   ```shell
-   npm install @hypersona-org/sdk
-   npx hypersona pull
-   ```
-
-   `pull` reads each kind's schema and context from ShapeHub and writes a typed binding to `src/kinds/{Name}.ts` (set `generate.folder` for another folder). It sends no credential. Code against the generated type, commit the binding, and run `npx hypersona pull --check` in CI: it writes nothing and fails when a binding is not what ShapeHub serves. Each command prints its outcome on the first line, `✓` or `✗`; add `--json` to read the result as fields. For a shape outside a manifest, `npx hypersona-typegen` does the same from a downloaded schema and context.
+   `pull`, which `add` runs and you run again after a checkout, reads each kind's schema and context from ShapeHub and writes a typed binding to `src/kinds/{Name}.ts` (set `generate.folder` for another folder). It sends no credential. Code against the generated type, commit the binding, and run `npx hypersona pull --check` in CI: it writes nothing and fails when a binding is not what ShapeHub serves. Each command prints its outcome on the first line, `✓` or `✗`; add `--json` to read the result as fields. For a shape outside a manifest, `npx hypersona-typegen` does the same from a downloaded schema and context.
 
 4. **Ask for that shape** in `access.datatypes` (step 5) and open it with `client.shape(...)` (step 6).
 
@@ -64,25 +67,28 @@ Propose a new package only when no listed shape describes the thing at all, not 
 
 **Worked example.** The person asks: "Build me a to-do app that keeps my to-dos in Hypersona."
 
-- `GET {base}/shapes` lists package `todo` in versions 1.0.0, 1.1.0, 1.2.0, 1.3.0 and 1.4.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do. 1.3.0 adds a `Status` shape for lists with statuses of their own; a plain to-do app does not need it. 1.4.0 adds optional `tags` (strings) to a to-do.
-- The pick is `todo` 1.2.0, shape IRI `https://shapehub.org/hypersona/todo@1.2.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional `due`, `starred`, `description` and `stepOf` a to-do list shows.
-- Name it in `hypersona.json` and pull:
+- `npx hypersona search todo` (or `GET {base}/shapes`) lists package `todo` in versions 1.0.0 to 1.5.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do. 1.2.0 adds the optional `due`, `starred`, `description` and `stepOf`; 1.3.0 a `Status` shape for lists with statuses of their own, which a plain to-do app does not need; 1.4.0 optional `tags`; 1.5.0 only names the kind "To-do" on screens.
+- The pick is the newest, `todo` 1.5.0, shape IRI `https://shapehub.org/hypersona/todo@1.5.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional fields a to-do list shows. A grant covers every 1.x version, so to-dos other apps saved under 1.2.0 or 1.4.0 are found too.
+- Add it to `hypersona.json`, which pins the version in `hypersona.lock.json` and pulls the binding:
+
+  ```shell
+  npx hypersona init
+  npx hypersona add todo Todo
+  ```
+
+  The manifest then holds:
 
   ```json
   {
     "$schema": "https://hypersona.org/schemas/hypersona.json/v1.json",
     "manifestVersion": 1,
-    "dependencies": { "todo": "https://shapehub.org/hypersona/todo@1.2.0" },
+    "dependencies": { "todo": { "package": "https://shapehub.org/hypersona/todo", "version": "^1.5.0" } },
     "generate": { "kinds": { "Todo": "todo/Todo" } }
   }
   ```
 
-  ```shell
-  npx hypersona pull
-  ```
-
-- `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://shapehub.org/hypersona/todo@1.2.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
-- Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona-org/sdk/todo` is a ready binding for `todo` 1.0.0, which is the same kind; use it when the app needs none of the 1.2.0 fields.
+- `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://shapehub.org/hypersona/todo@1.5.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
+- Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona-org/sdk/todo` is a ready binding for `todo` 1.0.0, which is the same kind; use it when the app needs none of the later fields.
 
 ## 2. Install
 
@@ -105,7 +111,14 @@ Node 22 or later, or any current browser. The package is ESM with TypeScript typ
 
 ## 3. Register the app
 
-A client is identified by the URL of its client metadata document, a JSON file your app serves. There is no client secret.
+Hypersona knows an app by its client ID, the address of a client metadata document. There is no client secret: the app proves itself with PKCE on every connection. The person registers the app once, under **Developer** in Hypersona (`{base}/admin/developer`), in one of two ways:
+
+| While the app runs on | Client ID |
+| --- | --- |
+| `localhost`, or a host only reachable inside a network | **Hypersona hosts the client ID document.** The person fills in a name, an app link name and the redirect URIs, such as `http://localhost:5173/`. The client ID is `{base}/clients/{developer name}/{app link name}`. Hypersona cannot fetch a document from `localhost`, so a `client.json` served by a local dev server does not work. |
+| A public `https` host | **The app serves its own document**, `https://app.example/client.json`, and the person registers that address. |
+
+Read the client ID from configuration, so the same code runs in both places, for example `` import.meta.env.VITE_CLIENT_ID ?? `${location.origin}/client.json` ``. A deployed app's own document looks like this:
 
 ```json
 {
@@ -120,7 +133,7 @@ A client is identified by the URL of its client metadata document, a JSON file y
 }
 ```
 
-The person registers it in Hypersona's developer area, `{base}/developer`. Until Hypersona reviews the app, only the account that registered it can connect it. Other accounts see a Hypersona page that says the app is not reviewed yet, and are not sent back to the app. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
+Until Hypersona reviews the app, only the account that registered it can connect it. Other accounts see a Hypersona page that says the app is not reviewed yet, and are not sent back to the app. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
 
 ## 4. Discover the server
 
@@ -139,13 +152,15 @@ Put one **Connect with Hypersona** button where the person chooses to keep their
 import { OAuthSession } from '@hypersona-org/sdk/oauth'
 import '@hypersona-org/sdk/connect'
 
+const CLIENT_ID = import.meta.env.VITE_CLIENT_ID ?? `${location.origin}/client.json`   // step 3
+
 const session = new OAuthSession({
   issuer: BASE,                                  // {base}
-  clientId: `${location.origin}/client.json`,
+  clientId: CLIENT_ID,
   redirectUri: `${location.origin}/`,
   store: localStorage,                           // the person comes back to a new page; stays connected after a restart
   access: {
-    datatypes: ['https://shapehub.org/hypersona/todo@1.2.0#Todo'],   // the shape you picked in step 1
+    datatypes: ['https://shapehub.org/hypersona/todo@1.5.0#Todo'],   // the shape you picked in step 1
     actions: ['read', 'create', 'modify', 'delete'],
     purpose: 'Keep your to-dos in your persona',
   },

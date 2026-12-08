@@ -1,8 +1,10 @@
 <!doctype html>
 <!--
   A complete page with the Connect with Hypersona button and no framework or bundler.
-  Serve this folder over HTTP (for example `npx serve .`) with @hypersona-org/sdk installed beside it, and serve a
-  client metadata document at /client.json (see client.json). Set BASE to your Hypersona service.
+  Serve this folder over HTTP (for example `npx serve .`) with @hypersona-org/sdk installed beside it. Set BASE to
+  your Hypersona service and CLIENT_ID to your app's client ID: on localhost, the address of the client ID document
+  Hypersona hosts for your registration ({base}/clients/<developer name>/<app link name>); once deployed on https,
+  your own client metadata document, such as /client.json (see client.json).
 -->
 <html lang="en">
 <head>
@@ -22,12 +24,13 @@
     import '@hypersona-org/sdk/connect.js'
 
     const BASE = 'https://hypersona.example' // the Hypersona service, {base}
+    const CLIENT_ID = `${BASE}/clients/acme/connect-example` // your registration; `${location.origin}/client.json` once deployed
     const status = document.getElementById('status')
     const button = document.querySelector('hypersona-connect')
 
     const session = new OAuthSession({
       issuer: BASE,
-      clientId: `${location.origin}/client.json`,
+      clientId: CLIENT_ID,
       redirectUri: `${location.origin}/`,
       store: sessionStorage,
       access: {
