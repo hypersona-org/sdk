@@ -21,7 +21,7 @@ A shape is a kind of document a person keeps in Hypersona, such as a to-do or a 
 
 ## 1. Look for a shape first
 
-List what ShapeHub holds with `GET {base}/shapes`, or the `shapes` tool over MCP. Read a candidate with `get_shape`: it answers the shape's description, fields, examples and skills. If one fits, depend on it in `hypersona.json` under `dependencies` and stop here.
+List what ShapeHub holds with `GET {base}/shapes`, or the `shapes` tool over MCP. Read a candidate with `get_shape`: it answers the shape's description, fields and examples. If one fits, depend on it in `hypersona.json` under `dependencies` and stop here.
 
 ## 2. Set up the manifest
 
@@ -124,7 +124,7 @@ Never change the unit of an item that has one: add a new item instead.""" .
 - At most 10 skills in a package.
 - For a skill of the whole package, attach it to the package's address, which is `<../pantry>` from the files (the package name after `../`): `<../pantry> hsd:skill <#pantry-conventions> .` Do not give that node a type: the manifest writes the package node.
 
-Agents of the developer's own account get a shape's skills, and the package's, in `get_shape`, as reference about the data. Another person's agent does not get them from `get_shape`, even after Hypersona reviewed the package. Each skill is also served as `https://shapehub.org/{developer}/{name}@{version}/skills/{skill}/SKILL.md`, and at the older address `{base}/shapes/{developer}/{name}/{version}/skills/{skill}/SKILL.md`.
+For now `get_shape` gives no skills to any agent, the developer's own included. Each skill is served as `https://shapehub.org/{developer}/{name}@{version}/skills/{skill}/SKILL.md`, and at the older address `{base}/shapes/{developer}/{name}/{version}/skills/{skill}/SKILL.md`.
 
 ## 6. Check
 
@@ -175,5 +175,5 @@ Publishing is publication: ask the person before you release, and before the fir
 - Every shape, field and choice list has a description, and `check` gives no `no_description` hint.
 - Every shape has an example, and `check` gives no `no_example` hint.
 - Rules live in skills; descriptions only say what things are.
-- `get_shape` on a shape of the draft shows its description, examples and skills.
+- `get_shape` on a shape of the draft shows its description and examples.
 - No real personal data, and no token, in the files or the commit.
