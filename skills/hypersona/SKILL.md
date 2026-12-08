@@ -259,7 +259,7 @@ In the SDK: a non-OK storage answer is `LwsError` (`status`, `problem`); a faile
 
 ## 8. Connect an agent over MCP
 
-The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Hypersona accepts these agents today, each by the client metadata document it publishes: Claude, Claude Code, ChatGPT, Codex, VS Code, Zed, goose and opencode. Any other agent gets `invalid_client`; Cursor and Gemini CLI cannot connect yet. The person connects, signs in, picks a persona and approves on the consent screen.
+The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Hypersona accepts these agents today, each by the client metadata document it publishes: Claude, Claude Code, ChatGPT, Codex, VS Code, Zed, goose, opencode and Cursor (in `mcp.json`, set `"auth": {"CLIENT_ID": "https://cursor.com/oauth/mcp-client.json"}`). Any other agent gets `invalid_client`; Gemini CLI cannot connect yet. The person connects, signs in, picks a persona and approves on the consent screen.
 
 - **Claude** (claude.ai or the desktop app): Settings, Connectors, Add custom connector. Name `Hypersona`, URL `{base}/mcp`. Then Connect.
 - **Claude Code**:
