@@ -2,6 +2,13 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.7.1](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.7.0...sdk-v0.7.1) (2026-12-08)
+
+
+### Bug Fixes
+
+* **sdk:** require @tanstack/db 1.0.0-rc.1.7 as the sync peer ([#835](https://github.com/thundr-be/hypersona-app/issues/835)) ([c072d90](https://github.com/thundr-be/hypersona-app/commit/c072d909e42463fbc46a54830c8eca29dda459a5))
+
 ## [0.7.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.6.0...sdk-v0.7.0) (2026-12-06)
 
 
