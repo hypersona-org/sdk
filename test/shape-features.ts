@@ -30,12 +30,12 @@ export interface RefusedFeature {
 export const supportedFeatures: SupportedFeature[] = [
   {
     feature: 'string',
-    detail: 'The recorded Todo fixture emits a required `name: string`.',
+    detail: 'The `todo` 1.0.0 shape gives a required `name: string`.',
     shownBy: (source, input) => input.schema.properties.name?.type === 'string' && source.includes('  name: string'),
   },
   {
     feature: 'date-time string',
-    detail: 'The recorded fixture accepts `format: date-time` and the pattern beside it. The emitted type is `string`.',
+    detail: 'A string with `format: date-time` and the pattern beside it is accepted. The emitted type is `string`.',
     shownBy: (source, input) => {
       const created = input.schema.properties.dateCreated
       return created?.format === 'date-time' && typeof created.pattern === 'string' && source.includes('  dateCreated: string')
