@@ -339,7 +339,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /**
    * The keys rows and folders made on this device had before the server stored them, and the keys they have now: their
-   * resource or container, as on every other device (THU-802). Kept in the device copy, so a key the app saved goes on
+   * resource or container, as on every other device. Kept in the device copy, so a key the app saved goes on
    * naming the row.
    */
   const aliases = new Map<string, string>()
@@ -358,7 +358,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let closed = false
   /** Set by `disconnect()`, which runs a moment before it closes the sync. */
   let disconnecting = false
-  /** Says the token was refused, unless the app has closed or disconnected this sync since (THU-586). */
+  /** Says the token was refused, unless the app has closed or disconnected this sync since. */
   const authRequired = () => {
     if (!closed && !disconnecting) options.onAuthRequired?.()
   }
@@ -849,7 +849,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /**
    * Stores one transaction, after every transaction before it. The outbox runs one at a time, but a tab that does not
    * lead (or a sync whose outbox could not start) gets plain transactions, which run at once: an update could then be
-   * sent before the insert it changes was stored, find the row unknown and be dropped (THU-547).
+   * sent before the insert it changes was stored, find the row unknown and be dropped.
    */
   const persist = (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
     const turn = lastWrite.then(() => persistNow(mutations, idempotencyKey))
@@ -938,7 +938,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
-  /** Stores a new row, and keys it anew by its resource once nothing else of it is queued (THU-802). */
+  /** Stores a new row, and keys it anew by its resource once nothing else of it is queued. */
   const insertStored = async (home: Collection<T>, key: string, row: Row<T>, idempotencyKey: string) => {
     const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
       { idempotencyKey, ...(row.rest === undefined ? {} : { rest: row.rest }) })

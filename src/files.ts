@@ -72,7 +72,7 @@ export async function fileCollection<D>(client: Client, kind: FileKind<D>, optio
 
 interface Place {
   container: string
-  /** Where to claim the kind's home before the first create, when `container` is a folder from before (THU-759). */
+  /** Where to claim the kind's home before the first create, when `container` is a folder from before. */
   adopt?: string
   /** Folders from before homes, read as well. */
   also?: string[]

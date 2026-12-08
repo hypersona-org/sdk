@@ -1,8 +1,8 @@
 const CONTAINER_TYPE = 'https://www.w3.org/ns/lws#Container'
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
-/** The server-managed link from a home folder to each shape it is the home of (THU-761). */
+/** The server-managed link from a home folder to each shape it is the home of. */
 export const HOME_OF = 'https://hypersona.org/ns#homeOf'
-/** The server-managed link from a collection to each shape its documents declare, at any depth (THU-762). */
+/** The server-managed link from a collection to each shape its documents declare, at any depth. */
 export const HOLDS = 'https://hypersona.org/ns#holds'
 const QUERY_TYPE = 'application/lws-query+json'
 
@@ -88,7 +88,7 @@ export interface Storage {
   /** The notification service, when it offers `WebhookSubscription`. */
   webhooks?: string
   /**
-   * Where the server answers the home folder of a shape, `{storage}/types/homes` (THU-759). A server without it answers
+   * Where the server answers the home folder of a shape, `{storage}/types/homes`. A server without it answers
    * `404` there, and the SDK falls back to the folder's title.
    */
   homes?: string
@@ -380,8 +380,8 @@ export class Lws {
 
   /**
    * The resource's metadata and, for a container, the shapes it is the home folder of: the server-managed
-   * `Link: rel="https://hypersona.org/ns#homeOf"` (THU-761), and the shapes its documents declare at any depth,
-   * `rel="https://hypersona.org/ns#holds"` (THU-762). A plain collection is the home of none.
+   * `Link: rel="https://hypersona.org/ns#homeOf"`, and the shapes its documents declare at any depth,
+   * `rel="https://hypersona.org/ns#holds"`. A plain collection is the home of none.
    */
   async head(iri: string): Promise<{ describedBy: string, homeOf: string[], holds: string[] }> {
     const response = await this.request(iri, { method: 'HEAD' })
@@ -432,7 +432,7 @@ export class Lws {
   }
 
   /**
-   * The home folder of `shape` (THU-759): the container where the server and every app keep its documents by default.
+   * The home folder of `shape`: the container where the server and every app keep its documents by default.
    * Undefined when the shape has none yet, when the grant does not give READ on it, or when the server keeps none.
    */
   async home(endpoint: string, shape: string): Promise<string | undefined> {

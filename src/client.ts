@@ -39,7 +39,7 @@ export interface ShapeOptions<T> {
   /**
    * Title of the folder this app kept the shape in before the server made homes. The shape's home folder, as the server
    * records it, is where the app writes; that folder stays a plain collection whose documents and folders are still
-   * read (THU-759). Defaults to the kind's plural and the SDK 0.1.0 title, the shape name plus `s`. Against a server
+   * read. Defaults to the kind's plural and the SDK 0.1.0 title, the shape name plus `s`. Against a server
    * that keeps no homes, it is the folder used, made when absent.
    */
   container?: string
@@ -73,9 +73,9 @@ export interface Remembered {
  * it. The SDK keeps it as read and writes it back on `update`, so changing a document never drops what it does not know:
  * - the properties the shape does not name and the node's types besides its class (`@type`);
  * - `@included`: every other node the document describes, such as a person a to-do points to, as JSON-LD 1.1
- *   included nodes (THU-799);
+ *   included nodes;
  * - `@nested`: what each nested node holds beyond its shape, its `@id`, its types and its unknown properties, matched
- *   back to the nested value it was read with (THU-800). The SDK reads it; it is never written as it is.
+ *   back to the nested value it was read with. The SDK reads it; it is never written as it is.
  */
 export type Rest = Record<string, unknown[]>
 
@@ -133,7 +133,7 @@ export interface ListOptions {
 export interface Collection<T> {
   readonly container: string
   /**
-   * Folders this app made before the server made homes (THU-759), read as well: plain collections now, whose
+   * Folders this app made before the server made homes, read as well: plain collections now, whose
    * documents stay where they are. Empty for a collection made with `in`.
    */
   readonly also: readonly string[]
@@ -186,12 +186,12 @@ export interface TitledContainer {
   container: string
   title?: string
   /**
-   * The shapes this folder is the home of, as the server marks it (THU-761). Absent for a plain collection: a folder
+   * The shapes this folder is the home of, as the server marks it. Absent for a plain collection: a folder
    * the person or an app made, or one from before homes.
    */
   homeOf?: string[]
   /**
-   * The shapes the documents in this folder declare, at any depth below it, as the server lists them (THU-762). Absent
+   * The shapes the documents in this folder declare, at any depth below it, as the server lists them. Absent
    * when it holds none. It follows the server's index, so it can be a moment behind a write.
    */
   holds?: string[]
@@ -338,7 +338,7 @@ interface Found {
   /** Kept since 0.1.0 with the two below; an entry kept before has neither. */
   root?: string
   notifications?: string
-  /** Where to claim the shape's home before the first create, when `container` is a folder from before (THU-759). */
+  /** Where to claim the shape's home before the first create, when `container` is a folder from before. */
   adopt?: string
   /** Folders this app made before homes, read as well as the home: their documents and their folders. */
   also?: string[]
@@ -433,7 +433,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
 
   /**
    * The statements of a member. A member that is not RDF holds no node of this shape (`not-this-shape`): an agent may
-   * drop a note or a picture in the folder, and one such member must not stop the listing (THU-801). One that cannot be
+   * drop a note or a picture in the folder, and one such member must not stop the listing. One that cannot be
    * parsed now, broken or with a context on another site that does not load, is `unreadable`: `list` skips it too, and
    * sync keeps the row it holds for it. A context on the server's own origin that fails to load for another reason than
    * its absence (offline, a server error) is not the member's fault, so that error is thrown as it is.
@@ -556,7 +556,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
  * A nested node as JSON-LD, with its properties under their full IRIs. The shape's context defines its own terms only
  * inside a node of its type, and a nested node the SDK makes carries no type, so short names would not expand there.
  * A node read before gets back what `kept` holds for it: its `@id`, its types and the properties the shape does not
- * name (THU-800).
+ * name.
  */
 function nodesOf(property: PropertyBinding, value: unknown, kept: readonly NestedRest[] = []): unknown {
   const values = property.many && Array.isArray(value) ? value : [value]
@@ -696,7 +696,7 @@ function kept(rest: Rest | undefined): { rest?: Rest } {
  * What the document says beyond the shape, as expanded JSON-LD: the properties of `node` the shape does not name, its
  * types other than the shape's class, what each nested node holds beyond its shape (`@nested`), and every other node
  * the document describes (`@included`). A blank node a node points to is kept with everything it says. So an update
- * writes back every statement it read (THU-799, THU-800).
+ * writes back every statement it read.
  */
 function restOf<T>(triples: Triple[], node: Term, binding: ShapeBinding<T>, resource: string): Rest | undefined {
   const keyOf = (term: Term) => `${term.kind} ${term.value}`
@@ -910,7 +910,7 @@ export interface HomeFolder {
 }
 
 /**
- * The shape's home folder for this app (THU-759). The server's record wins, and only the server makes a home: an empty
+ * The shape's home folder for this app. The server's record wins, and only the server makes a home: an empty
  * folder titled with the kind's plural. A folder this app made before, found once by one of `titles`, stays a plain
  * collection that is still read. With no home yet, the app reads that folder and the first create claims the home.
  * A grant without CREATE on the shape, or a server that keeps no homes, falls back to the folder titled `titles[0]`
