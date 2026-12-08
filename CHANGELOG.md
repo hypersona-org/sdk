@@ -2,6 +2,19 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.8.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.7.1...sdk-v0.8.0) (2026-12-08)
+
+
+### Features
+
+* **client:** let Cursor connect as a reviewed agent (THU-652) ([#875](https://github.com/thundr-be/hypersona-app/issues/875)) ([08d600a](https://github.com/thundr-be/hypersona-app/commit/08d600a99e2c89d6dd57076156180fd1f0fb77c5))
+
+
+### Bug Fixes
+
+* **mcp:** skills only from shipped and own packages, publish_package is open-world ([#868](https://github.com/thundr-be/hypersona-app/issues/868)) ([59c9676](https://github.com/thundr-be/hypersona-app/commit/59c9676e04dfee9ea66f32de3cc6c900bc46e8a1))
+* **mcp:** turn off shape skills behind the shape-skills flag ([#871](https://github.com/thundr-be/hypersona-app/issues/871)) ([ab19520](https://github.com/thundr-be/hypersona-app/commit/ab19520bf8fb9317034881d02f490ace5c779618))
+
 ## [0.7.1](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.7.0...sdk-v0.7.1) (2026-12-08)
 
 
