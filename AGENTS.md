@@ -25,7 +25,7 @@ npm run generate       # rewrite src/generated/; CI fails when it changes anythi
 npm run generate:support  # rewrite the table in SHAPE-FEATURES.md
 ```
 
-CI (`.github/workflows/ci.yml`) runs the same on Node 24.20.0, on GitHub-hosted runners: this repository is public, so it never uses the homelab runners.
+CI (`.github/workflows/ci.yml`) runs the same on Node 24.20.0, on GitHub-hosted runners: this repository is public, so it never uses the homelab runners. `.github/workflows/sonar.yml` runs SonarQube Cloud (project `hypersona-org_sdk`, settings in `sonar-project.properties`) on every pull request and push to `main`, with the coverage of `npm run coverage`. It is secretless: it signs in with the workflow's GitHub identity, so the repository holds no Sonar token.
 
 ## Rules
 
