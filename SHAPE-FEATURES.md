@@ -38,6 +38,8 @@ Typegen (`hypersona typegen`, `generateShapeModule`) reads the JSON Schema and J
 | a constraint on the enumeration definition | refused | `keyword` | `minLength` on the enumeration definition. |
 | a constraint at the schema root | refused | `keyword` | `additionalProperties` on the schema root. |
 | a schema with no title | refused | `no-title` | A schema whose `title` was removed. |
+| a title that is not a plain type name | refused | `title` | A schema whose `title` is `Todo {}; alert(1); interface X`. A title becomes the name of a TypeScript type. |
+| an enumeration property whose name is not a plain identifier | refused | `property` | The enumeration property renamed to `x = 1; export const injected = 1; type Y`. Its name becomes part of the name of a TypeScript type. |
 | a sensitive annotation that is not a boolean | refused | `keyword` | `sensitive` set to a string. |
 | a sensitive annotation on the schema root, which is not a property | refused | `keyword` | `sensitive` on the schema root. |
 | a sensitive annotation on an enumeration definition | refused | `keyword` | `sensitive` on the enumeration definition. |
