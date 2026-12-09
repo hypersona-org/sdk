@@ -268,6 +268,12 @@ export const refusedFeatures: RefusedFeature[] = [
     mutate: (input) => { delete input.schema.title },
   },
   {
+    feature: 'a title that is not a plain type name',
+    code: 'title',
+    detail: 'A schema whose `title` is `Todo {}; alert(1); interface X`. A title becomes the name of a TypeScript type.',
+    mutate: (input) => { input.schema.title = 'Todo {}; alert(1); interface X' },
+  },
+  {
     feature: 'a sensitive annotation that is not a boolean',
     code: 'keyword',
     detail: '`sensitive` set to a string.',

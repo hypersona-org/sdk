@@ -35,7 +35,7 @@ const RESERVED = new Set(['@context', '@id', '@type'])
 
 export function generateShapeModule(input: TypegenInput): string {
   const schema = object(input.schema, '$', 'schema')
-  const name = typeof schema.title === 'string' ? schema.title : unsupported('no-title', '$', 'the schema has no title naming the shape')
+  const name = typeName(schema.title, '$', 'the schema has no title naming the shape')
   refuseKeywords(schema, '$', ROOT_KEYWORDS)
   const defs = schema.$defs === undefined ? {} : object(schema.$defs, '$defs', 'definitions')
   const { terms, targetClass, nested, nestedClasses } = contextTerms(input.context, name, nestedTitles(defs))
@@ -215,7 +215,7 @@ function node(shape: Shape, schema: Json, path: string): Described {
     return unsupported('ref', path, `$ref ${String(ref.$ref)} is not a local definition`)
   }
   const definition = target as Json
-  const name = typeof definition.title === 'string' ? definition.title : unsupported('no-title', path, 'the nested node definition has no title')
+  const name = typeName(definition.title, path, 'the nested node definition has no title')
   const terms = shape.nested[name] ?? unsupported('context', path, `the context has no term for the nested node ${name}`)
   refuseKeywords(definition, path, ['title', 'description', '$comment', 'type', 'properties', 'required'])
   const fields = shapeFields(shape, name, definition, terms, '')
@@ -392,8 +392,9 @@ function editorHint(values: Record<string, string>, scheme: ConceptScheme): stri
   if (scheme.definition !== undefined) {
     lines.push(` * ${oneLine(scheme.definition)}`)
   }
-  lines.push(' *', ...rows, ' */')
-  return lines.join('\n')
+  // A label is text someone published: it must not be able to end the comment and become code.
+  const safe = [...lines, ' *', ...rows].map(line => line.replaceAll('*/', String.raw`*\/`))
+  return [...safe, ' */'].join('\n')
 }
 
 function graphNodes(document: unknown): Json[] {
@@ -451,6 +452,20 @@ function refuseKeywords(schema: Json, path: string, allowed: string[]): void {
 
 function object(value: unknown, path: string, what: string): Json {
   return typeof value === 'object' && value !== null && !Array.isArray(value) ? value as Json : unsupported('shape', path, `${what} must be an object`)
+}
+
+/**
+ * A title becomes the name of a TypeScript type, so it must be a plain identifier. ShapeHub makes titles from
+ * checked shape names; a schema from anywhere else is held to the same form.
+ */
+function typeName(title: unknown, path: string, missing: string): string {
+  if (typeof title !== 'string') {
+    return unsupported('no-title', path, missing)
+  }
+  if (!/^[A-Z][A-Za-z0-9_]{0,99}$/.test(title)) {
+    return unsupported('title', path, 'the title is not a name a type can have: a capital letter, then letters, digits or _')
+  }
+  return title
 }
 
 function unsupported(code: string, path: string, detail: string): never {

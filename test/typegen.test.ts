@@ -151,6 +151,32 @@ describe('typegen on the recorded todo 1.0.0 fixture', () => {
     expect(source).not.toContain('Just a definition')
   })
 
+  it('keeps a label that holds the end of a comment inside the comment', () => {
+    const closing = '*/ export const injected = 1 /*'
+    const source = generateShapeModule({
+      ...input(),
+      concepts: {
+        '@graph': [
+          {
+            '@id': `https://example.test/scheme${closing}`,
+            '@type': ['http://www.w3.org/2004/02/skos/core#ConceptScheme'],
+            'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': `Scheme ${closing}`, '@language': 'en' }],
+            'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': `About ${closing}`, '@language': 'en' }],
+          },
+          {
+            '@id': 'https://schema.org/PotentialActionStatus',
+            '@type': ['http://www.w3.org/2004/02/skos/core#Concept'],
+            'http://www.w3.org/2004/02/skos/core#prefLabel': [{ '@value': `Potential ${closing}`, '@language': 'en' }],
+            'http://www.w3.org/2004/02/skos/core#definition': [{ '@value': `Open ${closing}`, '@language': 'en' }],
+          },
+        ],
+      },
+    })
+    expect(source).toContain(String.raw`Potential *\/ export const injected = 1 /*`)
+    // Outside comments the text never appears: with every comment taken out, nothing of it is left.
+    expect(source.replace(/\/\*[^]*?\*\//g, '')).not.toContain('injected')
+  })
+
   it('adds no hint when no concept matches the enumeration', () => {
     const unlabeled = generateShapeModule({
       ...input(),
