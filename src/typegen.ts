@@ -101,7 +101,7 @@ function shapeFields(shape: Shape, owner: string, schema: Json, terms: Json, ind
     const sensitive = sensitiveMark(propertySchema, path)
     const described = describe(shape, propertySchema, terms[property], path)
     const binding = bindingOf(termIri(terms[property], property, path), described, required.has(property), sensitive)
-    const tsType = fieldType(shape, `${owner}${capitalize(property)}`, described)
+    const tsType = fieldType(shape, owner, property, path, described)
     const mark = sensitive ? '  /** @sensitive */\n' : ''
     const optional = required.has(property) ? '' : '?'
     members.push(`${docComment(described.doc)}${mark}  ${safeKey(property)}${optional}: ${tsType}`)
@@ -126,9 +126,14 @@ function bindingOf(iri: string, described: Described, required: boolean, sensiti
 }
 
 /** The TypeScript type of a field. An enumeration gets its own alias, emitted beside the interface. */
-function fieldType(shape: Shape, alias: string, described: Described): string {
+function fieldType(shape: Shape, owner: string, property: string, path: string, described: Described): string {
   let tsType = described.tsType
   if (described.values) {
+    // The alias is the name of a type, so the property that names it must be a plain identifier.
+    if (!/^[A-Za-z_][A-Za-z0-9_]{0,99}$/.test(property)) {
+      unsupported('property', path, 'an enumeration property names a type, so it must be letters, digits or _, not starting with a digit')
+    }
+    const alias = `${owner}${capitalize(property)}`
     const hint = shape.concepts === undefined ? undefined : editorHint(described.values, shape.concepts)
     const prefix = hint === undefined ? '' : `${hint}\n`
     const union = Object.keys(described.values).map(v => JSON.stringify(v)).join(' | ')

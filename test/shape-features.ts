@@ -274,6 +274,28 @@ export const refusedFeatures: RefusedFeature[] = [
     mutate: (input) => { input.schema.title = 'Todo {}; alert(1); interface X' },
   },
   {
+    feature: 'an enumeration property whose name is not a plain identifier',
+    code: 'property',
+    detail: 'The enumeration property renamed to `x = 1; export const injected = 1; type Y`. Its name becomes part of the name of a TypeScript type.',
+    mutate: (input) => {
+      const key = 'x = 1; export const injected = 1; type Y'
+      const rename = (node: any): void => {
+        if (typeof node !== 'object' || node === null) {
+          return
+        }
+        for (const value of Object.values(node)) {
+          rename(value)
+        }
+        if (!Array.isArray(node) && 'actionStatus' in node) {
+          node[key] = node.actionStatus
+          delete node.actionStatus
+        }
+      }
+      rename(input.schema.properties)
+      rename(input.context)
+    },
+  },
+  {
     feature: 'a sensitive annotation that is not a boolean',
     code: 'keyword',
     detail: '`sensitive` set to a string.',
