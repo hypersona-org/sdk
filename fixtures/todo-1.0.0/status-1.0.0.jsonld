@@ -1,0 +1,33 @@
+{
+  "@graph": [
+    {
+      "@id": "https://hypersona.org/shapehub/todo/status/1.0.0",
+      "@type": ["http://www.w3.org/2004/02/skos/core#ConceptScheme"],
+      "http://www.w3.org/2004/02/skos/core#prefLabel": [{"@value": "Todo status", "@language": "en"}],
+      "http://www.w3.org/2004/02/skos/core#definition": [{"@value": "Labels and definitions for the schema.org action statuses a Todo may use. The shape enumeration remains the closed list.", "@language": "en"}],
+      "http://www.w3.org/2004/02/skos/core#notation": [{"@value": "TodoStatus"}],
+      "http://www.w3.org/2004/02/skos/core#hasTopConcept": [
+        {"@id": "https://schema.org/PotentialActionStatus"},
+        {"@id": "https://schema.org/CompletedActionStatus"}
+      ]
+    },
+    {
+      "@id": "https://schema.org/PotentialActionStatus",
+      "@type": ["http://www.w3.org/2004/02/skos/core#Concept"],
+      "http://www.w3.org/2004/02/skos/core#inScheme": [{"@id": "https://hypersona.org/shapehub/todo/status/1.0.0"}],
+      "http://www.w3.org/2004/02/skos/core#topConceptOf": [{"@id": "https://hypersona.org/shapehub/todo/status/1.0.0"}],
+      "http://www.w3.org/2004/02/skos/core#prefLabel": [{"@value": "Potential", "@language": "en"}],
+      "http://www.w3.org/2004/02/skos/core#definition": [{"@value": "A description of an action that is regarded as being in a potential state.", "@language": "en"}],
+      "http://www.w3.org/2004/02/skos/core#notation": [{"@value": "PotentialActionStatus"}]
+    },
+    {
+      "@id": "https://schema.org/CompletedActionStatus",
+      "@type": ["http://www.w3.org/2004/02/skos/core#Concept"],
+      "http://www.w3.org/2004/02/skos/core#inScheme": [{"@id": "https://hypersona.org/shapehub/todo/status/1.0.0"}],
+      "http://www.w3.org/2004/02/skos/core#topConceptOf": [{"@id": "https://hypersona.org/shapehub/todo/status/1.0.0"}],
+      "http://www.w3.org/2004/02/skos/core#prefLabel": [{"@value": "Completed", "@language": "en"}],
+      "http://www.w3.org/2004/02/skos/core#definition": [{"@value": "An action that has already taken place.", "@language": "en"}],
+      "http://www.w3.org/2004/02/skos/core#notation": [{"@value": "CompletedActionStatus"}]
+    }
+  ]
+}

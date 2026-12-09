@@ -1,26 +1,26 @@
 # Working on the SDK
 
-This page is for people who work on `@hypersona-org/sdk` in the Hypersona repository. People who use the package start at [README.md](./README.md) and the [developer documentation](https://developer.hypersona.org/).
+This page is for people who work on `@hypersona-org/sdk` in this repository. People who use the package start at [README.md](./README.md) and the [developer documentation](https://developer.hypersona.org/).
 
 ```bash
 npm ci
 npm run lint        # ESLint (typescript-eslint, type-aware; eslint.config.js)
 npm test            # typecheck, lint, build, vitest, plain-JS import test, pack contents
 npm run generate    # rewrite src/generated/ (the Connect assets and the todo binding)
-npm run generate:support  # rewrite the shape feature table in the docs reference page from the typegen tests
+npm run generate:support  # rewrite the shape feature table in SHAPE-FEATURES.md from the typegen tests
 npm pack            # the tarball an outside developer would install
 ```
 
-`src/generated/todo.ts` and `src/generated/connect-assets.ts` are checked in, and CI fails if regenerating them changes them. `assets/connect-glyph-*.svg` are the same files as `docs/public/brand/` (a test checks it). `fixtures/` and `test/fake-*.ts` are labelled fixtures: passing tests are no evidence about a deployed server. `src/rdf.ts` and `test/fake-hypersona.ts` are copies of the demo's files.
+`src/generated/todo.ts` and `src/generated/connect-assets.ts` are checked in, and CI fails if regenerating them changes them. `assets/connect-glyph-*.svg` are the source of the Connect glyphs; the developer docs site serves copies under `brand/` and its tests check them against the installed package. `fixtures/todo-1.0.0/status-1.0.0.jsonld` and `fixtures/skills/pantry-1.0.0.ttl` are copies of files in the server repository (thundr-be/hypersona-app): the shipped `todo` status concepts, which never change, and the package the shape skill writes, which the server's `PackagePublishingTest` checks. When the shape skill's Turtle changes, regenerate the second with `WRITE_GOLDEN=1 npx vitest run test/shapes-skill.test.ts` and copy it to the server repository too. `fixtures/` and `test/fake-*.ts` are labelled fixtures: passing tests are no evidence about a deployed server. `src/rdf.ts` and `test/fake-hypersona.ts` are copies of the demo's files.
 
 The npm name is `@hypersona-org/sdk` (THU-581) and may change again before the beta ends. To rename it, replace the name everywhere in the repository (this also covers `package.json` and `package-lock.json`), then regenerate the API reference:
 
 ```bash
-cd ../.. && git grep -lI '@hypersona-org/sdk' -- ':!CHANGELOG.md' ':!docs/plans' ':!docs/engineering/reference/decisions.md' \
-  | xargs sed -i 's#@hypersona-org/sdk#{new name}#g'
-(cd docs && npm run build)
+git grep -lI '@hypersona-org/sdk' -- ':!CHANGELOG.md' | xargs sed -i 's#@hypersona-org/sdk#{new name}#g'
 ```
+
+The developer docs (hypersona-org/developer-docs), the demo apps and the server's web app name the package too, each in its own repository.
 
 `test/package-name.test.ts` fails while any file in this package still names another `@…/sdk`.
 
-Publishing is an owner decision. The first version went out by hand. release-please gives the SDK its own version, changelog and release pull request; merging it (Laurens's call) tags `sdk-vX.Y.Z` and stages it on npm through `.github/workflows/npm-publish.yml` until he approves it there. `npm publish` runs `scripts/prepublish-check.mjs` and `npm test` first; the check stops while `private` is set, `bugs` is missing, or the changelog does not name the version. Steps: [Release the SDK to npm](../../docs/engineering/how-to/release-the-sdk.md).
+Publishing is an owner decision. The first version went out by hand. release-please gives the SDK its own version, changelog and release pull request; merging it (Laurens's call) tags `vX.Y.Z` and stages it on npm through the publish job of `.github/workflows/release.yml` until he approves it there. `npm publish` runs `scripts/prepublish-check.mjs` and `npm test` first; the check stops while `private` is set, `bugs` is missing, or the changelog does not name the version. Steps: [RELEASING.md](./RELEASING.md).

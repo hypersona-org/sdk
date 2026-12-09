@@ -5,7 +5,7 @@ import { UnsupportedShapeError } from '../src/shape.js'
 import { refusedFeatures, supportedFeatures, withShapeFeatureTable, type FixtureInput } from './shape-features.js'
 
 const fixture = (name: string) => JSON.parse(readFileSync(new URL(`../fixtures/todo-1.0.0/${name}`, import.meta.url), 'utf8')) as Record<string, any>
-const scheme = () => JSON.parse(readFileSync(new URL('../../../src/main/resources/shapehub-documents/todo/status/1.0.0.jsonld', import.meta.url), 'utf8')) as Record<string, any>
+const scheme = () => JSON.parse(readFileSync(new URL('../fixtures/todo-1.0.0/status-1.0.0.jsonld', import.meta.url), 'utf8')) as Record<string, any>
 const input = (): FixtureInput & { concepts: Record<string, any> } => ({
   schema: fixture('Todo.schema.json'),
   context: fixture('Todo.context.jsonld'),
@@ -278,9 +278,10 @@ describe('typegen carries SHACL property hints', () => {
   })
 })
 
-describe('shape feature table in the docs reference', () => {
+// The developer docs (hypersona-org/developer-docs) copy this table from SHAPE-FEATURES.md in the installed package.
+describe('shape feature table in SHAPE-FEATURES.md', () => {
   it('matches the typegen feature list', () => {
-    const pageUrl = new URL('../../../docs/src/content/docs/reference/typescript-sdk.md', import.meta.url)
+    const pageUrl = new URL('../SHAPE-FEATURES.md', import.meta.url)
     const page = readFileSync(pageUrl, 'utf8')
     const next = withShapeFeatureTable(page)
     if (process.env.GENERATE_SUPPORT === '1' && next !== page) {

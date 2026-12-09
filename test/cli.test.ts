@@ -5,7 +5,7 @@ import { describe, expect, it } from 'vitest'
 import { run } from '../src/cli.js'
 
 const fixtures = (name: string) => new URL(`../fixtures/todo-1.0.0/${name}`, import.meta.url).pathname
-const scheme = new URL('../../../src/main/resources/shapehub-documents/todo/status/1.0.0.jsonld', import.meta.url).pathname
+const scheme = new URL('../fixtures/todo-1.0.0/status-1.0.0.jsonld', import.meta.url).pathname
 const args = (out: string) => ['--schema', fixtures('Todo.schema.json'), '--context', fixtures('Todo.context.jsonld'), '--slug', 'todo', '--version', '1.0.0', '--iri', 'https://hypersona.org/shapehub/todo/1.0.0#Todo', '--concepts', scheme, '--out', out]
 
 describe('hypersona-typegen CLI (fixture inputs)', () => {

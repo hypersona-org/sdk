@@ -1,0 +1,55 @@
+# Built by hypersona shapes from hypersona.json for http://localhost:8080/shapes/ruben/pantry/1.0.0. Edit the package files, not this.
+@prefix hsd: <https://hypersona.org/sdk/domain#>.
+@prefix rdfs: <http://www.w3.org/2000/01/rdf-schema#>.
+@prefix xsd: <http://www.w3.org/2001/XMLSchema#>.
+@prefix skos: <http://www.w3.org/2004/02/skos/core#>.
+@prefix schema: <https://schema.org/>.
+@prefix : <http://localhost:8080/shapes/ruben/pantry/1.0.0#>.
+
+<http://localhost:8080/shapes/ruben/pantry> a hsd:Package;
+    hsd:slug "pantry";
+    hsd:packageVersion "1.0.0";
+    hsd:contains :Item, :Unit.
+:Item a hsd:Shape;
+    hsd:name "Item";
+    rdfs:label "Item";
+    rdfs:comment "One kind of food in the pantry, with how much is left.";
+    hsd:targetClass schema:Product;
+    hsd:property :Item-name, :Item-amount, :Item-unit;
+    skos:example :Item-example;
+    hsd:skill :counting-items.
+:Item-name a hsd:Property;
+    rdfs:label "name";
+    rdfs:comment "What the food is called, as the person says it.";
+    hsd:path schema:name;
+    hsd:datatype xsd:string;
+    hsd:minCount 1;
+    hsd:maxCount 1.
+:Item-amount a hsd:Property;
+    rdfs:label "amount";
+    rdfs:comment "How much is left, counted in the unit.";
+    hsd:path schema:value;
+    hsd:datatype xsd:integer;
+    hsd:maxCount 1.
+:Item-unit a hsd:Property;
+    rdfs:label "unit";
+    rdfs:comment "How the amount is counted. Pieces when left out.";
+    hsd:path schema:unitText;
+    hsd:enumeration :Unit;
+    hsd:maxCount 1.
+:Unit a hsd:Enumeration;
+    rdfs:label "Unit";
+    rdfs:comment "How an amount is counted.";
+    hsd:member :Grams, :Pieces.
+:Grams rdfs:label "Grams".
+:Pieces rdfs:label "Pieces".
+:Item-example a schema:Product;
+    rdfs:label "Rice, half a bag";
+    rdfs:comment "An item counted in grams.";
+    schema:name "Rice";
+    schema:value 500;
+    schema:unitText :Grams.
+:counting-items a hsd:Skill;
+    hsd:name "counting-items";
+    rdfs:comment "Use when you add an item or change how much of it is left.";
+    hsd:instructions "Write the amount as a whole number in the unit the item already has.\nNever change the unit of an item that has one: add a new item instead.".
