@@ -2,6 +2,18 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## 0.9.0 (2026-12-09)
+
+The first release from [hypersona-org/sdk](https://github.com/hypersona-org/sdk). The code is the same as 0.8.0.
+
+### Documentation
+
+* The `hypersona` agent skill points Claude users at the Hypersona listing in the Claude directory ([07203e1](https://github.com/hypersona-org/sdk/commit/07203e16157cc7c37ea5cd58cf59b1e81ca66f8f))
+
+### Package
+
+* The package ships `SHAPE-FEATURES.md`, the table of shape features that typegen supports, and its `repository` field names hypersona-org/sdk ([dbce958](https://github.com/hypersona-org/sdk/commit/dbce958a7716ae5cab6316b2d876dbd572d261d8))
+
 ## [0.8.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.7.1...sdk-v0.8.0) (2026-12-08)
 
 
