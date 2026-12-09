@@ -2,6 +2,19 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.9.0](https://github.com/hypersona-org/sdk/compare/v0.8.0...v0.9.0) (2026-12-09)
+
+
+### Documentation
+
+* point Claude users at the Hypersona listing in the Claude directory (thundr-be/hypersona-app[#878](https://github.com/hypersona-org/sdk/issues/878)) ([07203e1](https://github.com/hypersona-org/sdk/commit/07203e16157cc7c37ea5cd58cf59b1e81ca66f8f))
+
+
+### Package
+
+* stand the SDK on its own in hypersona-org/sdk ([4af4815](https://github.com/hypersona-org/sdk/commit/4af48155d2a82ac6c92157c35877c18621b7bd17))
+* stand the SDK on its own in hypersona-org/sdk ([dbce958](https://github.com/hypersona-org/sdk/commit/dbce958a7716ae5cab6316b2d876dbd572d261d8))
+
 ## [0.8.0](https://github.com/thundr-be/hypersona-app/compare/sdk-v0.7.1...sdk-v0.8.0) (2026-12-08)
 
 
