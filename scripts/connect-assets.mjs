@@ -1,6 +1,6 @@
 // Writes src/generated/connect-assets.ts from assets/connect-glyph-*.svg and assets/connect-button.css, so the
 // Connect element and the plain files a page can link ship the same glyph and the same styles. The SVGs are the five layers of the design-system
-// HConnectButton glyph combined into one file per variant (the same files as docs/public/brand).
+// HConnectButton glyph combined into one file per variant (the developer docs site serves copies under brand/).
 import { readFileSync, writeFileSync } from 'node:fs'
 import { fileURLToPath } from 'node:url'
 

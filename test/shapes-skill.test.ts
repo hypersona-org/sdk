@@ -13,10 +13,12 @@ const headings = [...body.matchAll(/^## (.+)$/gm)].map(match => match[1] ?? '')
 const anchor = (heading: string) => heading.toLowerCase().replace(/[^a-z0-9 -]/g, '').replace(/ /g, '-')
 
 /**
- * The file the server test PackagePublishingTest.theShapeSkillWritesAPackageThatPasses checks. If the skill's Turtle
- * changes, run this test with WRITE_GOLDEN=1 and run the server test too.
+ * A copy of the file the server test PackagePublishingTest.theShapeSkillWritesAPackageThatPasses checks, in
+ * thundr-be/hypersona-app (src/test/resources/skills/pantry-1.0.0.ttl). If the skill's Turtle changes, run this test
+ * with WRITE_GOLDEN=1 and copy the file to the server repository in a pull request there, so its test checks the new
+ * Turtle too.
  */
-const golden = new URL('../../../src/test/resources/skills/pantry-1.0.0.ttl', import.meta.url)
+const golden = new URL('../fixtures/skills/pantry-1.0.0.ttl', import.meta.url)
 
 describe('skills/hypersona-shapes/SKILL.md', () => {
   it('has the frontmatter the Agent Skills format asks for', () => {

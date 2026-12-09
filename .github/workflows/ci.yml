@@ -1,0 +1,34 @@
+name: CI
+
+# Every pull request and every push to main: typecheck, lint, build, the unit tests with coverage, the plain-JS import
+# test and the tarball check (`npm test`), and that src/generated/ matches its sources. Fixtures only: no live server,
+# no OAuth. GitHub-hosted runner: this repository is public, and self-hosted runners would run code from forks.
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.20.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm test
+      - name: Generated module is up to date
+        run: npm run generate && git diff --exit-code -- src/generated

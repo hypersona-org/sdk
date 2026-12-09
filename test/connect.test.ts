@@ -267,10 +267,12 @@ describe('a plain button with attachConnect', () => {
 })
 
 describe('the shipped glyph files', () => {
-  it('are the docs site glyphs, so the button looks the same everywhere', () => {
+  // The check that the docs site's public/brand/ files equal these moved to hypersona-org/developer-docs, which installs
+  // this package: the docs copy follows the package, not the other way round.
+  // CI's generate step fails when src/generated/connect-assets.ts drifts from assets/.
+  it('are the glyphs the Connect button draws', () => {
     for (const variant of ['brand', 'surface'] as const) {
-      const file = `connect-glyph-${variant}.svg`
-      expect(asset(file)).toBe(readFileSync(join(here, '..', '..', '..', 'docs', 'public', 'brand', file), 'utf8'))
+      expect(asset(`connect-glyph-${variant}.svg`)).toContain('viewBox="0 0 26 20"')
       expect(connectGlyph(variant)).toContain('viewBox="0 0 26 20"')
     }
   })

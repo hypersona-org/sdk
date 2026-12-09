@@ -11,11 +11,11 @@ const [packed] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', 
 const files = new Set(packed.files.map(file => file.path))
 
 assert.equal(pkg.license, 'Apache-2.0')
-// Publishable since THU-579. Only .github/workflows/npm-publish.yml can publish after the first version, and npm
+// Publishable since THU-579. Only .github/workflows/release.yml can publish after the first version, and npm
 // matches `repository` against the repository that runs it, so it names this one exactly.
 assert.equal(pkg.private, undefined, 'the package is publishable')
-assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/thundr-be/hypersona-app.git', directory: 'packages/sdk' })
-for (const required of ['LICENSE', 'README.md', 'CHANGELOG.md', 'package.json', 'skills/hypersona/SKILL.md', 'skills/hypersona/examples/connect.html', 'skill/SKILL.md', 'skill/examples/connect.html',
+assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/hypersona-org/sdk.git' })
+for (const required of ['LICENSE', 'README.md', 'CHANGELOG.md', 'SHAPE-FEATURES.md', 'package.json', 'skills/hypersona/SKILL.md', 'skills/hypersona/examples/connect.html', 'skill/SKILL.md', 'skill/examples/connect.html',
   'skills/hypersona/examples/todos.mjs', 'skills/hypersona/examples/client.json', 'skills/hypersona-shapes/SKILL.md', 'assets/connect-button.css', 'assets/connect-glyph-brand.svg',
   'assets/connect-glyph-surface.svg', 'dist/index.js', 'dist/index.d.ts', 'dist/oauth.js', 'dist/connect.js', 'dist/connect.d.ts',
   'dist/generated/connect-assets.js', 'dist/generated/todo.js']) {

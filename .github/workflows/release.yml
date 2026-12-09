@@ -1,0 +1,108 @@
+name: Release
+
+# release-please keeps one release pull request open on main. Merging it (Laurens's call) tags vX.Y.Z, makes a GitHub
+# release, and the publish job stages that version on npm as @hypersona-org/sdk, where Laurens approves it with his
+# second factor. "Run workflow" on main with an existing tag publishes that tag again, for a run that failed.
+#
+# Both paths live in this one file because npm checks the trusted publisher against the workflow file that runs: the
+# trusted publisher on npm is hypersona-org/sdk, workflow release.yml, environment npm. No npm token exists anywhere.
+# (A tag made with the workflow token starts no workflow, so there is no tag trigger.) Runbook: RELEASING.md.
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: The release tag to publish again, vX.Y.Z
+        type: string
+        required: true
+
+permissions:
+  contents: read
+
+jobs:
+  release-please:
+    if: github.event_name == 'push'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    concurrency:
+      group: release-please
+      cancel-in-progress: false
+    permissions:
+      contents: write
+      pull-requests: write
+    outputs:
+      release_created: ${{ steps.release.outputs.release_created }}
+      tag_name: ${{ steps.release.outputs.tag_name }}
+    steps:
+      - uses: googleapis/release-please-action@45996ed1f6d02564a971a2fa1b5860e934307cf7 # v5.0.0
+        id: release
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+  publish:
+    needs: release-please
+    # A release just made, or a Run workflow with a tag (release-please is skipped then).
+    if: >-
+      always() &&
+      (needs.release-please.outputs.release_created == 'true' ||
+       (github.event_name == 'workflow_dispatch' && needs.release-please.result == 'skipped'))
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    # Deployment branch rule: main only. Required reviewer: Laurens, so a publish waits for him on GitHub as well as on
+    # npm.
+    environment: npm
+    concurrency:
+      group: npm-publish
+      cancel-in-progress: false
+    permissions:
+      contents: read
+      # The OIDC token npm exchanges for a one-time publish credential, and for the provenance statement.
+      id-token: write
+    steps:
+      # Only Laurens's account may start a publish (for a merge, the account that merged; for a re-run, who re-ran it).
+      # Agent sessions act on GitHub as laurensdeb too: they never merge a release pull request or start this workflow.
+      - name: Only laurensdeb publishes
+        run: |
+          [[ "$GITHUB_ACTOR" == laurensdeb && "$GITHUB_TRIGGERING_ACTOR" == laurensdeb ]] \
+            || { echo "::error::only laurensdeb publishes the SDK, not $GITHUB_ACTOR / $GITHUB_TRIGGERING_ACTOR"; exit 1; }
+      - name: The tag is a release tag, and the run is on main
+        env:
+          TAG: ${{ needs.release-please.outputs.tag_name || inputs.tag }}
+        run: |
+          [[ "$TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || { echo "::error::$TAG is not a tag vX.Y.Z"; exit 1; }
+          [[ "$GITHUB_REF" == refs/heads/main ]] || { echo "::error::run this workflow on main, not $GITHUB_REF"; exit 1; }
+          echo "TAG=$TAG" >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: refs/tags/${{ env.TAG }}
+          persist-credentials: false
+          # The full history, so the next step can check the tag against main.
+          fetch-depth: 0
+      # Only a commit already on main is published, whoever made the tag.
+      - name: The tag is on main
+        run: |
+          sha="$(git rev-parse "refs/tags/$TAG^{commit}")"
+          [[ "$sha" == "$(git rev-parse HEAD)" ]] || { echo "::error::checked out $(git rev-parse HEAD), not $TAG"; exit 1; }
+          git merge-base --is-ancestor "$sha" origin/main || { echo "::error::$TAG is not on main"; exit 1; }
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.20.0'
+          registry-url: 'https://registry.npmjs.org'
+      - name: The tag names the version in package.json
+        run: |
+          version=$(node -p "require('./package.json').version")
+          [ "$TAG" = "v$version" ] || { echo "::error::tag $TAG does not match package.json version $version"; exit 1; }
+      # Staged publishing needs npm 11.15.0 or later; the npm that ships with Node may be older, so pin one.
+      - name: npm 11.21.3, for staged publishing
+        run: |
+          npm install --global --ignore-scripts npm@11.21.3
+          [ "$(npm --version)" = 11.21.3 ] || { echo "::error::npm is $(npm --version), not 11.21.3"; exit 1; }
+      - run: npm ci --ignore-scripts
+      # The same guard prepublishOnly runs, called directly: it must hold whether or not npm stage runs lifecycle
+      # scripts. Never pass --ignore-scripts to the publish step.
+      - run: node scripts/prepublish-check.mjs && npm test
+      # The trusted publisher may only stage: the version waits on npmjs.com until Laurens approves it with his second
+      # factor, which no workflow token can do. Trusted publishing from a public repository adds the provenance statement.
+      - run: npm stage publish
