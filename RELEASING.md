@@ -15,7 +15,7 @@ npm lets a new trusted publisher configuration expire when it has no successful 
 
 ## Where release-please starts
 
-Versions up to 0.8.0 were released from `packages/sdk` in thundr-be/hypersona-app, with tags `sdk-vX.Y.Z` there. This repository holds that history without the tags, so `release-please-config.json` names the 0.8.0 release commit as `last-release-sha` and `.release-please-manifest.json` starts at 0.8.0. The first release pull request lists only the commits after it. The first release from here is 0.9.0, forced by `release-as` because the commits since 0.8.0 are build and docs changes, which release nothing by themselves. Once 0.9.0 is out, remove `release-as` and `last-release-sha`: release-please then finds the release by its tag.
+Versions up to 0.8.0 were released from `packages/sdk` in thundr-be/hypersona-app, with tags `sdk-vX.Y.Z` there. This repository holds that history without the tags, so `release-please-config.json` names the 0.8.0 release commit as `last-release-sha` and `.release-please-manifest.json` starts at 0.8.0. The first release pull request lists only the commits after it. The first release from here is 0.9.0, forced by `release-as` because the commits since 0.8.0 are build and docs changes. release-please opens no pull request while the changelog would be empty, so `docs` (the skills ship in the package) and `build` (what the package contains) show in the changelog as Documentation and Package. Once 0.9.0 is out, remove `release-as` and `last-release-sha`: release-please then finds the release by its tag.
 
 ## Every version
 
