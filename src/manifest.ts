@@ -217,7 +217,7 @@ export function packageAddress(service: string, developer: string, pkg: Pick<Pac
 
 /**
  * The shape IRI of a `package/Kind` entry of `generate.kinds`: the address of the dependency's version with `#Kind`, or,
- * for the package under `publish`, its address on `service` under `developer`. A dependency with a range takes the
+ * for the package under `publish`, its address on `service` under `developer` in the @ form, `{home}@{version}#Kind`. A dependency with a range takes the
  * version `resolved` names for it, which hypersona.lock.json pins.
  */
 export function resolveKind(kind: string, manifest: Manifest, service: string, developer: string | undefined,
@@ -236,7 +236,8 @@ export function resolveKind(kind: string, manifest: Manifest, service: string, d
   const own = manifest.publish
   if (own?.name !== name) throw new Error(`${kind}: "${name}" is neither the package under "publish" nor a dependency`)
   if (!developer) throw new Error(`${kind} is a kind of the app's own package: name the developer in "developer" or with --developer`)
-  return `${packageAddress(service, developer, own).address}#${shape}`
+  // The @ form, as every other shape IRI the app names (THU-782, THU-1047); shapeAddress reads its files at the slash address.
+  return `${packageAddress(service, developer, own).home}@${own.version}#${shape}`
 }
 
 /** Orders strings by UTF-16 code unit, the same on every machine and locale. */

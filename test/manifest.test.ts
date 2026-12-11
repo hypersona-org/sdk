@@ -36,7 +36,7 @@ describe('hypersona.json', () => {
 
   it('names a kind by its package, so the same name in two packages does not clash', () => {
     const manifest = parseManifest(JSON.stringify(RECALL))
-    expect(resolveKind('board/Task', manifest, 'https://app.hypersona.org', 'laurens')).toBe('https://app.hypersona.org/shapes/laurens/board/1.0.0#Task')
+    expect(resolveKind('board/Task', manifest, 'https://app.hypersona.org', 'laurens')).toBe('https://app.hypersona.org/shapes/laurens/board@1.0.0#Task')
     expect(resolveKind('notes/Memory', manifest, 'https://app.hypersona.org', 'laurens')).toBe('https://hypersona.org/shapehub/notes/1.1.0#Memory')
     expect(resolveKind('recipes/Recipe', manifest, 'https://staging.example', undefined)).toBe('https://app.hypersona.org/shapes/ruben/recipes/1.0.0#Recipe')
     expect(() => resolveKind('board/Task', manifest, 'https://app.hypersona.org', undefined)).toThrow(/developer/)
@@ -75,7 +75,7 @@ describe('hypersona.json', () => {
     expect(packageAddress('http://localhost:8080', 'noor', { ...pkg, address: 'shapehub' }).home).toBe('http://localhost:8080/shapes/noor/pantry')
     const manifest = { manifestVersion: 1, publish: { ...pkg, files: ['shapes/pantry.ttl'], address: 'shapehub' }, generate: { kinds: { Item: 'pantry/Item' } } }
     expect(accepted(manifest)).toEqual({ parsed: true, valid: true })
-    expect(resolveKind('pantry/Item', parseManifest(JSON.stringify(manifest)), 'https://app.hypersona.org', 'noor')).toBe('https://shapehub.org/noor/pantry/0.1.0#Item')
+    expect(resolveKind('pantry/Item', parseManifest(JSON.stringify(manifest)), 'https://app.hypersona.org', 'noor')).toBe('https://shapehub.org/noor/pantry@0.1.0#Item')
     expect(accepted({ ...manifest, publish: { ...manifest.publish, address: 'service' } })).toEqual({ parsed: false, valid: false })
   })
 })

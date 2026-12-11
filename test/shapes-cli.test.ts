@@ -551,6 +551,19 @@ describe('hypersona shapes pull', () => {
     expect(none.calls).toEqual([])
   })
 
+  it('names a kind of the app\'s own package in the @ form, reads it at the slash address, and --check keeps it (THU-1047)', async () => {
+    const board = { name: 'board', version: '1.0.0', files: ['shape/board.ttl'] }
+    const { manifest, out } = app({ Todo: 'board/Todo' }, { developer: 'ruben', publish: board })
+    const { fake, calls, err } = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(0)
+    expect(err).toEqual([])
+    expect(calls.map(c => c.url)).toEqual([`${BASE}/shapes/ruben/board/1.0.0/Todo.schema.json`, `${BASE}/shapes/ruben/board/1.0.0/Todo.context.jsonld`])
+    const binding = readFileSync(out, 'utf8')
+    expect(binding).toContain(`${BASE}/shapes/ruben/board@1.0.0#Todo`)
+    expect(binding).not.toContain(`${BASE}/shapes/ruben/board/1.0.0#Todo`)
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest, '--check'], served().fake)).toBe(0)
+  })
+
   it('refuses a developer shape served over plain http', async () => {
     const { manifest } = app({ Recipe: 'recipes/Recipe' }, { dependencies: { recipes: 'http://shapes.example/shapes/ruben/recipes/1.0.0' } })
     const { fake, calls } = served()
