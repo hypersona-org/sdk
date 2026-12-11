@@ -13,6 +13,10 @@ updates:
       # The types follow the Node version CI runs (24), not the newest Node.
       - dependency-name: "@types/node"
         update-types: ["version-update:semver-major"]
+      # typescript-eslint 8 accepts TypeScript below 6.1 only, so npm ci fails on 7 (ERESOLVE). Lift with a
+      # typescript-eslint release that supports 7, as in the demo repositories.
+      - dependency-name: typescript
+        versions: [">=7"]
   - package-ecosystem: github-actions
     directory: /
     schedule:
