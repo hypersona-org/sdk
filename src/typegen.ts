@@ -259,9 +259,15 @@ function minimumLength(schema: Json, kind: PropertyKind, path: string): number |
   return value
 }
 
+/** The pattern ShapeHub emits for `xsd:decimal`, which it serves as a string so that no digit is lost. */
+const DECIMAL_PATTERN = '^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)$'
+
 function mapProperty(schema: Json, defs: Json, term: unknown, path: string): { kind: PropertyKind, tsType: string, values?: Record<string, string> } {
+  if (schema.type === 'string' && schema.format === undefined && schema.pattern === DECIMAL_PATTERN) {
+    return { kind: 'decimal', tsType: 'string' }
+  }
   if ('pattern' in schema && schema.format !== 'date-time') {
-    unsupported('keyword', path, 'a pattern is only accepted next to the date-time format, where ShapeHub emits it for the datatype')
+    unsupported('keyword', path, 'a pattern is only accepted next to the date-time format or as the pattern of a decimal, where ShapeHub emits it for the datatype')
   }
   if (typeof schema.$ref === 'string') {
     const match = /^#\/\$defs\/(.+)$/.exec(schema.$ref)

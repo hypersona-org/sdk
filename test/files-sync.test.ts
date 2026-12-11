@@ -516,6 +516,7 @@ describe('the files of a kind as a collection (fixture server)', () => {
     done: boolean
     count: number
     weight: number
+    price: string
   }
   const typedKind: FileKind<Typed> = {
     iri: DOCUMENT,
@@ -527,18 +528,20 @@ describe('the files of a kind as a collection (fixture server)', () => {
       done: { iri: 'https://schema.org/done', kind: 'boolean', required: false },
       count: { iri: 'https://schema.org/count', kind: 'integer', required: false },
       weight: { iri: 'https://schema.org/weight', kind: 'number', required: false },
+      price: { iri: 'https://schema.org/price', kind: 'decimal', required: false },
     },
   }
 
   it('writes typed literals and reads them back as values, and lists, reads and removes by the collection', async () => {
     const notes = await fileCollection(client, typedKind)
-    const made = await notes.create({ body: 'note', due: '2026-12-01T09:00:00Z', day: '2026-12-01', done: true, count: 3, weight: 1.5 })
+    const made = await notes.create({ body: 'note', due: '2026-12-01T09:00:00Z', day: '2026-12-01', done: true, count: 3, weight: 1.5, price: '12.50' })
     const metadata = metadataOf(made.resource)
     expect(metadata).toContain('"2026-12-01T09:00:00Z"^^<http://www.w3.org/2001/XMLSchema#dateTime>')
     expect(metadata).toContain('"2026-12-01"^^<http://www.w3.org/2001/XMLSchema#date>')
     expect(metadata).toContain('"true"^^<http://www.w3.org/2001/XMLSchema#boolean>')
     expect(metadata).toContain('"3"^^<http://www.w3.org/2001/XMLSchema#integer>')
-    expect(made.data).toEqual({ body: 'note', due: '2026-12-01T09:00:00Z', day: '2026-12-01', done: true, count: 3, weight: 1.5 })
+    expect(metadata).toContain('"12.50"^^<http://www.w3.org/2001/XMLSchema#decimal>')
+    expect(made.data).toEqual({ body: 'note', due: '2026-12-01T09:00:00Z', day: '2026-12-01', done: true, count: 3, weight: 1.5, price: '12.50' })
 
     expect((await notes.list()).map(entity => entity.resource)).toEqual([made.resource])
     expect((await notes.in(notes.container).list()).map(entity => entity.resource)).toEqual([made.resource])

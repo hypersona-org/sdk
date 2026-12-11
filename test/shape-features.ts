@@ -141,6 +141,16 @@ export const supportedFeatures: SupportedFeature[] = [
       && source.includes('"iri":"https://schema.org/position","kind":"integer","required":false'),
   },
   {
+    feature: 'decimal number',
+    detail: 'A string with exactly the pattern ShapeHub emits for `xsd:decimal` is emitted as `string` of kind `decimal`: text such as `"12.50"`, so no digit is lost. The client refuses anything else before it writes.',
+    mutate: (input) => {
+      input.schema.properties.price = { type: 'string', pattern: '^[+-]?([0-9]+(\\.[0-9]*)?|\\.[0-9]+)$' }
+      input.context['@context'].Todo['@context'].price = { '@id': 'https://schema.org/price', '@type': 'http://www.w3.org/2001/XMLSchema#decimal' }
+    },
+    shownBy: (source) => source.includes('  price?: string')
+      && source.includes('"iri":"https://schema.org/price","kind":"decimal","required":false'),
+  },
+  {
     feature: 'sensitive annotation on an enumeration',
     detail: '`sensitive: true` on an enumeration property is copied onto the interface and the binding.',
     mutate: (input) => {
@@ -221,7 +231,7 @@ export const refusedFeatures: RefusedFeature[] = [
   {
     feature: 'pattern on a plain string',
     code: 'keyword',
-    detail: 'A `pattern` on a string that is not a date-time.',
+    detail: 'A `pattern` on a string that is not a date-time, other than the pattern of a decimal.',
     mutate: (input) => { input.schema.properties.name = { type: 'string', pattern: '^a+$' } },
   },
   {

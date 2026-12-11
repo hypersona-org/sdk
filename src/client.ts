@@ -8,7 +8,7 @@ import { bearerFetch } from './oauth.js'
 import type { TokenSource } from './oauth.js'
 import { isRdf, parseRdf } from './rdf.js'
 import type { ContextLoader, Term, Triple } from './rdf.js'
-import { ShapeMismatchError } from './shape.js'
+import { DECIMAL, ShapeMismatchError } from './shape.js'
 
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'
 const DCTERMS_TITLE = 'http://purl.org/dc/terms/title'
@@ -424,7 +424,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
 
   const write = (data: T, id: string, rest?: Rest): { text: string } => {
     const body = document(data, id, rest)
-    const violations = [...tooShort(binding, body), ...(wiring.validate?.(body) ?? [])]
+    const violations = [...tooShort(binding, body), ...notDecimal(binding, body), ...(wiring.validate?.(body) ?? [])]
     if (violations.length > 0) {
       throw new ClientViolationError(violations)
     }
@@ -659,6 +659,8 @@ function expanded(property: PropertyBinding, value: unknown): unknown {
       return { '@value': value, '@type': `${XSD}date` }
     case 'dateTime':
       return { '@value': value, '@type': `${XSD}dateTime` }
+    case 'decimal':
+      return { '@value': value, '@type': `${XSD}decimal` }
     case 'enum':
       return { '@id': property.values?.[value as string] ?? value }
     case 'node':
@@ -819,6 +821,17 @@ function tooShort<T>(binding: ShapeBinding<T>, body: Record<string, unknown>): V
   })
 }
 
+/** A `decimal` is text such as "12.50". Anything else, a JavaScript number too, is refused here before it is sent. */
+function notDecimal<T>(binding: ShapeBinding<T>, body: Record<string, unknown>): Violation[] {
+  return Object.entries(binding.properties).flatMap(([name, property]) => {
+    if (property.kind !== 'decimal' || body[name] === undefined) return []
+    const values: unknown[] = Array.isArray(body[name]) ? body[name] : [body[name]]
+    return values.every(value => typeof value === 'string' && DECIMAL.test(value))
+      ? []
+      : [{ path: name, message: 'must be a decimal written as text, such as "12.50"' }]
+  })
+}
+
 /**
  * The server and the persona a client talks to: from `storage`, the address `connection()` gives
  * (`{base}/p/{persona}/storage`), or from `base` and `persona`.
@@ -877,6 +890,7 @@ function decode(name: string, kind: string, values: Readonly<Record<string, stri
     case 'string':
     case 'date':
     case 'dateTime':
+    case 'decimal':
     case 'iri':
       return value
     case 'boolean':
