@@ -55,9 +55,9 @@ These cover most of what a person keeps. Look here first:
 | WGS84 Geo | `http://www.w3.org/2003/01/geo/wgs84_pos#` | Latitude and longitude. |
 | PROV-O | `http://www.w3.org/ns/prov#` | Where something came from and who made it. |
 
-When none of these has the terms, as in a specialist field such as health, farming or music, look on [ohi.dev](https://ohi.dev), a free catalog of more than a thousand ontologies:
+When none of these has the terms, as in a specialist field such as health, farming or music, look on [ohi.dev](https://ohi.dev), a public catalog of more than a thousand ontologies:
 
-1. Search with a few words for the kind of thing, at `https://ohi.dev/search?q={words}`, and ask for `text/markdown`: the answer is a short Markdown list. Search matches an ontology's name, prefix, IRI and description, not single terms, so search for the field (`calendar`, `nutrition`), not for a property (`dueDate`). Each result names an ontology as `{namespace}/{name}@{version}`, with its license.
+1. Search with a few words for the kind of thing, at `https://ohi.dev/search?q={words}`, and ask for `text/markdown`: the answer is a short Markdown list. Search matches an ontology's name, prefix or IRI, not single terms, so search for the field (`calendar`, `nutrition`), not for a property (`dueDate`). Each result names an ontology as `{namespace}/{name}@{version}`, with its license.
 2. Open the ontology at `https://ohi.dev/o/{namespace}/{name}`, again as `text/markdown`. Its Files table links an RDFS file in Turtle (the row with Language RDFS) that lists every class and property with its label and comment. Read it to pick terms, and take their IRIs as that file writes them: they are the ontology's own IRIs, never an ohi.dev address.
 3. Prefer an ontology that many people use and whose owner still maintains it, with an open license such as CC0, CC-BY or a W3C license. Read the comment of each term you pick: a term with the right name can mean something else.
 
@@ -68,7 +68,7 @@ Rules for ohi.dev:
 - A shape only names terms. Do not install the `ohi` tool, add ontology files to the app or write `owl:imports`: Hypersona checks data against the shape, not against the ontology.
 - If ohi.dev does not answer, or the person would rather you did not use it, take terms from the table above and make up the rest.
 
-A term you make up gets an address of the package's own, which stays the same from version to version: `https://shapehub.org/{developer}/{name}#{term}`, such as `<https://shapehub.org/noor/pantry#bestBefore>`. Never give it the version's `<#...>` address, or data written with one version stops matching the next.
+A term you make up gets an address of the package's own, which stays the same from version to version: `https://shapehub.org/{developer}/{name}#{term}`, such as `<https://shapehub.org/noor/pantry#bestBefore>`, or the package's older address `{base}/shapes/{developer}/{name}#{term}` if its terms already use that. Never give it the version's `<#...>` address, or data written with one version stops matching the next.
 
 ## 4. Write the shapes
 
