@@ -289,6 +289,28 @@ describe('a minimum length on a property with several values (fixture server)', 
   })
 })
 
+describe('a decimal on the binding (fixture server)', () => {
+  it('sends the text as it is and refuses a number or other text before anything is sent', async () => {
+    type Priced = Todo & { price?: string, paid?: string[] }
+    const priced = {
+      ...todoShape,
+      properties: {
+        ...todoShape.properties,
+        price: { iri: 'https://schema.org/price', kind: 'decimal', required: false },
+        paid: { iri: 'https://schema.org/amount', kind: 'decimal', required: false, many: true },
+      },
+    } as ShapeBinding<Priced>
+    const collection = await createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(priced, { container: 'Todos' })
+    const before = fake.requests.length
+    await expect(collection.create({ ...open, price: 12.5 as unknown as string })).rejects.toMatchObject({ violations: [{ path: 'price' }] })
+    await expect(collection.create({ ...open, price: '12,50' })).rejects.toBeInstanceOf(ClientViolationError)
+    await expect(collection.create({ ...open, paid: ['1.00', 'two'] })).rejects.toMatchObject({ violations: [{ path: 'paid' }] })
+    expect(fake.requests).toHaveLength(before)
+    await expect(collection.create({ ...open, price: '12.50', paid: ['-0.5', '.25', '3'] })).resolves.toBeDefined()
+    expect(JSON.parse(String(fake.requests.at(-1)?.body))).toMatchObject({ price: '12.50', paid: ['-0.5', '.25', '3'] })
+  })
+})
+
 describe('server refusals (fixture server)', () => {
   const violations = [{ path: 'name', kind: 'minCount', message: 'name is required' }]
 

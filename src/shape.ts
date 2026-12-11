@@ -1,8 +1,12 @@
 /**
  * How a property's value is read and written. `iri` is a link to another resource or node, given as its IRI. `node` is
- * a nested node described by `properties`, stored in the same document.
+ * a nested node described by `properties`, stored in the same document. `decimal` is an `xsd:decimal`, read and written
+ * as text such as `"12.50"`, so that no digit is lost the way a JavaScript number can lose one.
  */
-export type PropertyKind = 'string' | 'date' | 'dateTime' | 'boolean' | 'integer' | 'number' | 'enum' | 'iri' | 'node'
+export type PropertyKind = 'string' | 'date' | 'dateTime' | 'boolean' | 'integer' | 'number' | 'decimal' | 'enum' | 'iri' | 'node'
+
+/** What the text of a `decimal` looks like: digits with an optional sign and point, as ShapeHub's schema says it. */
+export const DECIMAL = /^[+-]?(\d+(\.\d*)?|\.\d+)$/
 
 export interface PropertyBinding {
   readonly iri: string

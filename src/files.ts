@@ -282,6 +282,8 @@ function encode(property: PropertyBinding, value: unknown): Quad_Object {
       return literal(String(value), namedNode(`${XSD}integer`))
     case 'number':
       return literal(String(value), namedNode(`${XSD}double`))
+    case 'decimal':
+      return literal(String(value), namedNode(`${XSD}decimal`))
     default:
       return literal(String(value))
   }

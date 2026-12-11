@@ -18,6 +18,7 @@ Typegen (`hypersona typegen`, `generateShapeModule`) reads the JSON Schema and J
 | minLength on a plain string | supported |  | `minLength` is copied onto the binding. The client refuses a shorter value before it writes. |
 | minLength on a plain string with several values | supported |  | ShapeHub writes the `minLength` of a property without `maxCount 1` beside `items`. It is the shortest each value may be, so it is copied onto the binding and the client checks every value. |
 | whole number with the bounds of its datatype | supported |  | An `integer` with exactly the 64-bit `minimum` and `maximum` ShapeHub emits for `xsd:integer` is emitted as `number` of kind `integer`. Other bounds are refused. |
+| decimal number | supported |  | A string with exactly the pattern ShapeHub emits for `xsd:decimal` is emitted as `string` of kind `decimal`: text such as `"12.50"`, so no digit is lost. The client refuses anything else before it writes. |
 | sensitive annotation on an enumeration | supported |  | `sensitive: true` on an enumeration property is copied onto the interface and the binding. |
 | unions | refused | `keyword` | A property set to `oneOf` string or integer. |
 | arrays of arrays | refused | `type` | A property of `type: array` whose items are arrays. |
@@ -30,7 +31,7 @@ Typegen (`hypersona typegen`, `generateShapeModule`) reads the JSON Schema and J
 | minLength on a date-time | refused | `keyword` | A `minLength` on a string with a `format`. It is carried only on a plain string. |
 | minLength that is not a whole number | refused | `keyword` | A string property with `minLength: 1.5`. |
 | maxLength | refused | `keyword` | A string property with `maxLength`. |
-| pattern on a plain string | refused | `keyword` | A `pattern` on a string that is not a date-time. |
+| pattern on a plain string | refused | `keyword` | A `pattern` on a string that is not a date-time, other than the pattern of a decimal. |
 | minimum | refused | `keyword` | An integer property with `minimum`. |
 | maximum | refused | `keyword` | An integer property with `maximum`. |
 | const | refused | `keyword` | A property with `const`. |
