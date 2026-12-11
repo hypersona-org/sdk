@@ -2,6 +2,19 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.10.0](https://github.com/hypersona-org/sdk/compare/v0.9.0...v0.10.0) (2026-12-11)
+
+
+### Features
+
+* **typegen:** bind a decimal property as text (THU-1056) ([#11](https://github.com/hypersona-org/sdk/issues/11)) ([c8aaad4](https://github.com/hypersona-org/sdk/commit/c8aaad4cfc7f0b52c1d6c1ed3c40f5b40016b230))
+
+
+### Bug Fixes
+
+* **shapes:** name a kind of the app's own package in the @ form (THU-1047) ([#10](https://github.com/hypersona-org/sdk/issues/10)) ([b6c59c8](https://github.com/hypersona-org/sdk/commit/b6c59c876641b50a58e1c529c5a40bace03071ec))
+* **typegen:** keep published labels inside their comment and refuse a title that is not a type name ([#8](https://github.com/hypersona-org/sdk/issues/8)) ([206e6ab](https://github.com/hypersona-org/sdk/commit/206e6ab60df122677f49d099750e0643b2d33ec1))
+
 ## 0.9.0 (2026-12-09)
 
 The first release from [hypersona-org/sdk](https://github.com/hypersona-org/sdk). The code is the same as 0.8.0.
