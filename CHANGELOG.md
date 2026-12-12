@@ -2,6 +2,13 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.10.1](https://github.com/hypersona-org/sdk/compare/v0.10.0...v0.10.1) (2026-12-12)
+
+
+### Documentation
+
+* **skills:** pick the vocabulary for a shape, with ohi.dev for specialist fields ([#12](https://github.com/hypersona-org/sdk/issues/12)) ([339cd1b](https://github.com/hypersona-org/sdk/commit/339cd1b980129b9df17e70d27aec2077d89f99d5))
+
 ## [0.10.0](https://github.com/hypersona-org/sdk/compare/v0.9.0...v0.10.0) (2026-12-11)
 
 
