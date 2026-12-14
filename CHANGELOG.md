@@ -2,6 +2,18 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.11.0](https://github.com/hypersona-org/sdk/compare/v0.10.1...v0.11.0) (2026-12-14)
+
+
+### Features
+
+* **connect:** type the hypersona-connect element for querySelector ([#18](https://github.com/hypersona-org/sdk/issues/18)) ([1385ba8](https://github.com/hypersona-org/sdk/commit/1385ba834117668e06a55b5470f6f8c1c9a90560))
+
+
+### Documentation
+
+* **skill:** fix the setup dead ends a cold agent run hit ([#17](https://github.com/hypersona-org/sdk/issues/17)) ([64d93c0](https://github.com/hypersona-org/sdk/commit/64d93c07494cea7277697b1d5ecd80f0532ab713))
+
 ## [0.10.1](https://github.com/hypersona-org/sdk/compare/v0.10.0...v0.10.1) (2026-12-12)
 
 
