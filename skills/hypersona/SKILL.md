@@ -38,17 +38,18 @@ Do this first, before you design any data model. The shape is the contract your 
 
    Each package has `slug`, `version` and `shapes`. Each shape has `iri`, `name`, `targetClass`, and the addresses of its `schema` and `context`.
 
+   `npx hypersona search <words>` lists the same packages on one line each. The `hypersona` command comes with `@hypersona-org/sdk`: in a project that does not have the SDK yet, run `npx -p @hypersona-org/sdk hypersona search <words>`. A bare `npx hypersona` there asks npm for a package named `hypersona`, which is not Hypersona's.
+
 2. **Pick the shape that fits what the app stores.** Match on `name` and `targetClass` first, then read the `schema` to compare fields. A shape that fits loosely is still the right pick: leave out what you do not need and keep app-only state (window size, sort order) outside the person's data. Of several versions of one package, take the newest. Versions with the same first number are one kind of data, and a grant on one covers them all.
 
 3. **Add it to `hypersona.json` and pull its binding.** The manifest at the root of the app says which packages the app reuses and which kinds it codes against. `add` writes it for you, pins the version in `hypersona.lock.json`, and pulls:
 
    ```shell
    npm install @hypersona-org/sdk
-   npx hypersona init
    npx hypersona add {slug} {Name}
    ```
 
-   The manifest then holds a version range, which `hypersona.lock.json` pins to one version. Commit both:
+   `add` writes `hypersona.json` when the app has none. The manifest then holds a version range, which `hypersona.lock.json` pins to one version. Commit both:
 
    ```json
    {
@@ -65,14 +66,17 @@ Do this first, before you design any data model. The shape is the contract your 
 
 Propose a new package only when no listed shape describes the thing at all, not because a field is missing or named differently. Tell the person which shapes you looked at and why none fits, then follow [Add a kind](#9-add-a-kind). Do not store the app's records with no shape.
 
+**Fits loosely, or is something else?** Ask: would the person expect to see this record in every other app of that kind? A shopping item is a to-do the person means to do, so it belongs in their to-do apps: reuse `todo`. A book on a reading list is not a to-do, and showing it in every to-do app would surprise them: that is another kind, so ask the person about making one. When you cannot tell, ask the person with both options.
+
+**Keep the app's own records apart.** A reused kind is shared: `client.shape(todoShape)` lists every to-do the persona keeps, from every app. When the app shows only its own records, such as one list among the person's to-dos, keep them in a folder of their own and use `in` (step 6). Other apps of the kind still find them. Do not invent a tag or a field to tell them apart.
+
 **Worked example.** The person asks: "Build me a to-do app that keeps my to-dos in Hypersona."
 
-- `npx hypersona search todo` (or `GET {base}/shapes`) lists package `todo` in versions 1.0.0 to 1.5.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do. 1.2.0 adds the optional `due`, `starred`, `description` and `stepOf`; 1.3.0 a `Status` shape for lists with statuses of their own, which a plain to-do app does not need; 1.4.0 optional `tags`; 1.5.0 only names the kind "To-do" on screens.
+- After `npm install @hypersona-org/sdk`, `npx hypersona search todo` (or `GET {base}/shapes`) lists package `todo` in versions 1.0.0 to 1.5.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do. 1.2.0 adds the optional `due`, `starred`, `description` and `stepOf`; 1.3.0 a `Status` shape for lists with statuses of their own, which a plain to-do app does not need; 1.4.0 optional `tags`; 1.5.0 only names the kind "To-do" on screens.
 - The pick is the newest, `todo` 1.5.0, shape IRI `https://shapehub.org/hypersona/todo@1.5.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional fields a to-do list shows. A grant covers every 1.x version, so to-dos other apps saved under 1.2.0 or 1.4.0 are found too.
 - Add it to `hypersona.json`, which pins the version in `hypersona.lock.json` and pulls the binding:
 
   ```shell
-  npx hypersona init
   npx hypersona add todo Todo
   ```
 
@@ -166,14 +170,19 @@ const session = new OAuthSession({
   },
 })
 
-const url = new URL(location.href)
-if (url.searchParams.has('state') && (url.searchParams.has('code') || url.searchParams.has('error'))) {
-  await session.complete(location.href)          // throws OAuthError; code 'access_denied' when the person said no
-  history.replaceState(null, '', url.pathname)   // the code and state must not stay in the address bar
+async function start() {
+  const url = new URL(location.href)
+  if (url.searchParams.has('state') && (url.searchParams.has('code') || url.searchParams.has('error'))) {
+    await session.complete(location.href)        // throws OAuthError; code 'access_denied' when the person said no
+    history.replaceState(null, '', url.pathname) // the code and state must not stay in the address bar
+  }
+  document.querySelector('hypersona-connect').session = session
 }
 
-document.querySelector('hypersona-connect').session = session
+start().catch(error => { /* show the person what went wrong (step 7) */ })
 ```
+
+Keep `await` inside a function, as `start` does. A bundler's default build, such as Vite's, refuses `await` at the top level of a module.
 
 On press the element fires `hypersona-connect` (cancelable), shows its waiting state, calls `session.start()` and sends the person to Hypersona. If `start` fails it fires `hypersona-connect-error` with `detail.error` and can be pressed again. The person signs in, picks a persona and approves on the consent screen, then comes back to `redirectUri`.
 
@@ -194,7 +203,7 @@ session.addEventListener('persona-changed', () => { /* clear lists and caches of
 
 Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (shared devices). `start({ review: true })` lets the person change what the app may do. `disconnect()` forgets the persona too; after a lost connection use `disconnect({ keepPersona: true })` so the person comes back to the same persona.
 
-`examples/connect.html` is a complete page.
+`examples/connect.html`, next to this file, is a complete page: https://developer.hypersona.org/skill/examples/connect.html, or `node_modules/@hypersona-org/sdk/skills/hypersona/examples/connect.html` once the SDK is installed. `examples/client.json` beside it (https://developer.hypersona.org/skill/examples/client.json) is a client metadata document.
 
 ## 6. Read and write a shape
 
@@ -213,7 +222,18 @@ await todos.remove(done)
 
 For any other shape, or a newer version, use the binding you pulled in step 1 the same way.
 
-Typegen refuses shape features it cannot map (unions, arrays, nested objects and some constraints) with `UnsupportedShapeError`; it never drops a constraint silently. `examples/todos.mjs` is a complete Node program.
+**One folder of the app's own.** When the app keeps one list among records of a shared kind (step 1), make a titled folder inside the kind's home once and read and write there. `list` on `in(...)` reads that folder only; other apps still find the records through the kind.
+
+```js
+const todos = await client.shape(todoShape)
+const titled = (await client.containers(todos.container)).find(folder => folder.title === 'Groceries')
+  ?? await client.createContainer(todos.container, 'Groceries')
+const groceries = todos.in(titled.container)
+await groceries.create({ name: 'Buy oat milk', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
+const mine = await groceries.list()               // only this folder's to-dos
+```
+
+Typegen refuses shape features it cannot map (an array of arrays, a `oneOf` that is more than a link or one nested node, and some constraints) with `UnsupportedShapeError`; it never drops a constraint silently. `examples/todos.mjs`, next to this file (https://developer.hypersona.org/skill/examples/todos.mjs, or under `node_modules/@hypersona-org/sdk/skills/hypersona/examples/`), is a complete Node program.
 
 **Work offline.** A browser app that should show changes at once and keep working without a network opens the kind with `openSync` instead. Install `@tanstack/db` and `@tanstack/offline-transactions` next to the SDK.
 

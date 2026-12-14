@@ -1,4 +1,4 @@
-import { mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
@@ -31,6 +31,27 @@ describe('skills/hypersona/SKILL.md', () => {
     const anchors = new Set(headings.map(anchor))
     for (const [, target] of body.matchAll(/\]\(#([^)]+)\)/g)) {
       expect(anchors, `#${target}`).toContain(target)
+    }
+  })
+
+  it('names only examples that ship beside it', () => {
+    const named = [...new Set([...body.matchAll(/`examples\/([^`]+)`/g)].map(match => match[1] ?? ''))]
+    expect(named).toEqual(expect.arrayContaining(['connect.html', 'todos.mjs']))
+    for (const name of named) {
+      expect(existsSync(new URL(`../skills/hypersona/examples/${name}`, import.meta.url)), name).toBe(true)
+      expect(body, name).toContain(`https://developer.hypersona.org/skill/examples/${name}`)
+    }
+  })
+
+  it('finishes the connection inside a function, since default bundler builds refuse top-level await', () => {
+    const complete = body.split('\n').filter(line => line.includes('await session.complete('))
+    expect(complete.length).toBeGreaterThan(0)
+    for (const line of complete) expect(line).toMatch(/^\s+await/)
+  })
+
+  it('runs the hypersona command only where the SDK is installed or named', () => {
+    for (const [line] of body.matchAll(/^.*npx hypersona search.*$/gm)) {
+      expect(line).toMatch(/npm install @hypersona-org\/sdk|npx -p @hypersona-org\/sdk/)
     }
   })
 
