@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, describe, expect, expectTypeOf, it, vi } from 'vitest'
 import {
   CONNECT_ELEMENT_TAG,
   CONNECT_ERROR_EVENT,
@@ -13,16 +13,9 @@ import {
   defineConnectButton,
   isConnectVariant,
 } from '../src/connect.js'
-import type { ConnectErrorDetail, ConnectStarter } from '../src/connect.js'
+import type { ConnectErrorDetail, ConnectStarter, HypersonaConnectElement } from '../src/connect.js'
 
-type ConnectElement = HTMLElement & {
-  session?: ConnectStarter
-  navigate?: (href: string) => void
-  variant: 'brand' | 'surface'
-  disabled: boolean
-  loading: boolean
-  persona: 'ask' | undefined
-}
+type ConnectElement = HypersonaConnectElement
 
 // Paths, not `new URL(..., import.meta.url)`: under a DOM environment Vite would treat those as asset imports.
 const here = import.meta.dirname
@@ -63,6 +56,17 @@ afterEach(() => {
 })
 
 describe('the Connect element', () => {
+  it('is typed for querySelector, so a TypeScript app sets its session without a cast', () => {
+    mount()
+    const element = document.querySelector('hypersona-connect')
+    expectTypeOf(element).toEqualTypeOf<HypersonaConnectElement | null>()
+    const { session } = pending()
+    if (element === null) throw new Error('no element')
+    element.session = session
+    expect(element.session).toBe(session)
+    expect(element.variant).toBe('brand')
+  })
+
   it('is defined on import, and defining it again does nothing', () => {
     expect(customElements.get(CONNECT_ELEMENT_TAG)).toBeDefined()
     expect(() => defineConnectButton()).not.toThrow()

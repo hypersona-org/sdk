@@ -103,12 +103,22 @@ const ELEMENT_CSS = `:host { display: inline-block; }
 :host([full-width]) .hs-connect { width: 100%; }
 ${CONNECT_BUTTON_CSS}`
 
-type ConnectElementClass = new () => HTMLElement & ConnectOptions & {
+/** The `<hypersona-connect>` element. `document.querySelector('hypersona-connect')` has this type once this module is imported. */
+export interface HypersonaConnectElement extends HTMLElement, ConnectOptions {
   variant: ConnectVariant
   persona: 'ask' | undefined
   disabled: boolean
+  /** True while the connection starts. The button is disabled and `aria-busy`. */
   loading: boolean
 }
+
+declare global {
+  interface HTMLElementTagNameMap {
+    'hypersona-connect': HypersonaConnectElement
+  }
+}
+
+type ConnectElementClass = new () => HypersonaConnectElement
 
 /**
  * Builds the element class. It is made on demand because `HTMLElement` exists only in a browser: importing the
