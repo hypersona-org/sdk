@@ -7,6 +7,18 @@
       "include-component-in-tag": false,
       "bump-minor-pre-major": true,
       "changelog-path": "CHANGELOG.md",
+      "extra-files": [
+        {
+          "type": "json",
+          "path": "packages/hypersona/package.json",
+          "jsonpath": "$.version"
+        },
+        {
+          "type": "json",
+          "path": "packages/hypersona/package.json",
+          "jsonpath": "$.dependencies['@hypersona-org/sdk']"
+        }
+      ],
       "changelog-sections": [
         {
           "type": "feat",

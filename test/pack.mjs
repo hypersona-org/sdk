@@ -22,7 +22,7 @@ for (const required of ['LICENSE', 'README.md', 'CHANGELOG.md', 'SHAPE-FEATURES.
   assert.ok(files.has(required), `the tarball lacks ${required}`)
 }
 for (const file of files) {
-  assert.ok(!/^(src|test|fixtures|scripts|coverage|node_modules)\//u.test(file), `the tarball must not ship ${file}`)
+  assert.ok(!/^(src|test|fixtures|scripts|coverage|node_modules|packages)\//u.test(file), `the tarball must not ship ${file}`)
   assert.ok(!/\.env|\.pem$|\.key$/u.test(file), `the tarball must not ship ${file}`)
 }
 // Every export resolves to a packed file.
