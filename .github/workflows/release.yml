@@ -1,11 +1,13 @@
 name: Release
 
 # release-please keeps one release pull request open on main. Merging it (Laurens's call) tags vX.Y.Z, makes a GitHub
-# release, and the publish job stages that version on npm as @hypersona-org/sdk, where Laurens approves it with his
-# second factor. "Run workflow" on main with an existing tag publishes that tag again, for a run that failed.
+# release, and the publish job stages that version on npm as @hypersona-org/sdk, then as `hypersona` (packages/hypersona,
+# the plain name that runs the SDK's command, same version), where Laurens approves each with his second factor.
+# "Run workflow" on main with an existing tag publishes that tag again, for a run that failed.
 #
 # Both paths live in this one file because npm checks the trusted publisher against the workflow file that runs: the
-# trusted publisher on npm is hypersona-org/sdk, workflow release.yml, environment npm. No npm token exists anywhere.
+# trusted publisher on npm, for both packages, is hypersona-org/sdk, workflow release.yml, environment npm. No npm token
+# exists anywhere.
 # (A tag made with the workflow token starts no workflow, so there is no tag trigger.) Runbook: RELEASING.md.
 
 on:
@@ -17,6 +19,11 @@ on:
         description: The release tag to publish again, vX.Y.Z
         type: string
         required: true
+      package:
+        description: Which package to publish again (a run that staged one and failed on the other)
+        type: choice
+        options: [both, '@hypersona-org/sdk', hypersona]
+        default: both
 
 permissions:
   contents: read
@@ -106,3 +113,20 @@ jobs:
       # The trusted publisher may only stage: the version waits on npmjs.com until Laurens approves it with his second
       # factor, which no workflow token can do. Trusted publishing from a public repository adds the provenance statement.
       - run: npm stage publish
+        if: inputs.package != 'hypersona'
+      # packages/hypersona is the plain name `hypersona`: one file that runs this version's command. release-please
+      # writes its version and its exact dependency on the SDK (extra-files), and npm test checks they match.
+      - name: hypersona names the same version and depends on exactly it
+        if: inputs.package != '@hypersona-org/sdk'
+        working-directory: packages/hypersona
+        run: |
+          node -e '
+            const p = require("./package.json"), v = process.env.TAG.slice(1)
+            if (p.name !== "hypersona" || p.version !== v || p.dependencies["@hypersona-org/sdk"] !== v) {
+              console.error(`::error::packages/hypersona is ${p.name} ${p.version} on SDK ${p.dependencies["@hypersona-org/sdk"]}, not ${v}`)
+              process.exit(1)
+            }'
+      # Staged as well. Approve the SDK first: this version depends on exactly it.
+      - run: npm stage publish
+        if: inputs.package != '@hypersona-org/sdk'
+        working-directory: packages/hypersona
