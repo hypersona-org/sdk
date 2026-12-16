@@ -1,4 +1,4 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { OAuthError, SERVICE_TOKEN_TYPE, ServiceSession, bearerFetch } from '../src/index.js'
 
 // A fake Hypersona issuer and token endpoint. These tests prove how the SDK signs and exchanges a service's token,
@@ -117,6 +117,22 @@ describe('ServiceSession', () => {
     expect(() => new ServiceSession({ ...options, key: keys.privateKey, clientId: 'http://service.test/cid' })).toThrow(OAuthError)
     expect(() => new ServiceSession({ ...options, key: keys.privateKey, clientId: `${CLIENT_ID}#key-1` })).toThrow(OAuthError)
     expect(() => new ServiceSession({ ...options, key: keys.privateKey, keyId: ' ' })).toThrow(OAuthError)
+  })
+
+  it('reads the key again on the next call after it could not be read once', async () => {
+    const keys = await keyPair()
+    const issuer = fakeIssuer(keys.publicKey)
+    const jwk = await crypto.subtle.exportKey('jwk', keys.privateKey)
+    const importKey = vi.spyOn(crypto.subtle, 'importKey').mockRejectedValueOnce(new Error('not now'))
+    try {
+      const session = new ServiceSession({ issuer: ISSUER, clientId: CLIENT_ID, storage: STORAGE, key: jwk, keyId: 'key-1', fetch: issuer.doFetch })
+      await expect(session.fresh()).rejects.toThrow('The service key could not be read')
+      expect(issuer.seen).toHaveLength(0)
+      expect(await session.fresh()).toBe('at-1')
+      expect(importKey).toHaveBeenCalledTimes(2)
+    } finally {
+      importKey.mockRestore()
+    }
   })
 
   it('works as the token source of bearerFetch', async () => {
