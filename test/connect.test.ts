@@ -9,11 +9,13 @@ import {
   CONNECT_LABEL,
   attachConnect,
   connectButtonCss,
+  connectProblem,
   connectGlyph,
   defineConnectButton,
   isConnectVariant,
 } from '../src/connect.js'
 import type { ConnectErrorDetail, ConnectStarter, HypersonaConnectElement } from '../src/connect.js'
+import { OAuthError, OAuthSession } from '../src/oauth.js'
 
 type ConnectElement = HypersonaConnectElement
 
@@ -172,7 +174,54 @@ describe('the Connect element', () => {
     expect(inner(element).disabled).toBe(false)
     expect(inner(element).hasAttribute('aria-busy')).toBe(false)
     expect(errors).toEqual([new Error('discovery failed')])
+    expect((element.shadowRoot?.querySelector('[part=problem]') as HTMLElement).textContent).toBe(`Connect could not start at ${location.origin}: discovery failed`)
     expect(element.navigate).not.toHaveBeenCalled()
+  })
+
+  it('says under the button why Connect failed, with this page and where to register it (THU-952)', async () => {
+    const element = mount()
+    const { session, reject } = pending()
+    element.session = { start: session.start, server: 'https://app.hypersona.example/' }
+    element.navigate = vi.fn()
+    const problem = (): HTMLElement => element.shadowRoot?.querySelector('[part=problem]') as HTMLElement
+    expect(problem().hidden).toBe(true)
+
+    inner(element).click()
+    reject(new OAuthError('discovery_failed', 'The issuer metadata could not be fetched'))
+    await flush()
+    expect(problem().hidden).toBe(false)
+    expect(problem().getAttribute('role')).toBe('alert')
+    expect(problem().textContent).toBe(`Hypersona did not answer ${location.origin}. Is ${location.origin} one of this app's redirect URIs? Register it, then try again. Open your apps`)
+    const link = problem().querySelector('a')
+    expect(link?.getAttribute('href')).toBe('https://app.hypersona.example/admin/developer')
+    expect(link?.getAttribute('target')).toBe('_blank')
+    expect(link?.getAttribute('rel')).toBe('noopener noreferrer')
+
+    // A new press clears the line while it tries again.
+    inner(element).click()
+    expect(problem().hidden).toBe(true)
+  })
+
+  it('keeps the line away when the app cancels the error event, and never renders markup from an error', async () => {
+    const element = mount()
+    const { session, reject } = pending()
+    element.session = session
+    const problem = (): HTMLElement => element.shadowRoot?.querySelector('[part=problem]') as HTMLElement
+    const cancel = (event: Event): void => event.preventDefault()
+    document.addEventListener(CONNECT_ERROR_EVENT, cancel)
+    inner(element).click()
+    reject(new Error('no'))
+    await flush()
+    expect(problem().hidden).toBe(true)
+    document.removeEventListener(CONNECT_ERROR_EVENT, cancel)
+
+    inner(element).click()
+    reject(new Error('<img src=x onerror=alert(1)>'))
+    await flush()
+    expect(problem().hidden).toBe(false)
+    expect(problem().querySelector('img')).toBeNull()
+    expect(problem().querySelector('a')).toBeNull()
+    expect(problem().textContent).toContain('<img src=x onerror=alert(1)>')
   })
 
   it('uses window.location.assign when no navigate is set', async () => {
@@ -267,6 +316,35 @@ describe('a plain button with attachConnect', () => {
     attachConnect(button)
     button.click()
     expect(fired).toHaveBeenCalledOnce()
+  })
+})
+
+describe('connectProblem', () => {
+  const page = 'http://localhost:5173'
+  it('reads an unreachable server as a page address that is not registered yet', () => {
+    for (const code of ['discovery_failed', 'server_error']) {
+      expect(connectProblem(new OAuthError(code, 'x'), { page, server: 'https://app.hypersona.org' })).toEqual({
+        text: "Hypersona did not answer http://localhost:5173. Is http://localhost:5173 one of this app's redirect URIs? Register it, then try again.",
+        page,
+        register: 'https://app.hypersona.org/admin/developer',
+      })
+    }
+  })
+
+  it('names the refusal when the server does not know the app', () => {
+    expect(connectProblem(new OAuthError('invalid_client', 'x', 400), { page }).text)
+      .toBe('Hypersona does not know this app at http://localhost:5173 (invalid_client). Check its client ID and redirect URIs.')
+  })
+
+  it('passes on any other error, and links nowhere without a server or with one that is not http', () => {
+    expect(connectProblem(new Error('boom'), { page })).toEqual({ text: 'Connect could not start at http://localhost:5173: boom', page })
+    expect(connectProblem('odd', { page, server: 'javascript:alert(1)' })).toEqual({ text: 'Connect could not start at http://localhost:5173.', page })
+    expect(connectProblem(new Error('x'), { page, server: 'not a url' }).register).toBeUndefined()
+  })
+
+  it('takes the server from an OAuthSession', () => {
+    const session = new OAuthSession({ issuer: 'https://app.hypersona.example', clientId: 'https://app.example/client.json', redirectUri: 'https://app.example/' })
+    expect(session.server).toBe('https://app.hypersona.example')
   })
 })
 
