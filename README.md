@@ -74,6 +74,26 @@ await todos.ready
 todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 ```
 
+## Act while the person is away (a service)
+
+A service, such as a server that syncs a calendar each night, signs in with its own key instead of a person's session. Publish a controlled identifier document at an `https` address, list your public key under `authentication`, and use that address as your client id. Once the person has let your app work while they are away, `ServiceSession` signs a short token with your private key, exchanges it for a 5-minute token to that person's storage, and renews it when needed:
+
+```js
+import { ServiceSession, createClient } from '@hypersona-org/sdk'
+
+const storage = 'https://app.hypersona.org/p/{personaId}/storage'
+const session = new ServiceSession({
+  issuer: 'https://app.hypersona.org',
+  clientId: 'https://digest.example/cid',       // your identifier document
+  storage,
+  key: privateJwk,                               // P-256 or P-384, kept on your server
+  keyId: 'key-1',                                // the method id in the document: https://digest.example/cid#key-1
+})
+const client = createClient({ storage, auth: session })
+```
+
+The exchange answers `invalid_grant` when the person has not allowed this, turned it off, or turned your app off. Keep the key on the server: never ship it to a browser.
+
 ## Use any kind from ShapeHub
 
 The package ships a binding for `todo` 1.0.0, enough for a first to-do. For a newer version, or any other kind, such as calendar events, the `hypersona` command line writes the types and the binding from what ShapeHub serves:
