@@ -924,7 +924,10 @@ export class ServiceSession implements TokenSource {
 
   /** A fresh JWT: `iss` and `sub` the client id, `aud` the issuer, a new `jti`, valid for one minute. */
   private async signed(): Promise<string> {
-    this.signing ??= signingKey(this.options.key)
+    this.signing ??= signingKey(this.options.key).catch((error: unknown) => {
+      this.signing = undefined
+      throw error
+    })
     const { key, alg } = await this.signing
     const issued = Math.floor(this.now() / 1000)
     const encoder = new TextEncoder()
