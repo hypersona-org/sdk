@@ -586,6 +586,11 @@ export class OAuthSession extends EventTarget implements TokenSource {
     this.restore()
   }
 
+  /** The Hypersona server this session connects to: `options.issuer` as given. */
+  get server(): string {
+    return this.options.issuer
+  }
+
   private remembers(): boolean {
     return this.options.resource === undefined && this.options.persona !== 'ask'
   }

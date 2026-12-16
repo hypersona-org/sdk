@@ -58,6 +58,8 @@ This page shows the Connect with Hypersona button, and once the person has conne
 
 Load it through a bundler such as Vite: the main entry depends on `jsonld` and `n3`. The `await`s sit in a function because a bundler's default build, such as Vite's, refuses `await` at the top level of a module. Hypersona checks the to-do against the shared `todo` shape before it stores it, and the person sees your app's write in their activity.
 
+When Connect cannot start, for example because this page's address is not one of the app's redirect URIs, the element shows one line under the button that says what failed, names the page and links to your apps on Hypersona. Listen for `hypersona-connect-error` and call `preventDefault()` to show your own message instead; the event's `detail.problem` holds the same line.
+
 In TypeScript, importing `@hypersona-org/sdk/connect` also types the element: `document.querySelector('hypersona-connect')` gives a `HypersonaConnectElement`, whose `session` you set without a cast.
 
 For a complete app, [Build a to-do app with no backend](https://developer.hypersona.org/learn/todo-app/) runs the open-source [To-do app](https://github.com/hypersona-org/todo-demo), about 100 lines on this SDK.
