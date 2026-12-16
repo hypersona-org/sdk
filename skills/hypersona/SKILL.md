@@ -233,6 +233,14 @@ await groceries.create({ name: 'Buy oat milk', actionStatus: 'PotentialActionSta
 const mine = await groceries.list()               // only this folder's to-dos
 ```
 
+**Who wrote it.** When several apps and agents write the same kind, `client.authors(resource)` says who created a record and who changed it last, each as the person (`person`, their persona's identifier) and the app or agent it went through (`app`, its client id, absent when the person wrote it directly). Either is absent when the server names no writer, for example for a record older than 22 Nov 2026.
+
+```js
+const [todo] = await todos.list()
+const { created, modified } = await client.authors(todo.resource)
+if (modified?.app) console.log(`Last changed with ${modified.app}`)
+```
+
 Typegen refuses shape features it cannot map (an array of arrays, a `oneOf` that is more than a link or one nested node, and some constraints) with `UnsupportedShapeError`; it never drops a constraint silently. `examples/todos.mjs`, next to this file (https://developer.hypersona.org/skill/examples/todos.mjs, or under `node_modules/@hypersona-org/sdk/skills/hypersona/examples/`), is a complete Node program.
 
 **Work offline.** A browser app that should show changes at once and keep working without a network opens the kind with `openSync` instead. Install `@tanstack/db` and `@tanstack/offline-transactions` next to the SDK.
