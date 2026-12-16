@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { Lws, LwsError, links } from '../src/lws.js'
+import { Lws, LwsError, authorsOf, links } from '../src/lws.js'
 
 function responding(body: unknown): typeof fetch {
   return async () => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
@@ -342,5 +342,48 @@ describe('links', () => {
     const started = performance.now()
     links(new Headers({ Link: '<'.repeat(50_000) }), 'next')
     expect(performance.now() - started).toBeLessThan(1_000)
+  })
+})
+
+describe('authors', () => {
+  const resource = 'http://storage.example/p/ada/r/1'
+  function heading(link: string): typeof fetch {
+    return async (_input, init) => {
+      expect(init?.method).toBe('HEAD')
+      return new Response(null, { status: 200, headers: { Link: link } })
+    }
+  }
+
+  it('reads who created and who changed a resource, with the app and the grant', async () => {
+    const lws = new Lws(heading([
+      '<http://storage.example/p/ada/r/1.meta>; rel="describedby"',
+      '<http://storage.example/cid/ada>; rel="https://hypersona.org/ns#createdBy"',
+      '<https://folio.example/client.json>; rel="https://hypersona.org/ns#createdWith"; grant="g_1"',
+      '<http://storage.example/cid/ada>; rel="https://hypersona.org/ns#modifiedBy"',
+    ].join(', ')))
+    await expect(lws.authors(resource)).resolves.toEqual({
+      created: { person: 'http://storage.example/cid/ada', app: 'https://folio.example/client.json', grant: 'g_1' },
+      modified: { person: 'http://storage.example/cid/ada' },
+    })
+  })
+
+  it('reads an app without a grant, as a client is told', async () => {
+    const lws = new Lws(heading([
+      '<http://storage.example/cid/ada>; rel="https://hypersona.org/ns#modifiedBy"',
+      '<https://agent.example/client.json>; rel="https://hypersona.org/ns#modifiedWith"',
+    ].join(', ')))
+    await expect(lws.authors(resource)).resolves.toEqual({
+      modified: { person: 'http://storage.example/cid/ada', app: 'https://agent.example/client.json' },
+    })
+  })
+
+  it('has neither when the server names no writer', async () => {
+    const lws = new Lws(heading('<http://storage.example/p/ada/r/1.meta>; rel="describedby"'))
+    await expect(lws.authors(resource)).resolves.toEqual({})
+  })
+
+  it('reads the links from any response', () => {
+    const headers = new Headers({ Link: '<p>; rel="https://hypersona.org/ns#createdBy", <a>; rel="https://hypersona.org/ns#createdWith"' })
+    expect(authorsOf(headers)).toEqual({ created: { person: 'p', app: 'a' } })
   })
 })

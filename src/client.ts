@@ -1,6 +1,6 @@
 import { atHubFile, kindOf, registered, sameVersion, servedBy, slashForm } from './shape-iri.js'
 import { folderTitles } from './plural.js'
-import type { CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
+import type { Authors, CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
 import type { PropertyBinding, ShapeBinding } from './shape.js'
 import type { Violation } from './validate.js'
 import { Lws, LwsError } from './lws.js'
@@ -218,6 +218,11 @@ export interface Client {
    * to create a shape do this; it lets that client title the container only while it is new and empty.
    */
   createContainer(parent: string, title: string, options?: CreateOptions): Promise<TitledContainer>
+  /**
+   * Who created a resource and who changed it last: each the person (their persona's identifier) and the app or agent
+   * that wrote, read from the server's own links. A client sees them only on what it may read.
+   */
+  authors(resource: string): Promise<Authors>
   shape<T>(binding: ShapeBinding<T>, options?: ShapeOptions<T>): Promise<Collection<T>>
 }
 
@@ -250,6 +255,9 @@ export function createClient(options: ClientOptions): Client {
     },
     async createContainer(parent, title, createOptions) {
       return { container: await createTitled(lws, parent, title, createOptions), title }
+    },
+    authors(resource) {
+      return lws.authors(resource)
     },
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
       const title = folderTitles(binding.name, shapeOptions.container)[0]!

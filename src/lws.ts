@@ -4,6 +4,11 @@ const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 export const HOME_OF = 'https://hypersona.org/ns#homeOf'
 /** The server-managed link from a collection to each shape its documents declare, at any depth. */
 export const HOLDS = 'https://hypersona.org/ns#holds'
+/** Server-managed links to who created a resource and who changed it last: the person, and the app or agent. */
+export const CREATED_BY = 'https://hypersona.org/ns#createdBy'
+export const CREATED_WITH = 'https://hypersona.org/ns#createdWith'
+export const MODIFIED_BY = 'https://hypersona.org/ns#modifiedBy'
+export const MODIFIED_WITH = 'https://hypersona.org/ns#modifiedWith'
 const QUERY_TYPE = 'application/lws-query+json'
 
 /** The LWS profile (LWS core, "LWS Media Type"), the `profile` parameter of the container and notification media type. */
@@ -393,6 +398,17 @@ export class Lws {
   }
 
   /**
+   * Who created the resource and who changed it last, from the server-managed links of a `HEAD`. `person` is the
+   * identifier of the persona the write was made in; `app` is the client id of the app or agent that wrote, absent
+   * when the person wrote with no app. The storage's owner also gets the grant that app's token used. A resource the
+   * server knows no writer for (written by the server itself, or before it kept writers) has neither.
+   */
+  async authors(iri: string): Promise<Authors> {
+    const response = await this.request(iri, { method: 'HEAD' })
+    return authorsOf(response.headers)
+  }
+
+  /**
    * Creates a container in `parent`. With `idempotencyKey`, sending the same create again (after a lost answer) gives
    * the container the first one made, not a second one.
    */
@@ -654,13 +670,54 @@ function text(value: unknown): string | undefined {
   return typeof value === 'string' && value.length > 0 ? value : undefined
 }
 
+/** One write's author: the person, and the app or agent it went through. */
+export interface Writer {
+  /** The identifier of the persona the write was made in, `{base}/cid/{personaId}`. */
+  person: string
+  /** The client id of the app or agent, absent when the person wrote with no app. */
+  app?: string
+  /** The grant the app's token used. Only the storage's owner is told. */
+  grant?: string
+}
+
+/** Who created a resource and who changed it last. Each is absent when the server names no writer for it. */
+export interface Authors {
+  created?: Writer
+  modified?: Writer
+}
+
+/** Reads the `createdBy`/`createdWith` and `modifiedBy`/`modifiedWith` links of a response. */
+export function authorsOf(headers: Headers): Authors {
+  const created = writer(headers, CREATED_BY, CREATED_WITH)
+  const modified = writer(headers, MODIFIED_BY, MODIFIED_WITH)
+  return { ...(created ? { created } : {}), ...(modified ? { modified } : {}) }
+}
+
+function writer(headers: Headers, by: string, through: string): Writer | undefined {
+  const person = links(headers, by)[0]
+  if (!person) {
+    return undefined
+  }
+  const header = headers.get('Link') ?? ''
+  const app = linkValues(header).find(([, params]) => relsOf(params).includes(through))
+  if (!app) {
+    return { person }
+  }
+  const grant = /;\s*grant="?([^";]+)"?/i.exec(app[1])?.[1]
+  return { person, app: app[0], ...(grant ? { grant } : {}) }
+}
+
+function relsOf(params: string): string[] {
+  return /;\s*rel="?([^";]+)"?/i.exec(params)?.[1]?.split(/\s+/) ?? []
+}
+
 export function links(headers: Headers, rel: string): string[] {
   const header = headers.get('Link')
   if (!header) {
     return []
   }
   return linkValues(header)
-    .filter(([, params]) => /;\s*rel="?([^";]+)"?/i.exec(params)?.[1]?.split(/\s+/).includes(rel))
+    .filter(([, params]) => relsOf(params).includes(rel))
     .map(([target]) => target)
 }
 
