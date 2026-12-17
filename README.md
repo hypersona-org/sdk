@@ -78,7 +78,7 @@ todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', 
 
 ## Act while the person is away (a service)
 
-A service, such as a server that syncs a calendar each night, signs in with its own key instead of a person's session. Publish a controlled identifier document at an `https` address, list your public key under `authentication`, and use that address as your client id. Once the person has let your app work while they are away, `ServiceSession` signs a short token with your private key, exchanges it for a 5-minute token to that person's storage, and renews it when needed:
+A service, such as a server that syncs a calendar each night, signs in with its own key instead of a person's session. Publish a controlled identifier document at an `https` address, list your public key under `authentication`, and use that address as your client id. Ask for it when the person connects, in the browser part of your app: pass `whileAway: true` next to `access` to `OAuthSession`. The consent screen then shows a "Works while you're away" switch, and the person can turn it off later on your app's page in Hypersona. Once the person has let your app work while they are away, `ServiceSession` signs a short token with your private key, exchanges it for a 5-minute token to that person's storage, and renews it when needed:
 
 ```js
 import { ServiceSession, createClient } from '@hypersona-org/sdk'

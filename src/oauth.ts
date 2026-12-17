@@ -505,6 +505,14 @@ export interface SessionOptions {
    */
   access?: AccessRequest | AccessRequest[]
   /**
+   * True asks, next to `access`, whether the app may use what it is given on its own, while the person is away: a
+   * server that runs with a `ServiceSession`. Each entry of `access` is then sent a second time with the app itself as
+   * its `assignee`, and the consent screen shows a "Works while you're away" switch the person can leave on or turn
+   * off. Only for an app whose client id is a controlled identifier document that lists a key under `authentication`:
+   * the server refuses the request of any other app. Needs `access`.
+   */
+  whileAway?: boolean
+  /**
    * Where the session keeps itself between page loads, for example `sessionStorage`. A browser app
    * that sends the person to the authorization endpoint in the same tab needs one: the page that
    * comes back is a new page, and `complete` there reads what `start` kept. The kept record holds
@@ -677,9 +685,12 @@ export class OAuthSession extends EventTarget implements TokenSource {
       },
       material,
     )
+    if (options.whileAway === true && options.access === undefined) {
+      throw new TypeError('whileAway needs access: say what the app asks for')
+    }
     const href = options.access === undefined
       ? request.href
-      : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs)
+      : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs, options.whileAway === true ? options.clientId : undefined)
     this.pending = { material, nonce }
     this.keep()
     return { ...request, href }
@@ -1060,7 +1071,7 @@ const PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
  * Pushes the request (RFC 9126) with what the app asks for, and returns the address to send the
  * person to: the authorization endpoint with the client id and the `request_uri` only.
  */
-async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number): Promise<string> {
+async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number, assignee?: string): Promise<string> {
   const endpoint = issuer.pushedAuthorizationRequestEndpoint
   if (endpoint === undefined) {
     throw discoveryFailed('The issuer names no pushed authorization request endpoint')
@@ -1077,12 +1088,15 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
   if (new Set(asked.map(item => item.purpose).filter(p => p !== undefined)).size > 1) {
     throw new TypeError('access gives more than one purpose: give the purpose on one entry, or the same purpose on each')
   }
-  body.set('authorization_details', JSON.stringify(asked.map(item => ({
+  const details = asked.map(item => ({
     type: PERSONA_DATA,
     datatypes: item.datatypes,
     actions: item.actions,
     ...(item.purpose === undefined ? {} : { purpose: item.purpose }),
-  }))))
+  }))
+  // The same entries again for the app itself: the server takes one answer for all of it, so they ask the same.
+  const forItself = assignee === undefined ? [] : details.map(item => ({ ...item, assignee }))
+  body.set('authorization_details', JSON.stringify([...details, ...forItself]))
   let response: Response
   try {
     response = await doFetch(endpoint, {
