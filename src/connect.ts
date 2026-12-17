@@ -22,6 +22,8 @@ export type ConnectVariant = 'brand' | 'surface'
 /** What the button needs to start a connection. `OAuthSession` is one. */
 export interface ConnectStarter {
   start(options?: { persona?: 'ask' }): Promise<{ href: string }>
+  /** The Hypersona server it connects to. When set, a failed Connect links to where the app is registered there. */
+  readonly server?: string
 }
 
 export interface ConnectOptions {
@@ -35,11 +37,66 @@ export interface ConnectOptions {
 
 /** Fired on press, before anything starts. Cancel it (`preventDefault`) to stop the button from starting the session. */
 export const CONNECT_EVENT = 'hypersona-connect'
-/** Fired when `session.start()` fails. `detail.error` is the error; the button is usable again. */
+/**
+ * Fired when `session.start()` fails. `detail.error` is the error and `detail.problem` says it in words; the button is
+ * usable again. The `<hypersona-connect>` element shows `detail.problem` under the button unless this event is cancelled.
+ */
 export const CONNECT_ERROR_EVENT = 'hypersona-connect-error'
 
 export interface ConnectErrorDetail {
   error: unknown
+  /** The same failure in words for the person building the app: what failed, this page's address, where to register it. */
+  problem: ConnectProblem
+}
+
+/**
+ * Why Connect failed, in one line for whoever runs the app. `page` is the address of the page that pressed Connect, and
+ * `register` the developer area on the Hypersona server where its redirect URIs are kept, when the server is known.
+ */
+export interface ConnectProblem {
+  /** One plain sentence: what failed, naming `page`. */
+  text: string
+  page: string
+  register?: string
+}
+
+/** The SDK's error codes for a server the page could not reach or read. */
+const UNREACHED = new Set(['discovery_failed', 'server_error'])
+/** Answers that mean the server does not know this app, or not at this address. */
+const UNKNOWN_APP = new Set(['invalid_client', 'unauthorized_client', 'invalid_redirect_uri', 'invalid_request'])
+
+/**
+ * Words for a failed Connect. A browser hides why a cross-origin request failed, so a server that did not answer this
+ * page is read as the usual cause in development: the page's address is not a redirect URI of the app yet, and the
+ * server sends no CORS header to it.
+ */
+export function connectProblem(error: unknown, where: { page?: string, server?: string } = {}): ConnectProblem {
+  const page = where.page ?? (typeof location === 'undefined' ? '' : location.origin)
+  const register = registerAddress(where.server)
+  const code = typeof error === 'object' && error !== null && typeof (error as { code?: unknown }).code === 'string'
+    ? (error as { code: string }).code
+    : undefined
+  const at = page === '' ? 'this page' : page
+  let text: string
+  if (code !== undefined && UNREACHED.has(code)) {
+    text = `Hypersona did not answer ${at}. Is ${at} one of this app's redirect URIs? Register it, then try again.`
+  } else if (code !== undefined && UNKNOWN_APP.has(code)) {
+    text = `Hypersona does not know this app at ${at} (${code}). Check its client ID and redirect URIs.`
+  } else {
+    text = `Connect could not start at ${at}${error instanceof Error && error.message !== '' ? `: ${error.message}` : '.'}`
+  }
+  return register === undefined ? { text, page } : { text, page, register }
+}
+
+/** The developer area of a Hypersona server, where an app's redirect URIs are registered. Only http(s) addresses. */
+function registerAddress(server: string | undefined): string | undefined {
+  if (server === undefined) return undefined
+  try {
+    const url = new URL(server)
+    return url.protocol === 'https:' || url.protocol === 'http:' ? `${url.origin}/admin/developer` : undefined
+  } catch {
+    return undefined
+  }
 }
 
 /** The inline glyph for a variant: one SVG, 26 by 20, without a title (the label names the button). */
@@ -75,7 +132,7 @@ function setBusy(button: HTMLButtonElement, busy: boolean, stillDisabled: boolea
   else button.removeAttribute('aria-busy')
 }
 
-async function press(target: EventTarget, button: HTMLButtonElement, options: ConnectOptions, onBusy?: (busy: boolean) => void): Promise<void> {
+async function press(target: EventTarget, button: HTMLButtonElement, options: ConnectOptions, onBusy?: (busy: boolean) => void, onProblem?: (problem: ConnectProblem | undefined) => void): Promise<void> {
   if (button.disabled || button.getAttribute('aria-busy') === 'true') return
   const proceed = target.dispatchEvent(new CustomEvent(CONNECT_EVENT, { bubbles: true, composed: true, cancelable: true }))
   const session = options.session
@@ -85,6 +142,7 @@ async function press(target: EventTarget, button: HTMLButtonElement, options: Co
     else setBusy(button, value, false)
   }
   busy(true)
+  if (onProblem !== undefined) onProblem(undefined)
   try {
     const { href } = await (options.persona === 'ask' ? session.start({ persona: 'ask' }) : session.start())
     const navigate = options.navigate ?? ((address: string) => window.location.assign(address))
@@ -93,7 +151,9 @@ async function press(target: EventTarget, button: HTMLButtonElement, options: Co
   }
   catch (error) {
     busy(false)
-    target.dispatchEvent(new CustomEvent<ConnectErrorDetail>(CONNECT_ERROR_EVENT, { bubbles: true, composed: true, detail: { error } }))
+    const problem = connectProblem(error, { server: session.server })
+    const shown = target.dispatchEvent(new CustomEvent<ConnectErrorDetail>(CONNECT_ERROR_EVENT, { bubbles: true, composed: true, cancelable: true, detail: { error, problem } }))
+    if (shown && onProblem !== undefined) onProblem(problem)
   }
 }
 
@@ -101,6 +161,9 @@ const ELEMENT_CSS = `:host { display: inline-block; }
 :host([hidden]) { display: none; }
 :host([full-width]) { display: block; }
 :host([full-width]) .hs-connect { width: 100%; }
+.hs-problem { max-width: 360px; margin: 8px 0 0; font-family: 'IBM Plex Sans', sans-serif; font-size: 14px; line-height: 1.5; color: #b42318; }
+.hs-problem[hidden] { display: none; }
+.hs-problem a { color: inherit; font-weight: 600; }
 ${CONNECT_BUTTON_CSS}`
 
 /** The `<hypersona-connect>` element. `document.querySelector('hypersona-connect')` has this type once this module is imported. */
@@ -132,6 +195,7 @@ function makeElementClass(): ConnectElementClass {
     navigate?: (href: string) => void
     readonly #button: HTMLButtonElement
     readonly #glyph: HTMLSpanElement
+    readonly #problem: HTMLParagraphElement
 
     constructor() {
       super()
@@ -146,11 +210,16 @@ function makeElementClass(): ConnectElementClass {
       this.#glyph.setAttribute('aria-hidden', 'true')
       this.#glyph.style.display = 'inline-flex'
       this.#button.append(this.#glyph, document.createTextNode(CONNECT_LABEL))
+      this.#problem = document.createElement('p')
+      this.#problem.className = 'hs-problem'
+      this.#problem.setAttribute('part', 'problem')
+      this.#problem.setAttribute('role', 'alert')
+      this.#problem.hidden = true
       this.#button.addEventListener('click', (event) => {
         event.stopPropagation()
-        void press(this, this.#button, this, (busy) => { this.loading = busy })
+        void press(this, this.#button, this, (busy) => { this.loading = busy }, problem => this.#show(problem))
       })
-      root.append(style, this.#button)
+      root.append(style, this.#button, this.#problem)
       this.#render()
     }
 
@@ -192,6 +261,22 @@ function makeElementClass(): ConnectElementClass {
 
     attributeChangedCallback(): void {
       this.#render()
+    }
+
+    /** The line under the button after a failed start; text only, never markup from the error. */
+    #show(problem: ConnectProblem | undefined): void {
+      this.#problem.replaceChildren()
+      this.#problem.hidden = problem === undefined
+      if (problem === undefined) return
+      this.#problem.append(document.createTextNode(problem.text))
+      if (problem.register !== undefined) {
+        const link = document.createElement('a')
+        link.href = problem.register
+        link.target = '_blank'
+        link.rel = 'noopener noreferrer'
+        link.textContent = 'Open your apps'
+        this.#problem.append(document.createTextNode(' '), link)
+      }
     }
 
     #render(): void {
