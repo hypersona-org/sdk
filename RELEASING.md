@@ -21,6 +21,8 @@ Versions up to 0.8.0 were released from `packages/sdk` in thundr-be/hypersona-ap
 
 ## Every version
 
+The prepublish check also reads the newest `todo` 1.x from ShapeHub (`https://shapehub.org/hypersona/todo@1` redirects to it) and stops the publish when the agent skill's worked example (`skills/hypersona/SKILL.md`, step 1) names an older version anywhere, or when ShapeHub cannot be read ([`scripts/skill-example.mjs`](scripts/skill-example.mjs)). The example is prose: when a new to-do version ships, update the version range, the pick and what the new version adds by hand, in a `docs` pull request before the release.
+
 1. Merge changes with Conventional Commits. Before 1.0.0, a `feat` raises the minor version, a `fix` the patch, and a breaking change (`!`) the minor too.
 2. release-please keeps the pull request "chore(main): release X.Y.Z" up to date: `version` in `package.json` and `package-lock.json`, the version of `packages/hypersona` and its dependency on the SDK, and a new section in `CHANGELOG.md`. Read the changelog and edit it on the branch if a line needs plain words.
 3. Merging it is your decision. Watch Actions, Release: the publish job waits for your approval of the `npm` environment, then stages the version.
