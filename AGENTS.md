@@ -11,7 +11,7 @@ Guidance for coding agents (Claude Code reads it through `CLAUDE.md`) and for pe
 | [hypersona-app](https://github.com/thundr-be/hypersona-app) (private) | The server, one Quarkus process with LWS, MCP, ShapeHub and the OAuth authorization server, plus the admin app and the website. Holds the product docs, owner decisions and roadmap under `docs/engineering/`. |
 | sdk (this one) | The TypeScript SDK, released with release-please. Moved here from hypersona-app `packages/sdk` with its history in December 2026; PR numbers in older commit messages point at `thundr-be/hypersona-app`. |
 | [developer-docs](https://github.com/hypersona-org/developer-docs) | developer.hypersona.org. It builds the API reference, the skills endpoint and the shape feature table from the pinned version of this package. |
-| [sdk.rdf](https://github.com/thundr-be/sdk.rdf) | Java RDF SDK used by the server. |
+| [sdk.rdf](https://github.com/hypersona-org/sdk.rdf) | Java RDF SDK used by the server. |
 | [hypersona-design-system](https://github.com/thundr-be/hypersona-design-system) | Vue 3 components, `@thundr-be/hypersona-ui`. |
 
 The demo apps (Folio, Chronicle, Recall, Pulse, the to-do and cookbook demos) and the coding-agent plugin live in other hypersona-org repositories and install this package from npm.
