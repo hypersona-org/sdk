@@ -467,6 +467,22 @@ describe('asking for kinds of data at Connect (fake OP)', () => {
     expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
   })
 
+  it('asks the same again for the app itself with whileAway, and needs access for it', async () => {
+    const op = new FakeOp({ par: true })
+    const s = new OAuthSession({
+      issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, whileAway: true,
+      access: { datatypes: [TODO], actions: ['read'], purpose: 'Plan your week' },
+    })
+    await s.start()
+    const form = new URLSearchParams(op.requests.find(r => r.url === `${BASE}/par`)?.body)
+    const entry = { type: 'https://hypersona.app/ns/rar#persona-data', datatypes: [TODO], actions: ['read'], purpose: 'Plan your week' }
+    expect(JSON.parse(form.get('authorization_details') ?? '')).toEqual([entry, { ...entry, assignee: CLIENT_ID }])
+    expect(form.get('scope')).toBe('openid')
+
+    const bare = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, whileAway: true })
+    await expect(bare.start()).rejects.toThrow(TypeError)
+  })
+
   it('sends one authorization detail per entry, so each kind keeps its own actions', async () => {
     const op = new FakeOp({ par: true })
     const ENTRY = 'https://hypersona.org/shapehub/journal/1.0.0#Entry'
