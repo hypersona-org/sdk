@@ -37,6 +37,12 @@ export interface ServerViolation {
  */
 export type DenialCode = 'consent_required' | 'insufficient_scope' | 'invalid_token' | 'invalid_client' | 'login_required' | 'invalid_target'
 
+/**
+ * The `code` of a problem: a {@link DenialCode}, or another code the server documents, such as `quota_exceeded` on a
+ * 507 or `persona_limit` on a 409. Compare it as a string; codes can be added.
+ */
+export type ProblemCode = DenialCode | (string & Record<never, never>)
+
 const DENIAL_CODES: ReadonlySet<string> = new Set<DenialCode>(['consent_required', 'insufficient_scope', 'invalid_token', 'invalid_client', 'login_required', 'invalid_target'])
 
 export interface Problem {
@@ -44,8 +50,14 @@ export interface Problem {
   title?: string
   /** For a denial, the server's sentence for the person. Show it as it is. */
   detail?: string
-  /** The denial code, from the problem body or the `WWW-Authenticate` challenge. */
-  code?: DenialCode
+  /** The code, from the problem body, or a denial code from the `WWW-Authenticate` challenge. */
+  code?: ProblemCode
+  /** The problem type, an address that documents the problem (RFC 9457). */
+  type?: string
+  /** The address of this occurrence of the problem, when the server gave one. */
+  instance?: string
+  /** Seconds to wait before trying again, from `Retry-After` (a 429 or 503 sets it). */
+  retryAfter?: number
   violations?: ServerViolation[]
 }
 
@@ -63,10 +75,11 @@ export class LwsError extends Error {
   }
 
   /**
-   * The denial code, when the server named one. A cross-origin page cannot read `WWW-Authenticate`, so there a 404
-   * with a code reads as a plain 404: treat it as "not there, or not yours to see".
+   * The code, when the server named one: a denial code, or another documented code such as `quota_exceeded`. A
+   * cross-origin page cannot read `WWW-Authenticate`, so there a 404 with a code reads as a plain 404: treat it as
+   * "not there, or not yours to see".
    */
-  get code(): DenialCode | undefined {
+  get code(): ProblemCode | undefined {
     return this.problem.code
   }
 }
@@ -567,18 +580,36 @@ function searchInit(query: string): RequestInit & { headers: Record<string, stri
 }
 
 async function problem(response: Response): Promise<Problem> {
-  const fallback: Problem = { status: response.status, title: response.statusText, ...challenged(response.headers.get('WWW-Authenticate')) }
+  const wait = retryAfter(response.headers.get('Retry-After'))
+  const fallback: Problem = { status: response.status, title: response.statusText, ...challenged(response.headers.get('WWW-Authenticate')),
+    ...(wait === undefined ? {} : { retryAfter: wait }) }
   if (!(response.headers.get('Content-Type') ?? '').includes('json')) {
     return fallback
   }
   try {
-    const { code: named, ...body } = await response.json() as Omit<Partial<Problem>, 'code'> & { code?: unknown }
-    const code = denialCode(named) ?? fallback.code
-    return { ...fallback, ...body, status: response.status, ...(code === undefined ? {} : { code }) }
+    const { code: named, type, instance, retryAfter: _ignored, ...body } = await response.json() as Record<string, unknown>
+    const code = typeof named === 'string' && named !== '' ? named : fallback.code
+    return {
+      ...fallback,
+      ...body as Partial<Problem>,
+      status: response.status,
+      ...(code === undefined ? {} : { code }),
+      ...(typeof type === 'string' ? { type } : {}),
+      ...(typeof instance === 'string' ? { instance } : {}),
+    }
   }
   catch {
     return fallback
   }
+}
+
+/** `Retry-After` as seconds from now: a number of seconds, or an HTTP date (RFC 9110 section 10.2.3). */
+function retryAfter(header: string | null): number | undefined {
+  if (header === null) return undefined
+  const value = header.trim()
+  if (/^\d+$/u.test(value)) return Number(value)
+  const at = Date.parse(value)
+  return Number.isNaN(at) ? undefined : Math.max(0, Math.ceil((at - Date.now()) / 1000))
 }
 
 function denialCode(value: unknown): DenialCode | undefined {

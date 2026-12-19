@@ -109,7 +109,7 @@ The package ships two agent skills. `skills/hypersona/` teaches a coding agent s
 ## What the server decides
 
 - **The server checks every write.** A generated type describes the JSON, and a binding grants nothing. Hypersona checks each write against the shape and the person's grant, and may answer `422` or `403`.
-- **Refusals are typed.** A refused request throws an `LwsError` with the server's `status`, its denial `code`, and a message you can show the person. A read the grant does not cover is a plain `404`.
+- **Refusals are typed.** A refused request throws an `LwsError` with the server's `status`, its `code` (a denial code, or another documented one such as `quota_exceeded`), the problem's `type` and `retryAfter`, and a message you can show the person. A read the grant does not cover is a plain `404`.
 - **Tokens stay with Hypersona.** The SDK sends the token only to the Hypersona service, never with the browser's cookies, and no error message contains a token or a code.
 
 ## Documentation

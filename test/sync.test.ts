@@ -806,6 +806,23 @@ describe('offline-first sync (fixture server)', () => {
     expect(stored()).toHaveLength(0)
   })
 
+  it('fails a write the full storage refuses with 507 instead of retrying it without end (THU-842)', async () => {
+    const synced = sync()
+    await synced.ready
+    fake.refuse = request => request.method === 'GET' ? undefined : { status: 507, code: 'quota_exceeded', detail: 'This storage is full.' }
+
+    const row = synced.insert(milk)
+    await synced.flush()
+    await until(() => synced.status(row.key) === 'failed', 'failed')
+    expect(synced.failure(row.key)).toMatchObject({ kind: 'insert', status: 507, code: 'quota_exceeded', detail: 'This storage is full.' })
+    expect(synced.pending()).toBe(0)
+
+    fake.refuse = undefined
+    synced.retry(row.key)
+    await synced.flush()
+    await until(() => synced.status(row.key) === 'synced', 'synced')
+  })
+
   it('marks a refused write as failed, undoes it on screen, and retry sends it again', async () => {
     const synced = sync()
     await synced.ready
