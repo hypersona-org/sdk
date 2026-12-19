@@ -211,7 +211,7 @@ export interface Synced<T> {
   dismiss(key: string): void
   /** Called whenever a status, conflict or failure changes. Returns a function that stops it. */
   onStatus(listener: () => void): () => void
-  /** Writes not yet stored. */
+  /** Writes not yet stored, each counted once: the one being sent counts too. */
   pending(): number
   /** Reads what changed on the server now. */
   refresh(): Promise<void>
@@ -1476,7 +1476,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       listeners.add(listener)
       return () => listeners.delete(listener)
     },
-    pending: () => executor.getPendingCount() + executor.getRunningCount(),
+    // The scheduler keeps the write it is sending in its pending list, so the running one is already counted (THU-845).
+    pending: () => executor.getPendingCount(),
     refresh,
     retryNow() {
       executor.getOnlineDetector().notifyOnline()

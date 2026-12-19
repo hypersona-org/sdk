@@ -1156,6 +1156,22 @@ describe('offline-first sync (fixture server)', () => {
     expect(again?.[0]).not.toBe(home)
   })
 
+  it('counts one waiting write once, also while it is being sent', async () => {
+    const synced = sync()
+    await synced.ready
+    expect(synced.pending()).toBe(0)
+    let sending = false
+    fake.stall = request => {
+      const write = request.method !== 'GET' && request.method !== 'HEAD'
+      if (write) sending = true
+      return write
+    }
+    synced.insert({ ...milk, name: 'Call the vet' })
+    await until(() => sending, 'the write on its way')
+    expect(synced.pending()).toBe(1)
+    fake.stall = undefined
+  })
+
   it('removes the device copy, a pending write and the remembered address on disconnect, and only its own', async () => {
     const kept = new Map<string, string>()
     const remember = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) }
