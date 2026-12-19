@@ -529,7 +529,7 @@ describe('a session with a store (fake OP)', () => {
     expect((await failure(stored(op, store).complete(callback))).code).toBe('no_pending_authorization')
   })
 
-  it('keeps only the remembered persona once the token expired, and nothing after a disconnect', async () => {
+  it('keeps only the remembered persona and its storage address once the token expired, and nothing after a disconnect', async () => {
     const op = new FakeOp()
     const store = memory()
     let time = 1_000
@@ -539,7 +539,8 @@ describe('a session with a store (fake OP)', () => {
     time += 3_600_001
     expect(s.token()).toBeUndefined()
     const [record] = [...store.items.values()]
-    expect(Object.keys(JSON.parse(record!) as object).filter(key => key !== 'issuer')).toEqual(['persona'])
+    // The token and the connection are gone; the remembered persona and its storage address stay for the next start.
+    expect(Object.keys(JSON.parse(record!) as object).filter(key => key !== 'issuer')).toEqual(['persona', 'storage'])
     expect(stored(op, store).connection()).toBeUndefined()
 
     const shared = memory()
@@ -738,9 +739,57 @@ describe('choosing a persona (fake OP)', () => {
     const s = watch(blind(work, { store }))
     await s.complete(work.authorize((await s.start({ persona: 'ask' })).href))
     const connection = { subject: WORK, storage: `${BASE}/p/0b6f2c1e-5a3d-4f7e-9c21-8d4e6a1b2c3f/storage`, name: 'Work' }
-    expect(changes).toEqual([{ previous: SUBJECT, connection }])
+    expect(changes).toEqual([{ previous: SUBJECT, previousStorage: STORAGE, connection }])
     expect(s.connection()).toEqual(connection)
     expect(params(await s.start()).get('login_hint')).toBe(WORK)
+  })
+})
+
+describe('one identifier, several storages (fake OP)', () => {
+  const data = 'https://hypersona.app/ns/rar#persona-data'
+  const other = `${BASE}/p/0b6f2c1e-5a3d-4f7e-9c21-8d4e6a1b2c3f/`
+  const memory = () => {
+    const items = new Map<string, string>()
+    return { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+  }
+  const session = (op: FakeOp, store: ReturnType<typeof memory>, changes: PersonaChangedDetail[]) => {
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store })
+    s.addEventListener(PERSONA_CHANGED_EVENT, event => changes.push((event as CustomEvent<PersonaChangedDetail>).detail))
+    return s
+  }
+  const connectTo = async (op: FakeOp, s: OAuthSession) => s.complete(op.authorize((await s.start()).href))
+
+  it('fires persona-changed when the subject stays and the storage changes', async () => {
+    const store = memory()
+    const changes: PersonaChangedDetail[] = []
+    const first = new FakeOp({ details: [{ type: data, locations: [`${BASE}/p/${PERSONA}/`] }] })
+    await connectTo(first, session(first, store, changes))
+    await connectTo(first, session(first, store, changes))
+    expect(changes).toEqual([])
+
+    const second = new FakeOp({ details: [{ type: data, locations: [other] }] })
+    const s = session(second, store, changes)
+    await connectTo(second, s)
+    const connection = { subject: SUBJECT, storage: `${other}storage` }
+    expect(changes).toEqual([{ previous: SUBJECT, previousStorage: STORAGE, connection }])
+    expect(s.connection()).toEqual(connection)
+  })
+
+  it('still knows the storage before after a disconnect that keeps the persona', async () => {
+    const store = memory()
+    const changes: PersonaChangedDetail[] = []
+    const first = new FakeOp({ details: [{ type: data, locations: [`${BASE}/p/${PERSONA}/`] }] })
+    const s = session(first, store, changes)
+    await connectTo(first, s)
+    s.disconnect({ keepPersona: true })
+    const second = new FakeOp({ details: [{ type: data, locations: [other] }] })
+    await connectTo(second, session(second, store, changes))
+    expect(changes.map(change => change.previousStorage)).toEqual([STORAGE])
+
+    const again = session(second, store, changes)
+    again.disconnect()
+    await connectTo(first, session(first, store, changes))
+    expect(changes).toHaveLength(1)
   })
 })
 
