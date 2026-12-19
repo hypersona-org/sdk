@@ -408,6 +408,19 @@ describe('connecting without a resource (fake OP)', () => {
     }
   })
 
+  it('never takes the name of a person for the name of a persona that has none', async () => {
+    const person = `${BASE}/cid/o/5d0c7a52-3f1b-4c8e-9a6d-2b7e4f1c8a90`
+    const unnamed = new FakeOp({ subject: person, idClaims: { name: 'Noor Example' } })
+    const s = blind(unnamed)
+    await connect(unnamed, s)
+    expect(s.connection()?.subject).toBe(person)
+    expect(s.connection()).not.toHaveProperty('name')
+    const named = new FakeOp({ subject: person, idClaims: { name: 'Noor Example', 'https://hypersona.app/ns/claims#persona_name': 'Work' } })
+    const again = blind(named)
+    await connect(named, again)
+    expect(again.connection()).toMatchObject({ subject: person, name: 'Work' })
+  })
+
   it('carries the persona name of the ID token, and leaves out a name that is not short text', async () => {
     const named = new FakeOp({ idClaims: { name: ' Personal ' } })
     const s = blind(named)
