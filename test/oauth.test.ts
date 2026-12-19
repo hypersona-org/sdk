@@ -307,6 +307,58 @@ describe('connecting without a resource (fake OP)', () => {
     expect(s.connection()).toBeUndefined()
   })
 
+  it('takes the storage from the token response and asks for no identifier document', async () => {
+    const data = 'https://hypersona.app/ns/rar#persona-data'
+    const root = `${BASE}/p/${PERSONA}/`
+    const op = new FakeOp({
+      details: [
+        { type: data, locations: [root], datatypes: ['https://shapehub.org/hypersona/todo@1#Todo'], actions: ['read'] },
+        { type: 'https://example.test/other', locations: ['https://elsewhere.test/'] },
+        { type: data, locations: [root], datatypes: [], actions: [] },
+      ],
+      // The identifier document would name another storage: it is not read.
+      cid: { id: SUBJECT, service: [] },
+    })
+    const s = blind(op)
+    await connect(op, s)
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+    expect(op.requests.some(r => r.url === SUBJECT)).toBe(false)
+  })
+
+  it('asks the identifier document when the token response names no persona data', async () => {
+    for (const details of [[], 'nonsense', [{ type: 'https://example.test/other', locations: ['https://elsewhere.test/'] }], [null]]) {
+      const op = new FakeOp({ details })
+      const s = blind(op)
+      await connect(op, s)
+      expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+      expect(op.requests.some(r => r.url === SUBJECT)).toBe(true)
+    }
+  })
+
+  it('holds no token when the token response names no single storage on the issuer', async () => {
+    const data = 'https://hypersona.app/ns/rar#persona-data'
+    const root = `${BASE}/p/${PERSONA}/`
+    for (const details of [
+      [{ type: data }],
+      [{ type: data, locations: [] }],
+      [{ type: data, locations: [root, `${BASE}/p/another/`] }],
+      [{ type: data, locations: [root] }, { type: data, locations: [`${BASE}/p/another/`] }],
+      [{ type: data, locations: [7] }],
+      [{ type: data, locations: [`${BASE}/p/${PERSONA}`] }],
+      [{ type: data, locations: ['https://elsewhere.test/p/1/'] }],
+      [{ type: data, locations: ['http://storage.example/p/1/'] }],
+      [{ type: data, locations: ['not an address/'] }],
+      [{ type: data, locations: [`${BASE}/p/${PERSONA}/?to=elsewhere/`] }],
+      [{ type: data, locations: [`${BASE}/p/${PERSONA}/#part/`] }],
+    ]) {
+      const op = new FakeOp({ details })
+      const s = blind(op)
+      expect((await failure(connect(op, s))).code).toBe('invalid_token_response')
+      expect(s.token()).toBeUndefined()
+      expect(s.connection()).toBeUndefined()
+    }
+  })
+
   it('holds no token when the storage cannot be found', async () => {
     for (const options of [
       { subject: 'https://elsewhere.test/cid/1' },

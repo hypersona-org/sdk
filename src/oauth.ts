@@ -131,6 +131,11 @@ export interface Token {
   /** `name` of the ID token, the persona's name, when the server gave one. Text to show, not an identifier. */
   name?: string
   /**
+   * The storage the token is for, when the token response names it in `authorization_details` (RFC 9396): the
+   * `storage` address under the one location its `persona-data` objects give. Absent when the response has none.
+   */
+  storage?: string
+  /**
    * The refresh token the server gave with the access token. The session trades it for the next access token when
    * this one expires; each refresh token works once.
    */
@@ -141,7 +146,10 @@ export interface Token {
 export interface Connection {
   /** The persona's identifier, the ID token's `sub`. */
   subject: string
-  /** The persona's storage, from the `lws#Storage` service of the identifier document. */
+  /**
+   * The persona's storage: from the token response's `authorization_details` when it names one, otherwise from the
+   * `lws#Storage` service of the identifier document.
+   */
   storage: string
   /** The persona's name, from the ID token's `name`, when the server gave one. Text to show, not an identifier. */
   name?: string
@@ -330,11 +338,49 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
     verifyOpenIdNonce(payload.id_token, options.nonce)
     ;({ subject, name } = idTokenPersona(payload.id_token, options.issuer, options.clientId))
   }
+  const storage = options.issuer === undefined ? undefined : grantedStorage(payload.authorization_details, options.issuer)
   return {
     ...tokenFrom(payload, now),
     ...(subject === undefined ? {} : { subject }),
     ...(name === undefined ? {} : { name }),
+    ...(storage === undefined ? {} : { storage }),
   }
+}
+
+/**
+ * The storage a token response says its token is for (RFC 9396 section 7): every `persona-data` object of
+ * `authorization_details` names one location, the persona's storage root, and the storage is `storage` under it.
+ * Undefined when the response has no such object, as with a server that does not send them. Objects that name no
+ * location, more than one, different ones, or one that is not a folder on the issuer's origin are an
+ * `invalid_token_response`, so a token is never pointed at another party or at a guess.
+ */
+function grantedStorage(details: unknown, issuer: string): string | undefined {
+  const granted = (Array.isArray(details) ? details as unknown[] : [])
+    .map(detail => object(detail))
+    .filter(detail => detail.type === PERSONA_DATA)
+  if (granted.length === 0) return undefined
+  const roots = new Set<unknown>()
+  for (const detail of granted) {
+    const locations = Array.isArray(detail.locations) ? detail.locations as unknown[] : []
+    if (locations.length !== 1) {
+      throw new OAuthError('invalid_token_response', 'The token response does not name one storage')
+    }
+    roots.add(locations[0])
+  }
+  const [root] = [...roots]
+  if (roots.size !== 1 || typeof root !== 'string' || !root.endsWith('/')) {
+    throw new OAuthError('invalid_token_response', 'The token response does not name one storage')
+  }
+  let location: URL
+  try {
+    location = requireUrl(root, 'storage')
+  } catch {
+    throw new OAuthError('invalid_token_response', 'The token response names a storage that is not an https address')
+  }
+  if (location.origin !== requireUrl(issuer, 'issuer').origin || location.search !== '' || location.hash !== '') {
+    throw new OAuthError('invalid_token_response', 'The token response names a storage on another origin')
+  }
+  return `${location.href}storage`
 }
 
 /** The access token, its expiry and the refresh token of a token response already checked to carry a Bearer token. */
@@ -715,7 +761,10 @@ export class OAuthSession extends EventTarget implements TokenSource {
     })
     if (options.resource === undefined) {
       // The token is held only once the storage it is for is known.
-      const found = await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
+      // The token response names the storage; a server that does not say is asked through the identifier document.
+      const found = token.storage !== undefined && text(token.subject)
+        ? { subject: token.subject, storage: token.storage }
+        : await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
       this.found = token.name === undefined ? found : { ...found, name: token.name }
     }
     this.current = token
