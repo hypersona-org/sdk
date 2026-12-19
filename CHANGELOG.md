@@ -2,6 +2,13 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.12.1](https://github.com/hypersona-org/sdk/compare/v0.12.0...v0.12.1) (2026-12-19)
+
+
+### Bug Fixes
+
+* **manifest:** generate.folder stays inside the manifest's folder ([#34](https://github.com/hypersona-org/sdk/issues/34)) ([10fdc65](https://github.com/hypersona-org/sdk/commit/10fdc653d635ebb6cefc3211ae8fe9fc454138c3))
+
 ## [0.12.0](https://github.com/hypersona-org/sdk/compare/v0.11.0...v0.12.0) (2026-12-19)
 
 
