@@ -2,6 +2,33 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.12.0](https://github.com/hypersona-org/sdk/compare/v0.11.0...v0.12.0) (2026-12-19)
+
+
+### Features
+
+* **cli:** add the plain hypersona package that runs the SDK command ([#20](https://github.com/hypersona-org/sdk/issues/20)) ([9f6bf2c](https://github.com/hypersona-org/sdk/commit/9f6bf2c1b8b860eb4b257c4a859c5ab121616077))
+* **client:** read who created and last changed a resource ([#25](https://github.com/hypersona-org/sdk/issues/25)) ([f31def5](https://github.com/hypersona-org/sdk/commit/f31def55abe9efc98f63aaea0e0217d75516c5fa))
+* **connect:** say why Connect could not start (THU-952) ([#26](https://github.com/hypersona-org/sdk/issues/26)) ([9a95df6](https://github.com/hypersona-org/sdk/commit/9a95df697453c4d5378233be185eea7cdb73c3ee))
+* **oauth:** read the persona's name from its own ID token claim ([#32](https://github.com/hypersona-org/sdk/issues/32)) ([0d089e5](https://github.com/hypersona-org/sdk/commit/0d089e567ea29fbc1383bcd1985d3fabd73b7c02))
+* **oauth:** take the storage from the token response ([#31](https://github.com/hypersona-org/sdk/issues/31)) ([2de6f57](https://github.com/hypersona-org/sdk/commit/2de6f5751b18296e4504802ede34da3697331ea5))
+
+
+### Bug Fixes
+
+* **client:** read JSON-LD contexts only from allowed origins ([#30](https://github.com/hypersona-org/sdk/issues/30)) ([89a8d55](https://github.com/hypersona-org/sdk/commit/89a8d550154406db628608d0f7ed7fa9097c357a))
+* **sync:** pending() counts a write being sent once ([#33](https://github.com/hypersona-org/sdk/issues/33)) ([9a683c1](https://github.com/hypersona-org/sdk/commit/9a683c1b61c93f423223b14053ac0173a437ea3e))
+
+
+### Documentation
+
+* link sdk.rdf at hypersona-org after its move ([#28](https://github.com/hypersona-org/sdk/issues/28)) ([ab8bb73](https://github.com/hypersona-org/sdk/commit/ab8bb73abb8221ae44d79917a254072a422deb5d))
+
+
+### Package
+
+* stop a publish whose skill worked example names an older todo version ([#29](https://github.com/hypersona-org/sdk/issues/29)) ([a5fe86a](https://github.com/hypersona-org/sdk/commit/a5fe86ab39c6920bcccb340c81afac577291f938))
+
 ## [0.11.0](https://github.com/hypersona-org/sdk/compare/v0.10.1...v0.11.0) (2026-12-14)
 
 
