@@ -41,6 +41,8 @@ export interface FakeOpOptions {
   subject?: string
   /** Replace the identifier document served at the subject. */
   cid?: unknown
+  /** The `authorization_details` of the token response, as the real server sends them. None when left out. */
+  details?: unknown
   /** Name a pushed authorization request endpoint in the metadata, or this value in its place. */
   par?: true | unknown
   /** Make the pushed authorization request endpoint answer with this body and status. */
@@ -168,6 +170,7 @@ export class FakeOp {
       token_type: 'Bearer',
       expires_in: this.options.expiresIn ?? 3600,
       ...(issued.nonce === '' ? {} : { id_token: `fixture.${claims}.unsigned` }),
+      ...(this.options.details === undefined ? {} : { authorization_details: this.options.details }),
       ...this.nextRefresh(),
     })
   }

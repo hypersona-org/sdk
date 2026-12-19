@@ -307,6 +307,58 @@ describe('connecting without a resource (fake OP)', () => {
     expect(s.connection()).toBeUndefined()
   })
 
+  it('takes the storage from the token response and asks for no identifier document', async () => {
+    const data = 'https://hypersona.app/ns/rar#persona-data'
+    const root = `${BASE}/p/${PERSONA}/`
+    const op = new FakeOp({
+      details: [
+        { type: data, locations: [root], datatypes: ['https://shapehub.org/hypersona/todo@1#Todo'], actions: ['read'] },
+        { type: 'https://example.test/other', locations: ['https://elsewhere.test/'] },
+        { type: data, locations: [root], datatypes: [], actions: [] },
+      ],
+      // The identifier document would name another storage: it is not read.
+      cid: { id: SUBJECT, service: [] },
+    })
+    const s = blind(op)
+    await connect(op, s)
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+    expect(op.requests.some(r => r.url === SUBJECT)).toBe(false)
+  })
+
+  it('asks the identifier document when the token response names no persona data', async () => {
+    for (const details of [[], 'nonsense', [{ type: 'https://example.test/other', locations: ['https://elsewhere.test/'] }], [null]]) {
+      const op = new FakeOp({ details })
+      const s = blind(op)
+      await connect(op, s)
+      expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+      expect(op.requests.some(r => r.url === SUBJECT)).toBe(true)
+    }
+  })
+
+  it('holds no token when the token response names no single storage on the issuer', async () => {
+    const data = 'https://hypersona.app/ns/rar#persona-data'
+    const root = `${BASE}/p/${PERSONA}/`
+    for (const details of [
+      [{ type: data }],
+      [{ type: data, locations: [] }],
+      [{ type: data, locations: [root, `${BASE}/p/another/`] }],
+      [{ type: data, locations: [root] }, { type: data, locations: [`${BASE}/p/another/`] }],
+      [{ type: data, locations: [7] }],
+      [{ type: data, locations: [`${BASE}/p/${PERSONA}`] }],
+      [{ type: data, locations: ['https://elsewhere.test/p/1/'] }],
+      [{ type: data, locations: ['http://storage.example/p/1/'] }],
+      [{ type: data, locations: ['not an address/'] }],
+      [{ type: data, locations: [`${BASE}/p/${PERSONA}/?to=elsewhere/`] }],
+      [{ type: data, locations: [`${BASE}/p/${PERSONA}/#part/`] }],
+    ]) {
+      const op = new FakeOp({ details })
+      const s = blind(op)
+      expect((await failure(connect(op, s))).code).toBe('invalid_token_response')
+      expect(s.token()).toBeUndefined()
+      expect(s.connection()).toBeUndefined()
+    }
+  })
+
   it('holds no token when the storage cannot be found', async () => {
     for (const options of [
       { subject: 'https://elsewhere.test/cid/1' },
@@ -477,7 +529,7 @@ describe('a session with a store (fake OP)', () => {
     expect((await failure(stored(op, store).complete(callback))).code).toBe('no_pending_authorization')
   })
 
-  it('keeps only the remembered persona once the token expired, and nothing after a disconnect', async () => {
+  it('keeps only the remembered persona and its storage address once the token expired, and nothing after a disconnect', async () => {
     const op = new FakeOp()
     const store = memory()
     let time = 1_000
@@ -487,7 +539,8 @@ describe('a session with a store (fake OP)', () => {
     time += 3_600_001
     expect(s.token()).toBeUndefined()
     const [record] = [...store.items.values()]
-    expect(Object.keys(JSON.parse(record!) as object).filter(key => key !== 'issuer')).toEqual(['persona'])
+    // The token and the connection are gone; the remembered persona and its storage address stay for the next start.
+    expect(Object.keys(JSON.parse(record!) as object).filter(key => key !== 'issuer')).toEqual(['persona', 'storage'])
     expect(stored(op, store).connection()).toBeUndefined()
 
     const shared = memory()
@@ -686,9 +739,57 @@ describe('choosing a persona (fake OP)', () => {
     const s = watch(blind(work, { store }))
     await s.complete(work.authorize((await s.start({ persona: 'ask' })).href))
     const connection = { subject: WORK, storage: `${BASE}/p/0b6f2c1e-5a3d-4f7e-9c21-8d4e6a1b2c3f/storage`, name: 'Work' }
-    expect(changes).toEqual([{ previous: SUBJECT, connection }])
+    expect(changes).toEqual([{ previous: SUBJECT, previousStorage: STORAGE, connection }])
     expect(s.connection()).toEqual(connection)
     expect(params(await s.start()).get('login_hint')).toBe(WORK)
+  })
+})
+
+describe('one identifier, several storages (fake OP)', () => {
+  const data = 'https://hypersona.app/ns/rar#persona-data'
+  const other = `${BASE}/p/0b6f2c1e-5a3d-4f7e-9c21-8d4e6a1b2c3f/`
+  const memory = () => {
+    const items = new Map<string, string>()
+    return { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+  }
+  const session = (op: FakeOp, store: ReturnType<typeof memory>, changes: PersonaChangedDetail[]) => {
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store })
+    s.addEventListener(PERSONA_CHANGED_EVENT, event => changes.push((event as CustomEvent<PersonaChangedDetail>).detail))
+    return s
+  }
+  const connectTo = async (op: FakeOp, s: OAuthSession) => s.complete(op.authorize((await s.start()).href))
+
+  it('fires persona-changed when the subject stays and the storage changes', async () => {
+    const store = memory()
+    const changes: PersonaChangedDetail[] = []
+    const first = new FakeOp({ details: [{ type: data, locations: [`${BASE}/p/${PERSONA}/`] }] })
+    await connectTo(first, session(first, store, changes))
+    await connectTo(first, session(first, store, changes))
+    expect(changes).toEqual([])
+
+    const second = new FakeOp({ details: [{ type: data, locations: [other] }] })
+    const s = session(second, store, changes)
+    await connectTo(second, s)
+    const connection = { subject: SUBJECT, storage: `${other}storage` }
+    expect(changes).toEqual([{ previous: SUBJECT, previousStorage: STORAGE, connection }])
+    expect(s.connection()).toEqual(connection)
+  })
+
+  it('still knows the storage before after a disconnect that keeps the persona', async () => {
+    const store = memory()
+    const changes: PersonaChangedDetail[] = []
+    const first = new FakeOp({ details: [{ type: data, locations: [`${BASE}/p/${PERSONA}/`] }] })
+    const s = session(first, store, changes)
+    await connectTo(first, s)
+    s.disconnect({ keepPersona: true })
+    const second = new FakeOp({ details: [{ type: data, locations: [other] }] })
+    await connectTo(second, session(second, store, changes))
+    expect(changes.map(change => change.previousStorage)).toEqual([STORAGE])
+
+    const again = session(second, store, changes)
+    again.disconnect()
+    await connectTo(first, session(first, store, changes))
+    expect(changes).toHaveLength(1)
   })
 })
 

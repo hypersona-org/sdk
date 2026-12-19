@@ -195,7 +195,7 @@ const { storage, name } = connection
 const client = createClient({ storage, auth: session })   // takes the server and the persona from storage
 ```
 
-The session remembers that persona and names it (`login_hint`) the next time `start` runs, so a person whose token expired comes back to the same persona. For a switch persona button call `session.start({ persona: 'ask' })`, or put `persona="ask"` on a second `<hypersona-connect>`. When the person picks another persona, the session fires `persona-changed`; drop what you kept from the old storage there:
+The session remembers that persona and names it (`login_hint`) the next time `start` runs, so a person whose token expired comes back to the same persona. For a switch persona button call `session.start({ persona: 'ask' })`, or put `persona="ask"` on a second `<hypersona-connect>`. When the person picks another persona, the session fires `persona-changed`; drop what you kept from the old storage there. Key anything you keep per persona by `connection.storage`, never by `subject`: one identifier can connect several storages:
 
 ```js
 session.addEventListener('persona-changed', () => { /* clear lists and caches of the old persona */ })

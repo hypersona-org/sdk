@@ -131,6 +131,11 @@ export interface Token {
   /** `name` of the ID token, the persona's name, when the server gave one. Text to show, not an identifier. */
   name?: string
   /**
+   * The storage the token is for, when the token response names it in `authorization_details` (RFC 9396): the
+   * `storage` address under the one location its `persona-data` objects give. Absent when the response has none.
+   */
+  storage?: string
+  /**
    * The refresh token the server gave with the access token. The session trades it for the next access token when
    * this one expires; each refresh token works once.
    */
@@ -139,9 +144,15 @@ export interface Token {
 
 /** What a session that named no resource learns after sign-in. */
 export interface Connection {
-  /** The persona's identifier, the ID token's `sub`. */
+  /**
+   * The ID token's `sub`: the identifier the connection signed in as. Today it names the persona. It is not the key
+   * of the storage: compare `storage` to tell two connections apart.
+   */
   subject: string
-  /** The persona's storage, from the `lws#Storage` service of the identifier document. */
+  /**
+   * The persona's storage: from the token response's `authorization_details` when it names one, otherwise from the
+   * `lws#Storage` service of the identifier document.
+   */
   storage: string
   /** The persona's name, from the ID token's `name`, when the server gave one. Text to show, not an identifier. */
   name?: string
@@ -330,11 +341,50 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
     verifyOpenIdNonce(payload.id_token, options.nonce)
     ;({ subject, name } = idTokenPersona(payload.id_token, options.issuer, options.clientId))
   }
+  const storage = options.issuer === undefined ? undefined : grantedStorage(payload.authorization_details, options.issuer)
   return {
     ...tokenFrom(payload, now),
     ...(subject === undefined ? {} : { subject }),
     ...(name === undefined ? {} : { name }),
+    ...(storage === undefined ? {} : { storage }),
   }
+}
+
+/**
+ * The storage a token response says its token is for (RFC 9396 section 7). The `persona-data` contract: every such
+ * object of `authorization_details` names one location, the persona's storage root `{base}/p/{personaId}/`, and the
+ * storage address is `storage` under it.
+ * Undefined when the response has no such object, as with a server that does not send them. Objects that name no
+ * location, more than one, different ones, or one that is not a folder on the issuer's origin are an
+ * `invalid_token_response`, so a token is never pointed at another party or at a guess.
+ */
+function grantedStorage(details: unknown, issuer: string): string | undefined {
+  const granted = (Array.isArray(details) ? details as unknown[] : [])
+    .map(detail => object(detail))
+    .filter(detail => detail.type === PERSONA_DATA)
+  if (granted.length === 0) return undefined
+  const roots = new Set<unknown>()
+  for (const detail of granted) {
+    const locations = Array.isArray(detail.locations) ? detail.locations as unknown[] : []
+    if (locations.length !== 1) {
+      throw new OAuthError('invalid_token_response', 'The token response does not name one storage')
+    }
+    roots.add(locations[0])
+  }
+  const [root] = [...roots]
+  if (roots.size !== 1 || typeof root !== 'string' || !root.endsWith('/')) {
+    throw new OAuthError('invalid_token_response', 'The token response does not name one storage')
+  }
+  let location: URL
+  try {
+    location = requireUrl(root, 'storage')
+  } catch {
+    throw new OAuthError('invalid_token_response', 'The token response names a storage that is not an https address')
+  }
+  if (location.origin !== requireUrl(issuer, 'issuer').origin || location.search !== '' || location.hash !== '') {
+    throw new OAuthError('invalid_token_response', 'The token response names a storage on another origin')
+  }
+  return `${location.href}storage`
 }
 
 /** The access token, its expiry and the refresh token of a token response already checked to carry a Bearer token. */
@@ -541,10 +591,15 @@ export interface StartOptions {
 /** Fired on an `OAuthSession` when a connection completes for another persona than the one before. */
 export const PERSONA_CHANGED_EVENT = 'persona-changed'
 
-/** `detail` of `persona-changed`. The app clears what it kept from the previous persona's storage. */
+/**
+ * `detail` of `persona-changed`. The app clears what it kept from the previous persona's storage. The event fires
+ * when the identifier or the storage differs from the connection before: one identifier can connect several storages.
+ */
 export interface PersonaChangedDetail {
-  /** The `sub` of the persona before. */
+  /** The `sub` of the connection before. It can equal the new one when only the storage changed. */
   previous: string
+  /** The storage of the connection before, when the session knew it. */
+  previousStorage?: string
   /** The persona now in use. */
   connection: Connection
 }
@@ -563,6 +618,8 @@ interface Kept {
   found?: Connection
   /** The `sub` of the last connection's persona, under `persona: 'remember'`. */
   persona?: string
+  /** The storage of the last connection, kept with `persona`: the same `sub` can connect another storage. */
+  storage?: string
 }
 
 /**
@@ -578,6 +635,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
   private current?: Token
   private found?: Connection
   private remembered?: string
+  private rememberedStorage?: string
   private refreshing?: Promise<string | undefined>
 
   constructor(options: SessionOptions) {
@@ -604,7 +662,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
   private keep(): void {
     const { store } = this.options
     if (store === undefined) return
-    const kept: Kept = { issuer: this.issuer, pending: this.pending, current: this.current, found: this.current === undefined ? undefined : this.found, persona: this.remembered }
+    const kept: Kept = { issuer: this.issuer, pending: this.pending, current: this.current, found: this.current === undefined ? undefined : this.found, persona: this.remembered, storage: this.remembered === undefined ? undefined : this.rememberedStorage }
     try {
       if (kept.pending === undefined && kept.current === undefined && kept.persona === undefined) {
         store.removeItem(this.key())
@@ -635,6 +693,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
     this.current = kept.current
     this.found = kept.found
     this.remembered = this.remembers() ? kept.persona : undefined
+    this.rememberedStorage = this.remembered === undefined ? undefined : kept.storage
     // A persona kept under `remember` leaves the store once the session no longer remembers one.
     if (kept.persona !== undefined && this.remembered === undefined) this.keep()
   }
@@ -691,6 +750,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
       throw new OAuthError('no_pending_authorization', 'No authorization is in progress')
     }
     const previous = this.remembered ?? this.found?.subject
+    const previousStorage = this.remembered === undefined ? this.found?.storage : this.rememberedStorage ?? this.found?.storage
     // A state is single use: it is spent once the callback proves it, whatever follows.
     const code = parseCallback(callbackUrl, pending.material.state, {
       issuer: issuer.issuer,
@@ -715,15 +775,24 @@ export class OAuthSession extends EventTarget implements TokenSource {
     })
     if (options.resource === undefined) {
       // The token is held only once the storage it is for is known.
-      const found = await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
+      // The token response names the storage; a server that does not say is asked through the identifier document.
+      const found = token.storage !== undefined && text(token.subject)
+        ? { subject: token.subject, storage: token.storage }
+        : await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
       this.found = token.name === undefined ? found : { ...found, name: token.name }
     }
     this.current = token
     const now = this.found?.subject
-    if (this.remembers() && now !== undefined) this.remembered = now
+    if (this.remembers() && now !== undefined) {
+      this.remembered = now
+      this.rememberedStorage = this.found?.storage
+    }
     this.keep()
-    if (previous !== undefined && now !== undefined && previous !== now && this.found !== undefined) {
-      this.dispatchEvent(new CustomEvent<PersonaChangedDetail>(PERSONA_CHANGED_EVENT, { detail: { previous, connection: this.found } }))
+    // The same identifier can connect another storage, so either one differing is another persona's data.
+    const moved = previousStorage !== undefined && this.found !== undefined && previousStorage !== this.found.storage
+    if (previous !== undefined && now !== undefined && this.found !== undefined && (previous !== now || moved)) {
+      const detail: PersonaChangedDetail = { previous, ...(previousStorage === undefined ? {} : { previousStorage }), connection: this.found }
+      this.dispatchEvent(new CustomEvent<PersonaChangedDetail>(PERSONA_CHANGED_EVENT, { detail }))
     }
   }
 
@@ -811,7 +880,10 @@ export class OAuthSession extends EventTarget implements TokenSource {
     this.current = undefined
     this.pending = undefined
     this.found = undefined
-    if (options.keepPersona !== true) this.remembered = undefined
+    if (options.keepPersona !== true) {
+      this.remembered = undefined
+      this.rememberedStorage = undefined
+    }
     this.keep()
   }
 }
@@ -1082,6 +1154,7 @@ function keptRecord(raw: unknown): Kept {
   }
   if (text(record.persona) && record.persona.length <= MAX_LOGIN_HINT_LENGTH && !/\s/u.test(record.persona)) {
     kept.persona = record.persona
+    if (text(record.storage) && record.storage.length <= MAX_LOGIN_HINT_LENGTH) kept.storage = record.storage
   }
   return kept
 }
