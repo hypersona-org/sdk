@@ -33,6 +33,13 @@ export interface ClientOptions {
    * carry is removed, so no other party's token is forwarded.
    */
   auth?: TokenSource
+  /**
+   * More origins a stored document may load its JSON-LD `@context` from, such as `https://schema.org`. By default a
+   * context is read only from the server's own origin (ShapeHub's address included) and `https://hypersona.org`: any
+   * other context is never fetched, so a document another app or agent stored cannot make the reader's browser call a
+   * host of its choosing. A member whose context is not allowed is skipped as unreadable.
+   */
+  contextOrigins?: string[]
 }
 
 export interface ShapeOptions<T> {
@@ -241,7 +248,11 @@ export function createClient(options: ClientOptions): Client {
   // A context named at ShapeHub's own address (https://shapehub.org/...) is the same file on this Hypersona, which the
   // app already talks to, so every context is read here: one origin serves all the app fetches.
   const serves = (url: string) => servedBy(url, base)
-  const loadContext = cachingLoader(url => json(serves(url)))
+  const allowed = contextOrigins(base, options.contextOrigins)
+  const loadContext = cachingLoader(url => {
+    const at = serves(url)
+    return allowed.has(originOf(at)) ? json(at) : Promise.reject(new ContextNotAllowedError(url))
+  })
 
   return {
     base,
@@ -1052,6 +1063,24 @@ async function titleOf(lws: Lws, container: string, metadata: string, loadContex
   }
   catch {
     return undefined
+  }
+}
+
+/** The origins a JSON-LD context may be read from: the server's own, Hypersona's site, and those the app adds. */
+export function contextOrigins(base: string, more: string[] = []): Set<string> {
+  return new Set([base, HYPERSONA_SITE, ...more].map(originOf))
+}
+
+const HYPERSONA_SITE = 'https://hypersona.org'
+
+/** A document names a JSON-LD context on an origin the client does not read contexts from; it was not fetched. */
+export class ContextNotAllowedError extends Error {
+  readonly url: string
+
+  constructor(url: string) {
+    super(`The context ${url} is not on an origin this client reads contexts from`)
+    this.name = 'ContextNotAllowedError'
+    this.url = url
   }
 }
 
