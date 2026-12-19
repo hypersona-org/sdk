@@ -33,6 +33,15 @@ export interface ClientOptions {
    * carry is removed, so no other party's token is forwarded.
    */
   auth?: TokenSource
+  /**
+   * More origins a stored document may load its JSON-LD `@context` from, such as `https://schema.org`. By default a
+   * context is read only from the server's own origin (ShapeHub's address included) and `https://hypersona.org`: any
+   * other context is never fetched, so a document another app or agent stored cannot make the reader's browser call a
+   * host of its choosing. A context is read only at the address named: one that answers with a redirect is refused too.
+   * A member whose context is not allowed is skipped as unreadable. Each entry is an absolute https URL (http only on
+   * loopback and `.test` names); anything else throws a `TypeError`.
+   */
+  contextOrigins?: string[]
 }
 
 export interface ShapeOptions<T> {
@@ -231,8 +240,13 @@ export function createClient(options: ClientOptions): Client {
   const baseFetch: typeof fetch = options.fetch ?? ((...args) => fetch(...args))
   const doFetch: typeof fetch = options.auth ? bearerFetch(options.auth, base, baseFetch) : baseFetch
   const lws = new Lws(doFetch)
-  const json = async (url: string) => {
-    const response = await doFetch(url, { cache: 'no-cache', headers: { Accept: 'application/json' } })
+  const json = async (url: string, redirect: RequestRedirect = 'follow') => {
+    const response = await doFetch(url, { cache: 'no-cache', headers: { Accept: 'application/json' }, redirect })
+    // A context is read only where it is named: a redirect, even from an allowed origin, could lead anywhere, so it is
+    // not followed (a browser hides where it goes) and the context is refused like one on another origin.
+    if (redirect === 'manual' && (response.type === 'opaqueredirect' || (response.status >= 300 && response.status < 400))) {
+      throw new ContextNotAllowedError(url)
+    }
     if (!response.ok) {
       throw new LwsError({ status: response.status, detail: `GET ${url} answered ${response.status}` })
     }
@@ -241,7 +255,11 @@ export function createClient(options: ClientOptions): Client {
   // A context named at ShapeHub's own address (https://shapehub.org/...) is the same file on this Hypersona, which the
   // app already talks to, so every context is read here: one origin serves all the app fetches.
   const serves = (url: string) => servedBy(url, base)
-  const loadContext = cachingLoader(url => json(serves(url)))
+  const allowed = contextOrigins(base, options.contextOrigins)
+  const loadContext = cachingLoader(url => {
+    const at = serves(url)
+    return allowed.has(originOf(at)) ? json(at, 'manual') : Promise.reject(new ContextNotAllowedError(url))
+  })
 
   return {
     base,
@@ -453,7 +471,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     const own = originOf(wiring.serves(wiring.context))
     let failed: { error: unknown } | undefined
     const load: ContextLoader = url => wiring.loadContext(url).catch((error: unknown) => {
-      const absent = error instanceof LwsError && [400, 404, 410].includes(error.status)
+      const absent = error instanceof ContextNotAllowedError || (error instanceof LwsError && [400, 404, 410].includes(error.status))
       if (originOf(wiring.serves(url)) === own && !absent) failed ??= { error }
       throw error
     })
@@ -1052,6 +1070,42 @@ async function titleOf(lws: Lws, container: string, metadata: string, loadContex
   }
   catch {
     return undefined
+  }
+}
+
+/**
+ * The origins a JSON-LD context may be read from: the server's own, Hypersona's site, and those the app adds. An added
+ * entry must be an absolute https URL (http only on loopback and `.test` names), or it throws a `TypeError`.
+ */
+export function contextOrigins(base: string, more: string[] = []): Set<string> {
+  return new Set([base, HYPERSONA_SITE, ...more.map(contextOrigin)].map(originOf))
+}
+
+function contextOrigin(entry: string): string {
+  let url: URL
+  try {
+    url = new URL(entry)
+  }
+  catch {
+    throw new TypeError(`contextOrigins takes absolute URLs, such as https://schema.org, not ${JSON.stringify(entry)}`)
+  }
+  const local = url.hostname === 'localhost' || url.hostname === '127.0.0.1' || url.hostname.endsWith('.test')
+  if (url.protocol !== 'https:' && !(url.protocol === 'http:' && local)) {
+    throw new TypeError(`contextOrigins takes https origins, not ${JSON.stringify(entry)}`)
+  }
+  return url.origin
+}
+
+const HYPERSONA_SITE = 'https://hypersona.org'
+
+/** A document names a JSON-LD context on an origin the client does not read contexts from; it was not fetched. */
+export class ContextNotAllowedError extends Error {
+  readonly url: string
+
+  constructor(url: string) {
+    super(`The context ${url} is not on an origin this client reads contexts from`)
+    this.name = 'ContextNotAllowedError'
+    this.url = url
   }
 }
 

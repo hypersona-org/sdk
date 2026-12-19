@@ -1,4 +1,4 @@
-export { ClientViolationError, createClient, findOrCreateContainer, inParallel } from './client.js'
+export { ClientViolationError, ContextNotAllowedError, createClient, findOrCreateContainer, inParallel } from './client.js'
 export type { Client, ClientOptions, Collection, Contents, Entity, ListOptions, Remembered, Rest, ShapeOptions, TitledContainer } from './client.js'
 export { Lws, LwsError, authorsOf, links } from './lws.js'
 export type { Authors, CreateOptions, DenialCode, Fetched, FollowOptions, ListenOptions, ListingPage, Member, Problem, ServerViolation, Storage, StorageNotification, Subscription, WebhookSubscription, Writer } from './lws.js'
