@@ -355,6 +355,47 @@ describe('a stored document cannot make the client fetch a context from any host
     expect(asked).toContain(ELSEWHERE)
   })
 
+  it('does not follow a context on the server that redirects elsewhere, and skips the member as unreadable', async () => {
+    const BOUNCE = `${BASE}/bounce/context.jsonld`
+    const created = await todos.create(open)
+    fake.update(created.resource, JSON.stringify({ ...JSON.parse(created.raw.text) as Record<string, unknown>, '@context': [CONTEXT, BOUNCE], mood: 'calm' }))
+    const { asked, fetching } = watching()
+    // Like a browser: a redirect is followed unless the request says otherwise.
+    const redirecting: typeof fetch = async (input, init) => {
+      const url = typeof input === 'string' ? input : input instanceof URL ? input.href : input.url
+      if (url !== BOUNCE) return fetching(input, init)
+      asked.push(url)
+      return init?.redirect === 'manual' ? new Response(null, { status: 302, headers: { Location: ELSEWHERE } }) : fetching(ELSEWHERE, init)
+    }
+    const skipped: [string, ShapeMismatchError][] = []
+    const fresh = await createClient({ base: BASE, persona: PERSONA, fetch: redirecting }).shape(todoShape, { container: 'Todos' })
+    const listed = await fresh.in(fresh.container).list({ skipped: (resource, reason) => skipped.push([resource, reason]) })
+    expect(listed).toEqual([])
+    expect(skipped.map(([resource, reason]) => [resource, reason.code])).toEqual([[created.resource, 'unreadable']])
+    expect(asked).toContain(BOUNCE)
+    expect(asked.filter(url => url.startsWith('https://tracker.example/'))).toEqual([])
+  })
+
+  it('refuses a context listed at the production ShapeHub on a client of another server', async () => {
+    const OTHER_DEVELOPER = 'https://shapehub.org/sam/pantry@1.0.0/Item.context.jsonld'
+    const created = await todos.create(open)
+    fake.update(created.resource, JSON.stringify({ ...JSON.parse(created.raw.text) as Record<string, unknown>, '@context': [CONTEXT, OTHER_DEVELOPER] }))
+    const { asked, fetching } = watching()
+    const skipped: string[] = []
+    const fresh = await createClient({ base: BASE, persona: PERSONA, fetch: fetching }).shape(todoShape, { container: 'Todos' })
+    await fresh.in(fresh.container).list({ skipped: (_resource, reason) => skipped.push(reason.code) })
+    expect(skipped).toEqual(['unreadable'])
+    expect(asked.filter(url => url.startsWith('https://app.hypersona.org/') || url.startsWith('https://shapehub.org/'))).toEqual([])
+    // On the production server it is that server's own file, so it is allowed there.
+    expect(contextOrigins('https://app.hypersona.org').has('https://app.hypersona.org')).toBe(true)
+  })
+
+  it('throws on a contextOrigins entry that is not an absolute https URL', () => {
+    expect(() => createClient({ base: BASE, persona: PERSONA, contextOrigins: ['schema.org'] })).toThrow(TypeError)
+    expect(() => createClient({ base: BASE, persona: PERSONA, contextOrigins: ['http://schema.org'] })).toThrow(TypeError)
+    expect(() => createClient({ base: BASE, persona: PERSONA, contextOrigins: ['http://localhost:3000'] })).not.toThrow()
+  })
+
   it('reads contexts from the server and hypersona.org, and from origins the app adds, by origin only', () => {
     const origins = contextOrigins(`${BASE}/`, ['https://schema.org/docs/'])
     expect([...origins].sort()).toEqual([new URL(BASE).origin, 'https://hypersona.org', 'https://schema.org'].sort())
