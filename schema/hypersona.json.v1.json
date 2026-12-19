@@ -52,7 +52,7 @@
       "required": ["kinds"],
       "additionalProperties": false,
       "properties": {
-        "folder": { "type": "string", "minLength": 1, "description": "The folder the bindings go to, relative to the manifest. Default src/kinds." },
+        "folder": { "type": "string", "minLength": 1, "pattern": "^(?![A-Za-z]:)(?!/)(?!.*\\\\)(?!(.*/)?\\.\\.(/|$))", "description": "The folder the bindings go to, inside the manifest's folder: relative, written with /, no .. segment. Default src/kinds." },
         "kinds": {
           "type": "object",
           "minProperties": 1,

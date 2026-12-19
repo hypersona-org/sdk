@@ -290,6 +290,20 @@ describe('typegen carries SHACL property hints', () => {
     }
   })
 
+  it('quotes a property name that is not an identifier, so a stranger\'s package cannot write code (THU-844)', async () => {
+    const i = input()
+    const odd = 'meal-plan.v2"]: 1; globalThis.pwned = 1; //'
+    i.schema.properties[odd] = { type: 'string' }
+    const scoped = i.context['@context'].Todo['@context']
+    scoped[odd] = { '@id': 'https://example.org/vocab#mealPlan' }
+    const source = generateShapeModule(i)
+    expect(source).toContain(`  ${JSON.stringify(odd)}?: string`)
+    const ts = await import('typescript')
+    const diagnostics = ts.transpileModule(source, { reportDiagnostics: true, compilerOptions: { module: ts.ModuleKind.ESNext } }).diagnostics ?? []
+    expect(diagnostics).toEqual([])
+    expect(source).not.toMatch(/^\s*globalThis\.pwned/m)
+  })
+
   it('a blank sh:name', () => {
     const i = input()
     i.schema.properties.name['sh:name'] = '   '

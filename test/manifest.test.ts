@@ -34,6 +34,17 @@ describe('hypersona.json', () => {
     expect(accepted({ manifestVersion: 1 })).toEqual({ parsed: true, valid: true })
   })
 
+  it('writes bindings only inside the manifest\'s folder, and the schema agrees (THU-844)', () => {
+    const withFolder = (folder: string) => ({ ...RECALL, generate: { ...RECALL.generate, folder } })
+    for (const folder of ['src/kinds', 'lib/kinds/', '.', 'kinds', 'a..b/c']) {
+      expect(accepted(withFolder(folder)), folder).toEqual({ parsed: true, valid: true })
+    }
+    for (const folder of ['../elsewhere', 'src/../../out', '..', '/etc/app', 'C:/Users/app', 'src\\kinds', 'src/kinds/..']) {
+      expect(accepted(withFolder(folder)), folder).toEqual({ parsed: false, valid: false })
+    }
+    expect(() => parseManifest(JSON.stringify(withFolder('../elsewhere')))).toThrow(/inside the manifest's folder/)
+  })
+
   it('names a kind by its package, so the same name in two packages does not clash', () => {
     const manifest = parseManifest(JSON.stringify(RECALL))
     expect(resolveKind('board/Task', manifest, 'https://app.hypersona.org', 'laurens')).toBe('https://app.hypersona.org/shapes/laurens/board@1.0.0#Task')
