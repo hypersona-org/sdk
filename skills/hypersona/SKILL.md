@@ -186,7 +186,7 @@ Keep `await` inside a function, as `start` does. A bundler's default build, such
 
 On press the element fires `hypersona-connect` (cancelable), shows its waiting state, calls `session.start()` and sends the person to Hypersona. If `start` fails it fires `hypersona-connect-error` with `detail.error` and `detail.problem`, can be pressed again, and shows one line under the button: what failed, this page's address, and a link to the developer area where the app's redirect URIs are registered (cancel the event to show your own). A dead Connect in development usually means the page's address is not a redirect URI of the app yet. The person signs in, picks a persona and approves on the consent screen, then comes back to `redirectUri`.
 
-After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the persona's identifier, its storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier. Pass `storage` to `createClient` as it is; never cut the persona id out of the address:
+After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the persona's identifier, its storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier, and do not read `name` from the ID token yourself: there it can be the name of the person, not of the persona. Pass `storage` to `createClient` as it is; never cut the persona id out of the address:
 
 ```js
 const connection = session.connection()        // undefined until complete() has run

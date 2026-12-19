@@ -394,6 +394,20 @@ describe('connecting without a resource (fake OP)', () => {
     expect(s.connection()?.storage).toBe(STORAGE)
   })
 
+  it('takes the persona name from its own claim, and never the name of the subject in its place', async () => {
+    const claim = 'https://hypersona.app/ns/claims#persona_name'
+    const both = new FakeOp({ idClaims: { name: 'Noor Example', [claim]: ' Work ' } })
+    const s = blind(both)
+    await connect(both, s)
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE, name: 'Work' })
+    for (const unusable of [7, '', '   ', 'x'.repeat(201), null]) {
+      const op = new FakeOp({ idClaims: { name: 'Noor Example', [claim]: unusable } })
+      const session = blind(op)
+      await connect(op, session)
+      expect(session.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+    }
+  })
+
   it('carries the persona name of the ID token, and leaves out a name that is not short text', async () => {
     const named = new FakeOp({ idClaims: { name: ' Personal ' } })
     const s = blind(named)
