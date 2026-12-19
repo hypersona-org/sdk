@@ -163,6 +163,9 @@ function checkGenerate(gen: unknown, packages: string[]): void {
   if (!isObject(gen)) throw new Error('"generate" is not an object')
   unknownKeys(gen, ['folder', 'kinds'], '"generate"')
   if (gen['folder'] !== undefined && (typeof gen['folder'] !== 'string' || gen['folder'] === '')) throw new Error('"generate.folder" is not a folder name')
+  if (typeof gen['folder'] === 'string' && !inside(gen['folder'])) {
+    throw new Error(`"generate.folder" is ${gen['folder']}, which is not a folder inside the manifest's folder: write it relative, with / and no ..`)
+  }
   const kinds = gen['kinds']
   if (!isObject(kinds) || Object.keys(kinds).length === 0) throw new Error('"generate.kinds" needs binding names and kinds, such as {"Todo": "todo/Todo"}')
   for (const [name, kind] of Object.entries(kinds)) {
@@ -173,6 +176,14 @@ function checkGenerate(gen: unknown, packages: string[]): void {
       throw new Error(`"generate.kinds.${name}" is ${String(kind)}, but "${match[1]}" is neither the package under "publish" nor a name under "dependencies"`)
     }
   }
+}
+
+/**
+ * True for a folder under the manifest's folder: relative, written with /, no .. segment. `pull` writes bindings
+ * there, and a package from anyone can be pulled, so the manifest alone decides where files go (THU-844).
+ */
+function inside(folder: string): boolean {
+  return !/^[A-Za-z]:/.test(folder) && !folder.startsWith('/') && !folder.includes('\\') && !folder.split('/').includes('..')
 }
 
 /** A package's address without a version: http(s), no fragment or query, ending in its name. */

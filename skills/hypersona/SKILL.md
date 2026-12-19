@@ -60,7 +60,7 @@ Do this first, before you design any data model. The shape is the contract your 
    }
    ```
 
-   `pull`, which `add` runs and you run again after a checkout, reads each kind's schema and context from ShapeHub and writes a typed binding to `src/kinds/{Name}.ts` (set `generate.folder` for another folder). It sends no credential. Code against the generated type, commit the binding, and run `npx hypersona pull --check` in CI: it writes nothing and fails when a binding is not what ShapeHub serves. Each command prints its outcome on the first line, `✓` or `✗`; add `--json` to read the result as fields. For a shape outside a manifest, `npx hypersona-typegen` does the same from a downloaded schema and context.
+   `pull`, which `add` runs and you run again after a checkout, reads each kind's schema and context from ShapeHub and writes a typed binding to `src/kinds/{Name}.ts` (set `generate.folder` for another folder inside the project: relative, with `/`, no `..`). It sends no credential. Code against the generated type, commit the binding, and run `npx hypersona pull --check` in CI: it writes nothing and fails when a binding is not what ShapeHub serves. Each command prints its outcome on the first line, `✓` or `✗`; add `--json` to read the result as fields. For a shape outside a manifest, `npx hypersona-typegen` does the same from a downloaded schema and context.
 
 4. **Ask for that shape** in `access.datatypes` (step 5) and open it with `client.shape(...)` (step 6).
 
