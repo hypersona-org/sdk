@@ -2,6 +2,10 @@ const PKCE_PATTERN = /^[A-Za-z0-9\-._~]{43,128}$/u
 const AS_WELL_KNOWN = ['/.well-known/oauth-authorization-server', '/.well-known/openid-configuration'] as const
 const PRM_WELL_KNOWN = '/.well-known/oauth-protected-resource'
 const MAX_NAME_LENGTH = 200
+/** The ID token claim that holds the persona's name. `name` is the name of whoever `sub` names. */
+const PERSONA_NAME_CLAIM = 'https://hypersona.app/ns/claims#persona_name'
+/** A `sub` that names a person, `{issuer}/cid/o/{id}`, and so no persona. */
+const PERSON_SUBJECT = /\/cid\/o\/[^/?#]+$/u
 /** The server keeps a `login_hint` of at most this many characters. */
 const MAX_LOGIN_HINT_LENGTH = 600
 const DEFAULT_TIMEOUT_MS = 10_000
@@ -128,7 +132,10 @@ export interface Token {
   expiresAt?: number
   /** `sub` of the ID token, the address of the persona's identifier document. Present after an `openid` request. */
   subject?: string
-  /** `name` of the ID token, the persona's name, when the server gave one. Text to show, not an identifier. */
+  /**
+   * The persona's name, when the server gave one: the ID token's persona name claim, or its `name` from a server that
+   * sends no such claim. Text to show, not an identifier.
+   */
   name?: string
   /**
    * The storage the token is for, when the token response names it in `authorization_details` (RFC 9396): the
@@ -154,7 +161,12 @@ export interface Connection {
    * `lws#Storage` service of the identifier document.
    */
   storage: string
-  /** The persona's name, from the ID token's `name`, when the server gave one. Text to show, not an identifier. */
+  /**
+   * The name of the persona whose storage this is, when the server gave one. It comes from the ID token: the claim
+   * `https://hypersona.app/ns/claims#persona_name`, or `name` from a server that sends no such claim. When `subject`
+   * names a person (`{issuer}/cid/o/{id}`), `name` is that person's and is never used: a persona without a name then
+   * has none here. Text to show, not an identifier.
+   */
   name?: string
 }
 
@@ -1111,8 +1123,11 @@ function found(value: string, what: string): URL {
 }
 
 /**
- * `sub` and `name` of an ID token that, when `issuer` is given, must be from that issuer and for
- * this client. A `name` that is not a short non-empty string is left out.
+ * `sub` and the persona's name of an ID token that, when `issuer` is given, must be from that issuer and for this
+ * client. The name is the persona name claim when the token has one, even one that cannot be shown: `name` then
+ * names whoever `sub` is, which need not be the persona. A token without the claim gives its `name`, unless `sub`
+ * names a person: the server leaves the claim out for a persona without a name, and `name` is then the person's. A
+ * name that is not a short non-empty string is left out.
  */
 function idTokenPersona(idToken: string, issuer: string | undefined, clientId: string): { subject: string, name?: string } {
   let payload: Record<string, unknown>
@@ -1130,7 +1145,10 @@ function idTokenPersona(idToken: string, issuer: string | undefined, clientId: s
   if (typeof payload.sub !== 'string' || payload.sub === '') {
     throw new OAuthError('invalid_token_response', 'The ID token names no subject')
   }
-  const name = typeof payload.name === 'string' ? payload.name.trim() : ''
+  // Without the claim, `name` is the persona's only when the subject is the persona: a person's `name` is their own.
+  const fallback = PERSON_SUBJECT.test(payload.sub) ? undefined : payload.name
+  const given = PERSONA_NAME_CLAIM in payload ? payload[PERSONA_NAME_CLAIM] : fallback
+  const name = typeof given === 'string' ? given.trim() : ''
   return { subject: payload.sub, ...(name === '' || name.length > MAX_NAME_LENGTH ? {} : { name }) }
 }
 
