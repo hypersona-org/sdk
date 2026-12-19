@@ -256,7 +256,7 @@ todos.update(row.key, { starred: true })         // shown at once, stored in the
 
 - `todos.rows` is a TanStack DB collection: render it with `useLiveQuery` or any other query. A row's `key` is its resource, the same on every device. A row added here is keyed by a `urn:uuid:` until it is stored; that key keeps working in every method, and `currentKey(key)` gives the new one: look rows up with `rows.get(todos.currentKey(key))`.
 - Writes wait in an outbox while the device is offline and are retried; a create never stores twice. Show `status(key)` (`synced`, `saving`, `waiting`, `failed`, `conflict`) where it helps the person.
-- When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail`: show it, then `retry(key)` or `dismiss(key)`.
+- When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail` and `code` (such as `quota_exceeded` when the storage is full): show it, then `retry(key)` or `dismiss(key)`.
 - Changes made elsewhere arrive on their own. When the token is no longer accepted, `onAuthRequired` is called and the writes wait: connect again, then call `retryNow()`.
 - On disconnect or a persona switch, call `todos.disconnect()`: it removes this device copy and its outbox. The copy holds the person's data, never a token.
 
@@ -281,9 +281,10 @@ Other answers:
 - **422**: the document does not match its shape. Nothing was stored. `LwsError.problem.violations` lists each problem (`path`, `kind`, `message`, `value`). Fix the data.
 - **412**: `If-Match` failed; someone changed the document. Read it again, then retry.
 - **409**: a container that still has members, or a patch that does not apply.
-- **503** with `Retry-After`: too many writes are waiting on one document. Wait that long once.
+- **503** with `Retry-After`: too many writes are waiting on one document. Wait that long once (`LwsError.problem.retryAfter`, in seconds).
+- **507** with `code` `quota_exceeded`: the storage is full. Nothing was written. Ask the person to delete what they no longer need; sync marks the write `failed` instead of retrying it.
 
-In the SDK: a non-OK storage answer is `LwsError` (`status`, `problem`); a failed pre-check before sending is `ClientViolationError`; a stored document that does not fit the binding is `ShapeMismatchError`; an OAuth failure is `OAuthError` (`code`). None of their messages contain a token, code or verifier.
+In the SDK: a non-OK storage answer is `LwsError` (`status`, `code`, and `problem` with `type`, `instance`, `retryAfter` and `detail`); a failed pre-check before sending is `ClientViolationError`; a stored document that does not fit the binding is `ShapeMismatchError`; an OAuth failure is `OAuthError` (`code`). None of their messages contain a token, code or verifier.
 
 ## 8. Connect an agent over MCP
 

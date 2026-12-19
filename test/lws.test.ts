@@ -107,14 +107,42 @@ describe('denial codes', () => {
     expect(error.message).toBe('Say "again".')
   })
 
-  it('leaves out a code it does not know, and a 404 with no challenge has none', async () => {
-    const unknown = refusing(403, { 'Content-Type': 'application/problem+json', 'WWW-Authenticate': 'Bearer error="made_up"' }, { status: 403, code: 'made_up', detail: 'x' })
+  it('leaves out a challenge code it does not know, and a 404 with no challenge has none', async () => {
+    const unknown = refusing(403, { 'WWW-Authenticate': 'Bearer error="made_up"' })
     const first = await unknown.read('http://storage.example/root/1').catch((caught: unknown) => caught) as LwsError
     expect(first.code).toBeUndefined()
     const plain = refusing(404, {})
     const second = await plain.read('http://storage.example/root/1').catch((caught: unknown) => caught) as LwsError
     expect(second.code).toBeUndefined()
     expect(second.status).toBe(404)
+  })
+
+  it('keeps any code of a problem body, with its type, instance and Retry-After (THU-842)', async () => {
+    const full = refusing(507, { 'Content-Type': 'application/problem+json' }, {
+      type: 'https://developer.hypersona.org/reference/errors/#quota_exceeded', status: 507, code: 'quota_exceeded',
+      instance: '/p/ada/r/1', limit: 'bytes', allowed: 1000, detail: 'This storage is full.',
+    })
+    const error = await full.read('http://storage.example/root/1').catch((caught: unknown) => caught) as LwsError
+    expect(error.code).toBe('quota_exceeded')
+    expect(error.problem).toMatchObject({ status: 507, type: 'https://developer.hypersona.org/reference/errors/#quota_exceeded',
+      instance: '/p/ada/r/1', detail: 'This storage is full.' })
+    expect(error.problem.retryAfter).toBeUndefined()
+
+    const busy = refusing(429, { 'Content-Type': 'application/problem+json', 'Retry-After': '30' }, { status: 429, code: 7, type: ['x'], retryAfter: 'soon' })
+    const limited = await busy.read('http://storage.example/root/1').catch((caught: unknown) => caught) as LwsError
+    expect(limited.problem.retryAfter).toBe(30)
+    expect(limited.code).toBeUndefined()
+    expect(limited.problem.type).toBeUndefined()
+
+    const later = new Date(Date.now() + 90_000).toUTCString()
+    const dated = refusing(503, { 'Retry-After': later })
+    const waiting = await dated.read('http://storage.example/root/1').catch((caught: unknown) => caught) as LwsError
+    expect(waiting.problem.retryAfter).toBeGreaterThanOrEqual(88)
+    expect(waiting.problem.retryAfter).toBeLessThanOrEqual(90)
+    const past = await refusing(503, { 'Retry-After': 'Thu, 01 Jan 2026 00:00:00 GMT' }).read('http://storage.example/root/1').catch((caught: unknown) => caught) as LwsError
+    expect(past.problem.retryAfter).toBe(0)
+    const garbled = await refusing(503, { 'Retry-After': 'later' }).read('http://storage.example/root/1').catch((caught: unknown) => caught) as LwsError
+    expect(garbled.problem.retryAfter).toBeUndefined()
   })
 
   it('takes the challenge code when the body names none', async () => {

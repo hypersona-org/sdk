@@ -100,6 +100,8 @@ export interface FailedWrite<T = unknown> {
   /** The server's sentence, when it gave one. Show it as it is. */
   detail?: string
   status?: number
+  /** The server's code, when it gave one, such as `quota_exceeded` when the storage is full. */
+  code?: string
   /**
    * The row as this device wanted it, for an insert or an update. The rows show what is stored (a refused insert is
    * not there), so an app that keeps showing the change until the person decides shows this.
@@ -257,6 +259,12 @@ type Handles = {
   // TanStack's receipt (true or a promise); the callers here never wait for it, as before.
   commit: () => unknown
 }
+
+/**
+ * Server errors that the same write gets again: 501 and 505 do not change, and 507 (the storage is full) changes only
+ * when the person makes room. They are failed writes the app shows, not writes retried without end (THU-842).
+ */
+const FINAL_5XX: ReadonlySet<number> = new Set([501, 505, 507])
 
 class RetryableError extends Error {
   readonly status?: number
@@ -822,11 +830,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }
       // 409 on a create is the server still working on the same Idempotency-Key; any other 409 is a real conflict.
       const inFlight = status === 409 && kind === 'insert'
-      if (status === 408 || inFlight || status === 425 || status === 429 || status >= 500) {
+      if (status === 408 || inFlight || status === 425 || status === 429 || (status >= 500 && !FINAL_5XX.has(status))) {
         setStatus(keys, 'waiting')
         throw new RetryableError(error.message, status)
       }
-      record(keys, { kind, status, ...(error.problem.detail === undefined ? {} : { detail: error.problem.detail }), ...(wanted === undefined ? {} : { wanted }) }, attempt)
+      record(keys, { kind, status, ...(error.problem.detail === undefined ? {} : { detail: error.problem.detail }),
+        ...(error.code === undefined ? {} : { code: error.code }), ...(wanted === undefined ? {} : { wanted }) }, attempt)
       throw new NonRetriableError(error.message)
     }
     if (error instanceof ClientViolationError || error instanceof ShapeMismatchError || error instanceof RangeError) {
