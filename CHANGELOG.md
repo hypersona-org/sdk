@@ -2,6 +2,23 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.13.0](https://github.com/hypersona-org/sdk/compare/v0.12.0...v0.13.0) (2026-12-20)
+
+
+### ⚠ BREAKING CHANGES
+
+* **lws:** `LwsError.code` and `Problem.code` are now `ProblemCode` (a DenialCode or any other string) instead of `DenialCode`. Code that assigns them to a `DenialCode` needs a check.
+
+### Features
+
+* **lws:** keep every problem code, type and Retry-After; 507 is a failed write ([#36](https://github.com/hypersona-org/sdk/issues/36)) ([5dd867d](https://github.com/hypersona-org/sdk/commit/5dd867dd6c06f16822455bad384af0098bca5222))
+
+
+### Bug Fixes
+
+* **manifest:** generate.folder stays inside the manifest's folder ([#34](https://github.com/hypersona-org/sdk/issues/34)) ([10fdc65](https://github.com/hypersona-org/sdk/commit/10fdc653d635ebb6cefc3211ae8fe9fc454138c3))
+* **oauth:** revoke the tokens on disconnect (THU-820) ([#37](https://github.com/hypersona-org/sdk/issues/37)) ([2b38580](https://github.com/hypersona-org/sdk/commit/2b38580bda1c9e46a55d094c77cb3a2ed9aca422))
+
 ## [0.12.0](https://github.com/hypersona-org/sdk/compare/v0.11.0...v0.12.0) (2026-12-19)
 
 
