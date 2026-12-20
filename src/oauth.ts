@@ -90,6 +90,8 @@ export interface IssuerMetadata {
   issParameterSupported: boolean
   /** RFC 9126: where a client pushes an authorization request, when the server names it. */
   pushedAuthorizationRequestEndpoint?: string
+  /** RFC 7009: where `disconnect()` revokes the tokens, when the server names it on its own origin. */
+  revocationEndpoint?: string
 }
 
 /**
@@ -876,7 +878,8 @@ export class OAuthSession extends EventTarget implements TokenSource {
       // Only the token endpoint's refusal ends the connection. No network, a timeout or a server error keep the
       // refresh token for the next try, so an app opened offline is still connected once it is back online.
       if (!(error instanceof OAuthError) || error.status === undefined || error.status >= 500 || error.status === 429) return this.token()
-      this.disconnect({ keepPersona: true })
+      // The server refused the refresh token, so there is nothing left to revoke.
+      this.forget(true)
       return undefined
     }
     this.current = { ...next, ...(current.subject === undefined ? {} : { subject: current.subject }), ...(current.name === undefined ? {} : { name: current.name }) }
@@ -885,14 +888,35 @@ export class OAuthSession extends EventTarget implements TokenSource {
   }
 
   /**
-   * Signs the app out: drops the token, a pending request and the remembered persona. With `keepPersona`, the
-   * remembered persona stays, for an app that lost its access and connects again to the same persona.
+   * Signs the app out: drops the token, a pending request and the remembered persona, at once, and asks the server to
+   * revoke the tokens (RFC 7009) so a copy of them stops working too. With `keepPersona`, the remembered persona stays,
+   * for an app that lost its access and connects again to the same persona.
+   *
+   * The revocation is sent in the background, best effort, with `keepalive` so it survives the page closing; its outcome
+   * changes nothing here. Without network the server's copy lapses on its own, when the refresh token does.
    */
   disconnect(options: { keepPersona?: boolean } = {}): void {
+    const current = this.current
+    const endpoint = this.issuer?.revocationEndpoint
+    this.forget(options.keepPersona === true)
+    if (current === undefined || endpoint === undefined) return
+    // A refresh token revokes its whole family on the server, the access token with it.
+    const { refreshToken } = current
+    void revokeToken({
+      endpoint,
+      clientId: this.options.clientId,
+      token: refreshToken ?? current.accessToken,
+      hint: refreshToken === undefined ? 'access_token' : 'refresh_token',
+      fetch: this.options.fetch,
+      timeoutMs: this.options.timeoutMs,
+    })
+  }
+
+  private forget(keepPersona: boolean): void {
     this.current = undefined
     this.pending = undefined
     this.found = undefined
-    if (options.keepPersona !== true) {
+    if (!keepPersona) {
       this.remembered = undefined
       this.rememberedStorage = undefined
     }
@@ -970,12 +994,49 @@ function checkIssuer(metadata: Record<string, unknown>, issuerUrl: string): Issu
     }
     requireUrl(pushed, 'pushed authorization request endpoint')
   }
+  const revocation = revocationEndpoint(metadata.revocation_endpoint, metadata.issuer)
   return {
     issuer: metadata.issuer,
     authorizationEndpoint: authorization,
     tokenEndpoint: token,
     issParameterSupported: metadata.authorization_response_iss_parameter_supported === true,
     ...(typeof pushed === 'string' ? { pushedAuthorizationRequestEndpoint: pushed } : {}),
+    ...(revocation === undefined ? {} : { revocationEndpoint: revocation }),
+  }
+}
+
+/**
+ * The revocation endpoint, only when it is an address on the issuer's own origin: `disconnect()` sends it a refresh
+ * token, which must never go anywhere else. Anything else is left out, and a disconnect then revokes nothing.
+ */
+function revocationEndpoint(value: unknown, issuer: string): string | undefined {
+  if (typeof value !== 'string') return undefined
+  try {
+    return requireUrl(value, 'revocation endpoint').origin === new URL(issuer).origin ? value : undefined
+  } catch {
+    return undefined
+  }
+}
+
+/**
+ * Asks the server to revoke a token (RFC 7009 section 2.1), best effort: no cookies, no redirect, `keepalive` so a page
+ * that closes right after still sends it. Any answer or failure resolves; the outcome changes nothing here.
+ */
+async function revokeToken(options: { endpoint: string, clientId: string, token: string, hint: 'refresh_token' | 'access_token', fetch?: typeof fetch, timeoutMs?: number }): Promise<void> {
+  const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+  try {
+    await doFetch(options.endpoint, {
+      method: 'POST',
+      cache: 'no-store',
+      redirect: 'error',
+      credentials: 'omit',
+      keepalive: true,
+      signal: AbortSignal.timeout(options.timeoutMs ?? DEFAULT_TIMEOUT_MS),
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body: new URLSearchParams({ token: options.token, token_type_hint: options.hint, client_id: options.clientId }),
+    })
+  } catch {
+    // Offline or refused: the session is signed out here either way.
   }
 }
 
@@ -1183,11 +1244,13 @@ function text(value: unknown): value is string {
 
 function keptIssuer(issuer: Record<string, unknown>): IssuerMetadata | undefined {
   if (!text(issuer.issuer) || !text(issuer.authorizationEndpoint) || !text(issuer.tokenEndpoint)) return undefined
+  const revocation = revocationEndpoint(issuer.revocationEndpoint, issuer.issuer)
   return {
     issuer: issuer.issuer,
     authorizationEndpoint: issuer.authorizationEndpoint,
     tokenEndpoint: issuer.tokenEndpoint,
     issParameterSupported: issuer.issParameterSupported === true,
+    ...(revocation === undefined ? {} : { revocationEndpoint: revocation }),
   }
 }
 

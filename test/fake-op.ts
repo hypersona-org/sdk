@@ -49,6 +49,10 @@ export interface FakeOpOptions {
   parAnswer?: { status: number, body: unknown }
   /** Issue a refresh token with each access token, rotated once as on the real server. */
   refresh?: boolean
+  /** Name a revocation endpoint (RFC 7009) in the metadata, or this value in its place. */
+  revocation?: true | unknown
+  /** Make the revocation endpoint answer with this status. */
+  revocationStatus?: number
 }
 
 export class FakeOp {
@@ -105,6 +109,7 @@ export class FakeOp {
         token_endpoint: `${BASE}/token`,
         ...(this.options.issParameter ? { authorization_response_iss_parameter_supported: true } : {}),
         ...(this.options.par === undefined ? {} : { pushed_authorization_request_endpoint: this.options.par === true ? `${BASE}/par` : this.options.par }),
+        ...(this.options.revocation === undefined ? {} : { revocation_endpoint: this.options.revocation === true ? `${BASE}/revoke` : this.options.revocation }),
         code_challenge_methods_supported: this.options.withoutS256 ? ['plain'] : ['S256'],
       })
     }
@@ -132,6 +137,13 @@ export class FakeOp {
       if (this.offline) throw new TypeError('Failed to fetch')
       const form = new URLSearchParams(body)
       return form.get('grant_type') === 'refresh_token' ? this.refreshed(form) : this.token(form)
+    }
+    if (url === `${BASE}/revoke`) {
+      if (this.offline) throw new TypeError('Failed to fetch')
+      const status = this.options.revocationStatus ?? 200
+      // A refresh token revokes its family on the real server; this fixture refuses every refresh token from then on.
+      if (status === 200 && this.refreshTokens.has(new URLSearchParams(body).get('token') ?? '')) this.revoked = true
+      return new Response('', { status })
     }
     if (url === `${BASE}/par`) {
       if (this.options.parAnswer) {

@@ -1289,3 +1289,127 @@ describe('bearer origin matching', () => {
     expect(await attached(url)).toBe(expected)
   })
 })
+
+describe('disconnect revokes the tokens (fake OP, RFC 7009)', () => {
+  const inits: { url: string, init: RequestInit }[] = []
+  const watched = (op: FakeOp): typeof fetch => async (input, init = {}) => {
+    inits.push({ url: String(input), init })
+    return op.fetch(input, init)
+  }
+  const revoking = (op: FakeOp, now?: () => number) =>
+    new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: watched(op), now })
+  const revocations = (op: FakeOp) => op.requests.filter(r => r.url === `${BASE}/revoke`)
+  /** The revocation runs in the background: let it reach the fixture. */
+  const settled = () => new Promise(resolve => setTimeout(resolve, 0))
+
+  afterEach(() => {
+    inits.length = 0
+  })
+
+  it('reads the revocation endpoint only on the issuer origin over https', async () => {
+    expect((await discover({ resource: RESOURCE, fetch: new FakeOp({ revocation: true }).fetch })).issuer.revocationEndpoint).toBe(`${BASE}/revoke`)
+    for (const elsewhere of ['https://attacker.example/revoke', 'http://hypersona.test.evil/revoke', 42, 'not an address']) {
+      const found = await discover({ resource: RESOURCE, fetch: new FakeOp({ revocation: elsewhere }).fetch })
+      expect(found.issuer.revocationEndpoint).toBeUndefined()
+    }
+  })
+
+  it('signs out at once and sends the refresh token to the revocation endpoint, without cookies or redirects', async () => {
+    const op = new FakeOp({ refresh: true, revocation: true })
+    const s = revoking(op)
+    await connect(op, s)
+    const refreshToken = [...op.refreshTokens.keys()].at(-1)
+    expect(refreshToken).toBeDefined()
+    s.disconnect()
+    expect(s.token()).toBeUndefined()
+    await settled()
+    const sent = revocations(op)
+    expect(sent).toHaveLength(1)
+    const form = new URLSearchParams(sent[0]!.body)
+    expect(form.get('token')).toBe(refreshToken)
+    expect(form.get('token_type_hint')).toBe('refresh_token')
+    expect(form.get('client_id')).toBe(CLIENT_ID)
+    expect(sent[0]!.headers.has('Authorization')).toBe(false)
+    const init = inits.find(i => i.url === `${BASE}/revoke`)!.init
+    expect(init).toMatchObject({ method: 'POST', credentials: 'omit', redirect: 'error', keepalive: true, cache: 'no-store' })
+    expect(op.revoked).toBe(true)
+  })
+
+  it('sends the access token when the connection has no refresh token', async () => {
+    const op = new FakeOp({ revocation: true })
+    const s = revoking(op)
+    await connect(op, s)
+    s.disconnect()
+    await settled()
+    const form = new URLSearchParams(revocations(op)[0]!.body)
+    expect(form.get('token')).toBe(ACCESS_TOKEN)
+    expect(form.get('token_type_hint')).toBe('access_token')
+  })
+
+  it.each([
+    ['a refusal', { revocationStatus: 503 }, false],
+    ['no network', {}, true],
+  ])('signs out and throws nothing on %s', async (_, options, offline) => {
+    const op = new FakeOp({ refresh: true, revocation: true, ...options })
+    const s = revoking(op)
+    await connect(op, s)
+    op.offline = offline
+    const unhandled = vi.fn()
+    process.on('unhandledRejection', unhandled)
+    try {
+      expect(() => s.disconnect()).not.toThrow()
+      await settled()
+      expect(s.token()).toBeUndefined()
+      expect(revocations(op)).toHaveLength(1)
+      expect(unhandled).not.toHaveBeenCalled()
+    } finally {
+      process.off('unhandledRejection', unhandled)
+    }
+  })
+
+  it('sends nothing when the server names no revocation endpoint or nothing is connected', async () => {
+    const op = new FakeOp({ refresh: true })
+    const s = revoking(op)
+    await connect(op, s)
+    s.disconnect()
+    s.disconnect()
+    await settled()
+    expect(revocations(op)).toHaveLength(0)
+    const other = new FakeOp({ revocation: true })
+    revoking(other).disconnect()
+    await settled()
+    expect(revocations(other)).toHaveLength(0)
+  })
+
+  it('revokes nothing when the server already refused the refresh token', async () => {
+    const op = new FakeOp({ refresh: true, revocation: true })
+    let time = 1_000
+    const s = revoking(op, () => time)
+    await connect(op, s)
+    op.revoked = true
+    time += 3_600_001
+    expect(await s.fresh()).toBeUndefined()
+    expect(revocations(op)).toHaveLength(0)
+  })
+
+  it('keeps the revocation endpoint in the store, but not one a changed record points elsewhere', async () => {
+    const items = new Map<string, string>()
+    const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+    const op = new FakeOp({ refresh: true, revocation: true })
+    const make = () => new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: op.fetch, store })
+    await connect(op, make())
+    make().disconnect()
+    await settled()
+    expect(revocations(op)).toHaveLength(1)
+
+    await connect(op, make())
+    const [key, value] = [...items.entries()][0]!
+    const kept = JSON.parse(value)
+    kept.issuer.revocationEndpoint = 'https://attacker.example/revoke'
+    items.set(key, JSON.stringify(kept))
+    make().disconnect()
+    await settled()
+    expect(revocations(op)).toHaveLength(1)
+    expect(op.requests.some(r => r.url.startsWith('https://attacker.example'))).toBe(false)
+  })
+})
