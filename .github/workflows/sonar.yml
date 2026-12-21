@@ -3,8 +3,8 @@
 # short-lived token scoped to this project (SonarSource/sonarqube-auth-action), so the repository holds no SONAR_TOKEN.
 # The project's automatic analysis is off, because SonarQube Cloud refuses a CI analysis while it is on.
 #
-# The coverage job runs the tests without the id-token permission and hands coverage/lcov.info to the analyse job,
-# which runs no code of this repository or its packages: npm ci --ignore-scripts only installs the type declarations
+# The coverage jobs run the tests, TypeScript and Kotlin, without the id-token permission and hand their reports to the
+# analyse job, which runs no code of this repository or its packages: npm ci --ignore-scripts only installs the type declarations
 # the TypeScript analysis reads. GitHub gives pull requests from forks no OIDC token, so they skip the analysis.
 name: SonarQube Cloud
 
@@ -41,8 +41,29 @@ jobs:
           if-no-files-found: error
           retention-days: 1
 
+  kotlin-coverage:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - run: ./gradlew :client:createAndroidHostTestCoverageReport
+        working-directory: kotlin
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: kotlin-coverage
+          path: kotlin/client/build/reports/coverage/test/report.xml
+          if-no-files-found: error
+          retention-days: 1
+
   analyse:
-    needs: coverage
+    needs: [coverage, kotlin-coverage]
     if: github.event_name == 'push' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -63,6 +84,10 @@ jobs:
         with:
           name: coverage
           path: coverage
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: kotlin-coverage
+          path: kotlin-coverage
       - id: auth
         uses: SonarSource/sonarqube-auth-action@b372e2c2930aadfcc4f4399446da1e12772709ad # v1.2
         with:
