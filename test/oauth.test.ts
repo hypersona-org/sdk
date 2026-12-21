@@ -1457,6 +1457,10 @@ describe('signing out while an answer is on its way (fake OP)', () => {
   }
   const lastRefreshToken = (op: FakeOp) => [...op.refreshTokens.keys()].at(-1)
 
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
   it('stays signed out when the refresh answers after disconnect, and revokes the late tokens', async () => {
     const { op, store, wire, clock, session } = setup()
     const s = session()
@@ -1521,6 +1525,8 @@ describe('signing out while an answer is on its way (fake OP)', () => {
   })
 
   it('keeps both tabs connected when they refresh at the same moment without Web Locks', async () => {
+    // Node 24 has Web Locks of its own.
+    vi.stubGlobal('navigator', {})
     const { op, clock, session } = setup()
     const first = session()
     await connect(op, first)
@@ -1534,7 +1540,9 @@ describe('signing out while an answer is on its way (fake OP)', () => {
     expect(await second.fresh()).toBe(ACCESS_TOKEN)
   })
 
-  it('keeps both tabs connected when one refreshes while the answer to the other is slow', async () => {
+  it('keeps both tabs connected when one refreshes while the answer to the other is slow, without Web Locks', async () => {
+    // Node 24 has Web Locks of its own.
+    vi.stubGlobal('navigator', {})
     const { op, wire, clock, session } = setup()
     const slow = session()
     await connect(op, slow)
