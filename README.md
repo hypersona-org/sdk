@@ -116,6 +116,10 @@ The package ships two agent skills. `skills/hypersona/` teaches a coding agent s
 
 [developer.hypersona.org](https://developer.hypersona.org/) has the rest: [How Hypersona works](https://developer.hypersona.org/how-it-works/) for the model, the guides under TypeScript SDK for each part above, and the [TypeScript SDK reference](https://developer.hypersona.org/reference/typescript-sdk/) and [TypeScript API](https://developer.hypersona.org/reference/api/) for every option, error and limit.
 
+## Phone apps
+
+A Kotlin client for Android and iPhone is being built in [`kotlin/`](https://github.com/hypersona-org/sdk/tree/main/kotlin). It is not published yet.
+
 ## Support and changes
 
 Questions and problems: support@hypersona.org. What changed in each version is in `CHANGELOG.md` in the package. The SDK is below 1.0, so a minor version can still change the API. Working on the SDK itself is described in `packages/sdk/DEVELOPING.md` in the Hypersona repository.
