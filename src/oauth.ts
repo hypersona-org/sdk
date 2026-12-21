@@ -11,6 +11,10 @@ const MAX_LOGIN_HINT_LENGTH = 600
 const DEFAULT_TIMEOUT_MS = 10_000
 /** How long before its expiry an access token is refreshed, so a request never leaves with one about to lapse. */
 const REFRESH_AHEAD_MS = 60_000
+/** A visit token lives at most 5 minutes: trade for the next one 30 seconds ahead. */
+const VISIT_AHEAD_MS = 30_000
+const TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'
+const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token'
 const OAUTH_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/u
 /** Type of the service in a persona's identifier document that names the persona's storage. */
 const STORAGE_SERVICE = 'https://www.w3.org/ns/lws#Storage'
@@ -885,6 +889,53 @@ export class OAuthSession extends EventTarget implements TokenSource {
     this.current = { ...next, ...(current.subject === undefined ? {} : { subject: current.subject }), ...(current.name === undefined ? {} : { name: current.name }) }
     this.keep()
     return next.accessToken
+  }
+
+  /**
+   * A token source for another persona's storage that shares something with this person (THU-384): trades this
+   * session's own access token for a short visit token (RFC 8693 token exchange, `resource` the other storage) and
+   * trades again shortly before it lapses. Pass it as `auth` to `createClient({ storage, auth: session.visit(storage) })`
+   * to read, and where the sharer allowed it change, add or remove, what is shared. The server checks every request
+   * against the share and the app's own grant, so a stopped share closes the next read.
+   *
+   * `fresh()` throws an `OAuthError`: `access_denied` while the person has not let the app see what is shared with them,
+   * `invalid_target` for an address that is no other persona's storage, `invalid_grant` once the app's own grant ended.
+   */
+  visit(storage: string): Required<TokenSource> {
+    const resource = requireUrl(storage, 'storage').href
+    let held: Token | undefined
+    let trading: Promise<string | undefined> | undefined
+    const usable = () => held !== undefined && !this.expiresSoonBy(held, VISIT_AHEAD_MS) ? held.accessToken : undefined
+    const trade = async (): Promise<string | undefined> => {
+      const own = await this.fresh()
+      const issuer = this.issuer
+      if (own === undefined || issuer === undefined) return undefined
+      const body = new URLSearchParams({
+        grant_type: TOKEN_EXCHANGE,
+        subject_token: own,
+        subject_token_type: ACCESS_TOKEN_TYPE,
+        resource,
+        client_id: this.options.clientId,
+      })
+      const doFetch = this.options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+      held = tokenFrom(await postToken(issuer.tokenEndpoint, body, doFetch, this.options.timeoutMs), this.options.now ?? Date.now)
+      return held.accessToken
+    }
+    return {
+      token: usable,
+      fresh: async () => {
+        const ready = usable()
+        if (ready !== undefined) return ready
+        trading ??= trade().finally(() => {
+          trading = undefined
+        })
+        return trading
+      },
+    }
+  }
+
+  private expiresSoonBy(token: Token, ahead: number): boolean {
+    return token.expiresAt !== undefined && token.expiresAt - ahead <= (this.options.now ?? Date.now)()
   }
 
   /**

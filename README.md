@@ -102,6 +102,10 @@ In a terminal the same words come with colour, a spinner while it waits on Shape
 
 The same command line checks and publishes a shape package of your own. In a build, the [ShapeHub GitHub Action](https://github.com/hypersona-org/shapehub-action) runs it for you. `npx hypersona help` lists every command, and `npx hypersona help <command>` explains one.
 
+## Share with someone
+
+`findHandle('@sam', { issuer })` looks a person up by their handle. `client.share({ things, to, returnTo, state })` asks the person to share a document, a collection or kinds with them and answers the Hypersona page to send them to: nothing is shared until they confirm there. `shareOutcome(location.href, { issuer, state })` reads the way back (`sent` or `cancelled`). `client.sharedWithMe()` lists what others share with the person, and `createClient({ storage, auth: session.visit(storage) })` opens one of those storages with a short visit token.
+
 ## Let a coding agent do it
 
 The package ships two agent skills. `skills/hypersona/` teaches a coding agent such as Claude Code to add Hypersona to an app; `skills/hypersona-shapes/` teaches it to write a shape package. In Claude Code or Codex, install the Hypersona plugin from the `hypersona-org/plugins` marketplace for both skills and the Hypersona MCP server. With any other agent, run `npx skills sync` in a project that has the SDK installed. Then ask your agent for the app you want.
