@@ -20,6 +20,7 @@ import { ShapeMismatchError } from './shape.js'
 import type { FileData, FileKind } from './files.js'
 import { fileCollection } from './files.js'
 import { kindOf, slashForm } from './shape-iri.js'
+import { StoredRows } from './stored-rows.js'
 
 export type { FileData, FileKind } from './files.js'
 
@@ -328,7 +329,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const shapes = [...new Set([kindOf(binding.iri), ...(options.alsoReads ?? [])])]
 
   /** What the server holds, as last read or written. The merge base. */
-  const stored = new Map<string, Stored<T>>()
+  const stored = new StoredRows<Stored<T>>()
   const folderRows = new Map<string, Folder>()
   const statuses = new Map<string, SyncStatus>()
   /** Writes of a row that are queued or under way: the row is not stored until the last of them is. */
@@ -493,11 +494,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Reference values as the app sees them: the key of the row a stored address names. */
   const toKeys = (data: T): T => {
     if (references.size === 0) return data
-    const byResource = new Map([...stored.values()].map(entry => [entry.resource, entry.key]))
     const out = { ...data } as Record<string, unknown>
     for (const name of references) {
       const value = out[name]
-      if (typeof value === 'string' && byResource.has(value)) out[name] = byResource.get(value)
+      if (typeof value === 'string') out[name] = stored.keyAt(value) ?? value
     }
     return out as T
   }
