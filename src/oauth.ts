@@ -651,6 +651,8 @@ export class OAuthSession extends EventTarget implements TokenSource {
   private remembered?: string
   private rememberedStorage?: string
   private refreshing?: Promise<string | undefined>
+  /** How often `disconnect()` ran, so `complete()` can tell that the person signed out while it waited. */
+  private signOuts = 0
 
   constructor(options: SessionOptions) {
     super()
@@ -774,6 +776,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
         this.keep()
       },
     })
+    const { signOuts } = this
     const token = await exchangeCode({
       tokenEndpoint: issuer.tokenEndpoint,
       clientId: options.clientId,
@@ -787,12 +790,14 @@ export class OAuthSession extends EventTarget implements TokenSource {
       now: options.now,
       timeoutMs: options.timeoutMs,
     })
+    this.stillConnecting(signOuts, issuer, token)
     if (options.resource === undefined) {
       // The token is held only once the storage it is for is known.
       // The token response names the storage; a server that does not say is asked through the identifier document.
       const found = token.storage !== undefined && text(token.subject)
         ? { subject: token.subject, storage: token.storage }
         : await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
+      this.stillConnecting(signOuts, issuer, token)
       this.found = token.name === undefined ? found : { ...found, name: token.name }
     }
     this.current = token
@@ -808,6 +813,13 @@ export class OAuthSession extends EventTarget implements TokenSource {
       const detail: PersonaChangedDetail = { previous, ...(previousStorage === undefined ? {} : { previousStorage }), connection: this.found }
       this.dispatchEvent(new CustomEvent<PersonaChangedDetail>(PERSONA_CHANGED_EVENT, { detail }))
     }
+  }
+
+  /** Refuses the tokens of a connection the person signed out of while `complete()` waited, and has them revoked. */
+  private stillConnecting(signOuts: number, issuer: IssuerMetadata, token: Token): void {
+    if (signOuts === this.signOuts) return
+    this.revoke(issuer, token)
+    throw new OAuthError('no_pending_authorization', 'The session was disconnected before the connection was complete')
   }
 
   /** The persona and storage the person connected, for a session that named no resource. */
@@ -875,6 +887,8 @@ export class OAuthSession extends EventTarget implements TokenSource {
         timeoutMs: this.options.timeoutMs,
       })
     } catch (error) {
+      // A connection made or ended while this one waited is not this answer's to drop.
+      if (this.replaced(current)) return this.token()
       // Only the token endpoint's refusal ends the connection. No network, a timeout or a server error keep the
       // refresh token for the next try, so an app opened offline is still connected once it is back online.
       if (!(error instanceof OAuthError) || error.status === undefined || error.status >= 500 || error.status === 429) return this.token()
@@ -882,9 +896,34 @@ export class OAuthSession extends EventTarget implements TokenSource {
       this.forget(true)
       return undefined
     }
+    if (this.replaced(current)) {
+      // The person signed out, here or in another tab, or connected again. A late answer must not bring the old
+      // connection back, and its tokens stop working at the server too.
+      this.revoke(issuer, next)
+      return this.token()
+    }
     this.current = { ...next, ...(current.subject === undefined ? {} : { subject: current.subject }), ...(current.name === undefined ? {} : { name: current.name }) }
     this.keep()
     return next.accessToken
+  }
+
+  /**
+   * Whether the connection a refresh started from is no longer the session's: `disconnect()` or `complete()` ran here,
+   * or another tab changed the store both share, which this session then follows.
+   */
+  private replaced(before: Token): boolean {
+    if (this.current !== before) return true
+    const { store } = this.options
+    if (store === undefined) return false
+    let kept: Kept
+    try {
+      kept = keptRecord(JSON.parse(store.getItem(this.key()) ?? 'null'))
+    } catch {
+      return false
+    }
+    if (kept.current?.refreshToken === before.refreshToken) return false
+    this.restore()
+    return true
   }
 
   /**
@@ -894,18 +933,25 @@ export class OAuthSession extends EventTarget implements TokenSource {
    *
    * The revocation is sent in the background, best effort, with `keepalive` so it survives the page closing; its outcome
    * changes nothing here. Without network the server's copy lapses on its own, when the refresh token does.
+   *
+   * It also holds against an answer still on its way: tokens of a refresh that arrive later are revoked, not kept, and
+   * a `complete()` that is still waiting rejects with `no_pending_authorization`.
    */
   disconnect(options: { keepPersona?: boolean } = {}): void {
-    const current = this.current
-    const endpoint = this.issuer?.revocationEndpoint
+    const { current, issuer } = this
+    this.signOuts += 1
     this.forget(options.keepPersona === true)
-    if (current === undefined || endpoint === undefined) return
+    if (current !== undefined && issuer !== undefined) this.revoke(issuer, current)
+  }
+
+  private revoke(issuer: IssuerMetadata, { accessToken, refreshToken }: Token): void {
+    const endpoint = issuer.revocationEndpoint
+    if (endpoint === undefined) return
     // A refresh token revokes its whole family on the server, the access token with it.
-    const { refreshToken } = current
     void revokeToken({
       endpoint,
       clientId: this.options.clientId,
-      token: refreshToken ?? current.accessToken,
+      token: refreshToken ?? accessToken,
       hint: refreshToken === undefined ? 'access_token' : 'refresh_token',
       fetch: this.options.fetch,
       timeoutMs: this.options.timeoutMs,

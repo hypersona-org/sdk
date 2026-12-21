@@ -1413,3 +1413,154 @@ describe('disconnect revokes the tokens (fake OP, RFC 7009)', () => {
     expect(op.requests.some(r => r.url.startsWith('https://attacker.example'))).toBe(false)
   })
 })
+
+describe('signing out while an answer is on its way (fake OP)', () => {
+  const memory = () => {
+    const items = new Map<string, string>()
+    return { items, getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+  }
+  const settled = () => new Promise(resolve => setTimeout(resolve, 0))
+  const revoked = (op: FakeOp) => op.requests.filter(r => r.url === `${BASE}/revoke`).map(r => new URLSearchParams(r.body).get('token'))
+
+  /** Holds the answers to one address back until `release`, after the server has already given them. */
+  const held = (op: FakeOp) => {
+    let release = () => {}
+    let arrived = () => {}
+    let address: string | undefined
+    let gate: Promise<void> = Promise.resolve()
+    let answered: Promise<void> = Promise.resolve()
+    const hold = (url: string) => {
+      address = url
+      gate = new Promise(resolve => { release = resolve })
+      answered = new Promise(resolve => { arrived = resolve })
+    }
+    const doFetch: typeof fetch = async (input, init) => {
+      const wait = gate
+      const response = await op.fetch(input, init)
+      if (String(input) === address) {
+        address = undefined
+        arrived()
+        await wait
+      }
+      return response
+    }
+    return { fetch: doFetch, hold, answered: () => answered, release: () => release() }
+  }
+
+  const setup = (options: { resource?: string } = {}) => {
+    const op = new FakeOp({ refresh: true, revocation: true })
+    const store = memory()
+    const wire = held(op)
+    const clock = { time: 1_000 }
+    const session = () => new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, ...options, fetch: wire.fetch, store, now: () => clock.time })
+    return { op, store, wire, clock, session }
+  }
+  const lastRefreshToken = (op: FakeOp) => [...op.refreshTokens.keys()].at(-1)
+
+  it('stays signed out when the refresh answers after disconnect, and revokes the late tokens', async () => {
+    const { op, store, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const before = lastRefreshToken(op)
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    s.disconnect()
+    wire.release()
+    expect(await refreshing).toBeUndefined()
+    await settled()
+    expect(s.token()).toBeUndefined()
+    expect(s.connection()).toBeUndefined()
+    expect(store.items.size).toBe(0)
+    expect(lastRefreshToken(op)).not.toBe(before)
+    expect(revoked(op)).toEqual([before, lastRefreshToken(op)])
+    expect(session().connection()).toBeUndefined()
+  })
+
+  it('stays signed out when another tab signed out during the refresh', async () => {
+    const { op, store, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const other = session()
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    other.disconnect()
+    wire.release()
+    expect(await refreshing).toBeUndefined()
+    await settled()
+    expect(s.connection()).toBeUndefined()
+    expect(store.items.size).toBe(0)
+    expect(revoked(op)).toContain(lastRefreshToken(op))
+  })
+
+  it.each(['here', 'in another tab'])('keeps a connection made %s after signing out during the refresh', async (where) => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    const late = lastRefreshToken(op)
+    const next = where === 'here' ? s : session()
+    next.disconnect()
+    await settled()
+    op.revoked = false
+    await connect(op, next)
+    const kept = lastRefreshToken(op)
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+    expect(revoked(op)).toContain(late)
+    expect(revoked(op)).not.toContain(kept)
+    op.revoked = false
+    clock.time += 3_600_001
+    expect(await session().fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('does not drop a new connection when the refresh of the old one is refused', async () => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    clock.time += 3_600_001
+    op.revoked = true
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    s.disconnect()
+    await settled()
+    op.revoked = false
+    await connect(op, s)
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    expect(session().connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+  })
+
+  it.each([
+    ['the code exchange', {}, `${BASE}/token`],
+    ['the code exchange for a named storage', { resource: RESOURCE }, `${BASE}/token`],
+    ['the identifier document', {}, SUBJECT],
+  ])('connects nothing when disconnect runs while complete() waits for %s', async (_, options, address) => {
+    const { op, store, wire, session } = setup(options)
+    const s = session()
+    const changed = vi.fn()
+    s.addEventListener('persona-changed', changed)
+    const request = await s.start()
+    wire.hold(address)
+    const completing = failure(s.complete(op.authorize(request.href)))
+    await wire.answered()
+    s.disconnect()
+    wire.release()
+    expect((await completing).code).toBe('no_pending_authorization')
+    await settled()
+    expect(s.token()).toBeUndefined()
+    expect(s.connection()).toBeUndefined()
+    expect(store.items.size).toBe(0)
+    expect(revoked(op)).toEqual([lastRefreshToken(op)])
+    expect(changed).not.toHaveBeenCalled()
+  })
+})
