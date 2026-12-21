@@ -9,3 +9,5 @@ export type { ShapeMismatchCode, PropertyBinding, PropertyKind, ShapeBinding } f
 export { OAuthError, OAuthSession, PERSONA_CHANGED_EVENT, bearerFetch, buildAuthorizationRequest, createAuthorizationMaterial, discover, exchangeCode, findStorage, parseCallback, resourceMetadataFromChallenge, verifyOpenIdNonce } from './oauth.js'
 export type { AccessRequest, AuthorizationRequest, CallbackExpectations, Connection, Discovery, DiscoverOptions, ExchangeOptions, IssuerMetadata, OAuthErrorCode, PersonaChangedDetail, PersonaMode, PkceMaterial, Prompt, ProtectedResourceMetadata, SessionOptions, SessionStore, StartOptions, Token, TokenSource } from './oauth.js'
 export { atForm, atShapeHub, compatibleWith, kindOf, registered, samePackage, sameVersion, shapeHubOf, slashForm } from './shape-iri.js'
+export { APPROVAL_RELATION, findHandle, handleDomain, handleParts, linkWith, shareOutcome, shareRequest } from './sharing.js'
+export type { FindHandleOptions, FoundHandle, SharedByMe, SharedStorage, SharedThing, SharedWithMe, ShareOptions, ShareOutcome, ShareThing, StartedShare } from './sharing.js'

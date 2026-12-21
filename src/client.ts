@@ -1,3 +1,5 @@
+import { postShare, readSharedByMe, readSharedWithMe, shareRequest } from './sharing.js'
+import type { ShareOptions, SharedByMe, SharedWithMe, StartedShare } from './sharing.js'
 import { atHubFile, kindOf, registered, sameVersion, servedBy, slashForm } from './shape-iri.js'
 import { folderTitles } from './plural.js'
 import type { Authors, CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
@@ -233,6 +235,22 @@ export interface Client {
    */
   authors(resource: string): Promise<Authors>
   shape<T>(binding: ShapeBinding<T>, options?: ShapeOptions<T>): Promise<Collection<T>>
+  /**
+   * Asks the person to share `things` with someone (THU-1175): posts an LWS access request on the person's storage and
+   * answers the page to send them to. Nothing is shared until the person confirms there; they come back to `returnTo`,
+   * which `shareOutcome` reads. Needs the app's own grant token (`auth`).
+   */
+  share(options: ShareOptions): Promise<StartedShare>
+  /**
+   * What other people share with the person, as far as this app may read it, by storage and by the sharer's handle.
+   * `permission` is false until the person lets the app see it. Open a storage with `session.visit(storage)`.
+   */
+  sharedWithMe(): Promise<SharedWithMe>
+  /**
+   * The shares this app started, newest first, as far as its grant still reads them. Whether the other person accepted
+   * is never told; keep your own marker when the person comes back with `sent`.
+   */
+  sharedByMe(): Promise<SharedByMe[]>
 }
 
 export function createClient(options: ClientOptions): Client {
@@ -276,6 +294,18 @@ export function createClient(options: ClientOptions): Client {
     },
     authors(resource) {
       return lws.authors(resource)
+    },
+    async share(shareOptions) {
+      const storage = `${base}/p/${encodeURIComponent(persona)}/storage`
+      // Only an ask that names kinds needs the storage root; the others are built without a read.
+      const root = shareOptions.things.some(thing => !('item' in thing) && !('collection' in thing)) ? (await lws.storage(base, persona)).root : storage
+      return postShare(doFetch, base, persona, shareRequest(storage, root, shareOptions))
+    },
+    sharedWithMe() {
+      return readSharedWithMe(doFetch, base, persona)
+    },
+    sharedByMe() {
+      return readSharedByMe(doFetch, base, persona)
     },
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
       const title = folderTitles(binding.name, shapeOptions.container)[0]!
