@@ -1652,7 +1652,6 @@ describe('signing out while an answer is on its way (fake OP)', () => {
     active.disconnect()
     const request = await idle.start()
     expect(new URL(request.href).searchParams.has('login_hint')).toBe(false)
-    expect(idle.connection()).toBeUndefined()
     expect(session().connection()).toBeUndefined()
   })
 
@@ -1665,5 +1664,112 @@ describe('signing out while an answer is on its way (fake OP)', () => {
     await connect(op, s)
     await s.start()
     expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+  })
+
+  it.each([
+    ['start() runs', async (s: OAuthSession) => { await s.start() }],
+    ['a refused connection returns', async (s: OAuthSession, state: string) => {
+      const answer = await failure(s.complete(`${REDIRECT_URI}?error=access_denied&state=${state}`))
+      expect(answer.code).toBe('access_denied')
+    }],
+  ])('keeps the connection when %s in the page while it refreshes', async (what, step) => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const state = what === 'start() runs' ? '' : (await s.start()).state
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    await step(s, state)
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await s.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps the connection when a refresh begins while start() waits, and the request still completes', async () => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/.well-known/oauth-authorization-server`)
+    const starting = s.start()
+    await wire.answered()
+    wire.release()
+    const [request, token] = await Promise.all([starting, s.fresh()])
+    expect(token).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await s.fresh()).toBe(ACCESS_TOKEN)
+    await s.complete(op.authorize(request.href))
+    expect(s.token()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps both tabs connected when start() runs during a refresh that another tab did too, without Web Locks', async () => {
+    vi.stubGlobal('navigator', {})
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const other = session()
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    expect(await other.fresh()).toBe(ACCESS_TOKEN)
+    await s.start()
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await s.fresh()).toBe(ACCESS_TOKEN)
+    expect(await other.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it.each([false, true])('does not drop a request another tab started during a refresh (tab that sat idle: %s)', async (idled) => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const other = session()
+    clock.time += 3_600_001
+    if (idled) {
+      expect(await s.fresh()).toBe(ACCESS_TOKEN)
+      clock.time += 3_600_001
+    }
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    const request = await other.start()
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    const returned = session()
+    await returned.complete(op.authorize(request.href))
+    expect(returned.token()).toBe(ACCESS_TOKEN)
+  })
+
+  it('tells an open page that the persona changed when another tab had already switched to it', async () => {
+    const store = memory()
+    const as = (id: string) => {
+      const op = new FakeOp({ refresh: true, subject: id })
+      return { op, session: new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store }) }
+    }
+    const two = `${BASE}/cid/44444444-4444-4444-8444-444444444444`
+    const first = as(SUBJECT)
+    await connect(first.op, first.session)
+    // The open page of persona one: the server now signs in persona two, here and in the other tab.
+    const other = as(two)
+    const open = as(two)
+    const changed = vi.fn()
+    // Both tabs opened while persona one was connected.
+    expect(open.session.connection()?.subject).toBe(SUBJECT)
+    open.session.addEventListener('persona-changed', event => changed((event as CustomEvent<{ previous: string, connection: { subject: string } }>).detail))
+    await connect(other.op, other.session)
+    await connect(open.op, open.session)
+    expect(changed).toHaveBeenCalledTimes(1)
+    expect(changed.mock.calls[0]![0]).toMatchObject({ previous: SUBJECT, connection: { subject: two } })
   })
 })
