@@ -653,6 +653,8 @@ export class OAuthSession extends EventTarget implements TokenSource {
   private refreshing?: Promise<string | undefined>
   /** How often `disconnect()` ran, so `complete()` can tell that the person signed out while it waited. */
   private signOuts = 0
+  /** Whether the store took the last write. One that refuses says nothing about what other tabs did. */
+  private stored = true
 
   constructor(options: SessionOptions) {
     super()
@@ -685,7 +687,9 @@ export class OAuthSession extends EventTarget implements TokenSource {
       } else {
         store.setItem(this.key(), JSON.stringify(kept))
       }
+      this.stored = true
     } catch {
+      this.stored = false
       // A store that refuses (private mode, quota) leaves the session in memory only.
     }
   }
@@ -706,12 +710,30 @@ export class OAuthSession extends EventTarget implements TokenSource {
     }
     this.issuer = kept.issuer
     this.pending = kept.pending
+    this.adopt(kept)
+    // A persona kept under `remember` leaves the store once the session no longer remembers one.
+    if (kept.persona !== undefined && this.remembered === undefined) this.keep()
+  }
+
+  private adopt(kept: Kept): void {
     this.current = kept.current
     this.found = kept.found
     this.remembered = this.remembers() ? kept.persona : undefined
     this.rememberedStorage = this.remembered === undefined ? undefined : kept.storage
-    // A persona kept under `remember` leaves the store once the session no longer remembers one.
-    if (kept.persona !== undefined && this.remembered === undefined) this.keep()
+  }
+
+  /**
+   * Takes over the connection in the store, which another tab may have renewed, changed or ended since this one last
+   * read it. Without this, the next write would put this tab's older tokens back over it.
+   */
+  private follow(): void {
+    const { store } = this.options
+    if (store === undefined || !this.stored) return
+    try {
+      this.adopt(keptRecord(JSON.parse(store.getItem(this.key()) ?? 'null')))
+    } catch {
+      // A store that can't be read changes nothing.
+    }
   }
 
   /**
@@ -722,6 +744,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
   async start(options: StartOptions | string = {}): Promise<AuthorizationRequest> {
     const asked = typeof options === 'string' ? { resourceMetadata: options } : options
     const { resourceMetadata } = asked
+    this.follow()
     const loginHint = asked.loginHint ?? this.remembered
     const prompt: Prompt[] = []
     if (asked.persona === 'ask' || (this.options.resource === undefined && this.options.persona === 'ask')) prompt.push('select_account')
@@ -755,6 +778,8 @@ export class OAuthSession extends EventTarget implements TokenSource {
     const href = options.access === undefined
       ? request.href
       : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs)
+    // Another tab may have written while this one waited for the server.
+    this.follow()
     this.pending = { material, nonce }
     this.keep()
     return { ...request, href }
@@ -765,6 +790,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
     if (pending === undefined || issuer === undefined) {
       throw new OAuthError('no_pending_authorization', 'No authorization is in progress')
     }
+    this.follow()
     const previous = this.remembered ?? this.found?.subject
     const previousStorage = this.remembered === undefined ? this.found?.storage : this.rememberedStorage ?? this.found?.storage
     // A state is single use: it is spent once the callback proves it, whatever follows.

@@ -1612,4 +1612,58 @@ describe('signing out while an answer is on its way (fake OP)', () => {
     expect(revoked(op)).toEqual([lastRefreshToken(op)])
     expect(changed).not.toHaveBeenCalled()
   })
+
+  it.each(['start', 'complete'])('does not put spent tokens back when %s runs in a tab that sat idle', async (step) => {
+    const { op, clock, session } = setup()
+    const active = session()
+    await connect(op, active)
+    const idle = session()
+    const early = step === 'complete' ? await idle.start() : undefined
+    clock.time += 3_600_001
+    expect(await active.fresh()).toBe(ACCESS_TOKEN)
+    if (early === undefined) await idle.start()
+    else await failure(idle.complete(op.authorize(early.href).replace('code=', 'code=wrong-')))
+    clock.time += 3_600_001
+    expect(await active.fresh()).toBe(ACCESS_TOKEN)
+    expect(await session().fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps a renewal that another tab wrote while start() waited for the server', async () => {
+    const { op, wire, clock, session } = setup()
+    const active = session()
+    await connect(op, active)
+    const idle = session()
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/.well-known/oauth-authorization-server`)
+    const starting = idle.start()
+    await wire.answered()
+    expect(await active.fresh()).toBe(ACCESS_TOKEN)
+    wire.release()
+    await starting
+    clock.time += 3_600_001
+    expect(await active.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('does not bring back a connection or name a persona that another tab signed out of when start() runs', async () => {
+    const { op, session } = setup()
+    const active = session()
+    await connect(op, active)
+    const idle = session()
+    active.disconnect()
+    const request = await idle.start()
+    expect(new URL(request.href).searchParams.has('login_hint')).toBe(false)
+    expect(idle.connection()).toBeUndefined()
+    expect(session().connection()).toBeUndefined()
+  })
+
+  it.each([
+    ['refuses writes', { getItem: () => null, setItem: () => { throw new Error('quota') }, removeItem: () => {} }],
+    ['refuses everything', { getItem: () => { throw new Error('denied') }, setItem: () => { throw new Error('denied') }, removeItem: () => { throw new Error('denied') } }],
+  ])('keeps its connection through start() when the store %s', async (_, store) => {
+    const op = new FakeOp({ refresh: true })
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store })
+    await connect(op, s)
+    await s.start()
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+  })
 })
