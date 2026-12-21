@@ -17,6 +17,8 @@ export const APPROVAL_RELATION = 'https://hypersona.org/ns#approval'
 const MOST_THINGS = 20
 const MOST_KINDS = 20
 const MOST_STATE = 500
+/** The longest title the server gives a shared thing. */
+const MOST_TITLE = 200
 /** A handle's name, as the server takes it: 3 to 30 of a to z and digits, single hyphens inside. */
 const NAME = /^(?=.{3,30}$)[a-z0-9]+(?:-[a-z0-9]+)*$/u
 const DOMAIN = /^[a-z0-9.-]+\.[a-z]{2,}$/u
@@ -253,11 +255,15 @@ export function shareOutcome(url: string, expected: { issuer: string, state?: st
   return { outcome, ...(state === undefined ? {} : { state }) }
 }
 
-/** One thing shared with the person, as far as the app may read it. Kinds are shape IRIs by major version. */
+/**
+ * One thing shared with the person, as far as the app may read it. Kinds are shape IRIs by major version. A collection
+ * or item may carry the sharer's `title` for it, at most 200 characters: another person's words, so show them as text
+ * only. It is often absent (no name, nothing in it the app may read): have a fallback.
+ */
 export type SharedThing =
   | { scope: 'kinds', kinds: string[] }
-  | { scope: 'collection', collection: string, kinds?: string[] }
-  | { scope: 'item', item: string }
+  | { scope: 'collection', collection: string, kinds?: string[], title?: string }
+  | { scope: 'item', item: string, title?: string }
 
 /** What one other persona shares with the person. */
 export interface SharedStorage {
@@ -292,11 +298,12 @@ function sharedStorage(value: unknown): SharedStorage[] {
 }
 
 function sharedThing(value: unknown): SharedThing[] {
-  const thing = value as { scope?: unknown, kinds?: unknown, collection?: unknown, item?: unknown }
+  const thing = value as { scope?: unknown, kinds?: unknown, collection?: unknown, item?: unknown, title?: unknown }
   const kinds = Array.isArray(thing?.kinds) ? thing.kinds.filter((kind): kind is string => typeof kind === 'string') : undefined
-  if (thing?.scope === 'item' && typeof thing.item === 'string') return [{ scope: 'item', item: thing.item }]
+  const titled = typeof thing?.title === 'string' && thing.title.trim() !== '' ? { title: thing.title.slice(0, MOST_TITLE) } : {}
+  if (thing?.scope === 'item' && typeof thing.item === 'string') return [{ scope: 'item', item: thing.item, ...titled }]
   if (thing?.scope === 'collection' && typeof thing.collection === 'string') {
-    return [{ scope: 'collection', collection: thing.collection, ...(kinds === undefined ? {} : { kinds }) }]
+    return [{ scope: 'collection', collection: thing.collection, ...(kinds === undefined ? {} : { kinds }), ...titled }]
   }
   if (thing?.scope === 'kinds' && kinds !== undefined) return [{ scope: 'kinds', kinds }]
   return []
