@@ -1,7 +1,6 @@
 package org.hypersona.client
 
 import io.ktor.http.URLBuilder
-import io.ktor.http.URLParserException
 import io.ktor.http.Url
 import io.ktor.http.encodeURLParameter
 
@@ -25,7 +24,8 @@ internal class Address private constructor(val text: String, private val url: Ur
             if (UNSAFE.containsMatchIn(text) || !ABSOLUTE.matches(text)) return null
             val url = try {
                 Url(text)
-            } catch (_: URLParserException) {
+            } catch (_: Exception) {
+                // Ktor has one exception for a bad address and another for a bad percent escape.
                 return null
             }
             val local = url.host == "localhost" || url.host == "127.0.0.1" || url.host.endsWith(".test")

@@ -5,8 +5,10 @@ package org.hypersona.client
  * it can use the connection: keep it in the Keychain on iPhone, and encrypted with a Keystore key on Android, and
  * leave it out of backups.
  *
- * The session calls these from a background thread, one at a time. A store that fails to write leaves the session
- * working in memory.
+ * The calls come one at a time and block their caller, often the app's main thread: [read] once, on the thread that
+ * makes the [HypersonaClient], and [write] and [clear] on the thread of the call that changes the session. So keep them
+ * short, and never wait for the person, such as for a fingerprint. A store that fails leaves the session working in
+ * memory.
  */
 public interface SessionStore {
     /** The record kept last, or null. */

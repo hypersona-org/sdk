@@ -28,8 +28,8 @@ From Swift the same calls are `try await`. Complete apps: [Android](sample-andro
 What the client takes care of:
 
 - **Sign-in.** The request goes straight to the server (PAR, with PKCE), so the address in the browser holds the client id and a reference only. The callback must carry this sign-in's `state` and name this server.
-- **Tokens.** The app never sees one. An access token is refreshed a minute before it lapses, once for all requests that wait for it, and a screen that closes does not lose the next refresh token. Tokens go to the person's own storage on the Hypersona server and nowhere else, and no redirect is followed.
-- **Changes by others.** `update` and `delete` fail with `ErrorCodes.CHANGED` when the to-do changed since it was read. `update` keeps every field another app wrote.
+- **Tokens.** The app never sees one. An access token is refreshed a minute before it lapses, once for all requests that wait for it, and a screen that closes does not lose the next refresh token or stop a sign-out. Tokens go to the person's own storage on the Hypersona server and nowhere else, and no redirect is followed.
+- **Changes by others.** `update` and `delete` fail with `ErrorCodes.CHANGED` when the to-do changed since it was read. `update` keeps the fields another app wrote. Only when `done` changes does it also set or remove `endTime` and remove `status` and `statusGroup`, which would say otherwise.
 - **Errors.** Every call throws `HypersonaException` with a `code`, and the server's own sentence as its message where the server gave one.
 
 What it does not do yet:

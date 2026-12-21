@@ -8,6 +8,8 @@ import io.ktor.http.headersOf
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonNull
@@ -81,6 +83,16 @@ class SessionTest {
         assertEquals(ErrorCodes.STATE_MISMATCH, codeOf { session.complete(forged) })
         assertEquals(ErrorCodes.STATE_MISMATCH, codeOf { session.complete("$callback&state=forged") })
         assertTrue(server.sent("/oauth/token").isEmpty())
+        session.complete(callback)
+    }
+
+    @Test
+    fun aCallbackThatCannotBeReadLeavesTheSignInOpen() = runTest {
+        val callback = server.approve(session.start())
+
+        for (query in listOf("?state=%", "?code=%", "?%", "?a=%e", "?a=%zz", "", "?")) {
+            assertEquals(ErrorCodes.STATE_MISMATCH, codeOf { session.complete(REDIRECT_URI + query) }, query)
+        }
         session.complete(callback)
     }
 
@@ -329,6 +341,57 @@ class SessionTest {
         assertEquals(ErrorCodes.LOGIN_REQUIRED, codeOf { session.authorize() })
         session.start()
         assertNull(server.sent("/oauth/par").last().form["login_hint"])
+    }
+
+    @Test
+    fun aScreenThatClosesDoesNotStopTheSignOut() = runTest {
+        for ((path, lapsed) in listOf("/oauth/token" to true, "/oauth/revoke" to false)) {
+            server.instead = null
+            phone.signIn()
+            if (lapsed) phone.fiveMinutesLater()
+            val revoked = server.sent("/oauth/revoke").size
+            val reached = CompletableDeferred<Unit>()
+            val answer = CompletableDeferred<Unit>()
+            server.instead = { seen ->
+                if (seen.url.endsWith(path)) {
+                    reached.complete(Unit)
+                    answer.await()
+                }
+                null
+            }
+            // The refresh holds the turn, so the sign-out has to wait for it.
+            val refresh = launch { session.authorize() }
+            if (lapsed) reached.await()
+            val screen = launch { session.disconnect() }
+            if (lapsed) testScheduler.runCurrent() else reached.await()
+            screen.cancel()
+            answer.complete(Unit)
+            refresh.join()
+            screen.join()
+
+            assertNull(session.connection, path)
+            assertNull(phone.store.read(), path)
+            assertEquals(revoked + 1, server.sent("/oauth/revoke").size, path)
+        }
+    }
+
+    @Test
+    fun aScreenThatIsAlreadyClosingStillSignsOut() = runTest {
+        phone.signIn()
+        launch {
+            coroutineContext.cancel()
+            session.disconnect()
+        }.join()
+
+        assertNull(session.connection)
+        assertEquals(1, server.sent("/oauth/revoke").size)
+    }
+
+    @Test
+    fun closingEndsTheHttpEngineToo() = runTest {
+        phone.client.close()
+
+        assertFalse(server.engine.isActive)
     }
 
     @Test

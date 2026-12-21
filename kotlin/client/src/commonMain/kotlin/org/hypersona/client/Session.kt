@@ -118,15 +118,21 @@ public class Session internal constructor(
 
     /**
      * Signs out: forgets the tokens and the persona here first, then asks the server to revoke them (RFC 7009). Without
-     * a network the server's copy lapses on its own.
+     * a network the server's copy lapses on its own. A screen that closes does not stop it.
      */
     @Throws(CancellationException::class)
-    public suspend fun disconnect(): Unit = turn.withLock {
-        val before = kept
-        keep(Kept())
-        val endpoint = before.issuer?.revocationEndpoint?.let(Address::parse)
-        val tokens = before.signedIn?.tokens
-        if (endpoint == null || tokens == null) return@withLock
+    public suspend fun disconnect(): Unit = withContext(NonCancellable) {
+        // The wait for a refresh that is under way is inside too, or closing the screen would keep the person signed in.
+        turn.withLock {
+            val before = kept
+            keep(Kept())
+            revoke(before)
+        }
+    }
+
+    private suspend fun revoke(before: Kept) {
+        val endpoint = before.issuer?.revocationEndpoint?.let(Address::parse) ?: return
+        val tokens = before.signedIn?.tokens ?: return
         // A refresh token takes its whole family with it, the access token included.
         val (token, hint) = tokens.refresh?.let { it to "refresh_token" } ?: (tokens.access to "access_token")
         val form = formBody("token" to token, "token_type_hint" to hint, "client_id" to config.clientId)
@@ -310,7 +316,12 @@ private class Record(val server: String, val clientId: String, val kept: Kept)
 
 /** The parameters of the address the browser returned to. */
 private class Callback(address: String) {
-    private val parameters = parseQueryString(address.substringBefore('#').substringAfter('?', ""))
+    private val parameters = try {
+        parseQueryString(address.substringBefore('#').substringAfter('?', ""))
+    } catch (_: Exception) {
+        // Any app or web page can open the app's scheme, so a callback can hold anything, a bad percent escape too.
+        throw HypersonaException(ErrorCodes.STATE_MISMATCH, "The callback cannot be read")
+    }
 
     /** A parameter that is there once; one sent twice is as good as missing. */
     operator fun get(name: String): String? = parameters.getAll(name)?.singleOrNull()

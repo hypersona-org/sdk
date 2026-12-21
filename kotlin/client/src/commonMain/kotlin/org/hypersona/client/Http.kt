@@ -6,7 +6,7 @@ import io.ktor.client.plugins.HttpTimeout
 import io.ktor.client.request.header
 import io.ktor.client.request.request
 import io.ktor.client.request.setBody
-import io.ktor.client.statement.bodyAsText
+import io.ktor.client.statement.readRawBytes
 import io.ktor.http.ContentType
 import io.ktor.http.Headers
 import io.ktor.http.HttpHeaders
@@ -18,6 +18,7 @@ import kotlinx.serialization.json.Json
 import kotlinx.serialization.json.JsonElement
 import kotlinx.serialization.json.JsonObject
 import kotlinx.serialization.json.JsonPrimitive
+import kotlin.coroutines.cancellation.CancellationException
 
 internal class Answer(val status: Int, private val headers: Headers, val body: String) {
     val ok: Boolean get() = status in 200..299
@@ -32,7 +33,7 @@ internal class Answer(val status: Int, private val headers: Headers, val body: S
  * Every request of the library goes through here: no redirect is followed, since it could carry a token or a code to
  * another party, and nothing waits longer than [TIMEOUT_MS].
  */
-internal class Http(engine: HttpClientEngine) {
+internal class Http(private val engine: HttpClientEngine) {
     private val client = HttpClient(engine) {
         followRedirects = false
         expectSuccess = false
@@ -59,10 +60,15 @@ internal class Http(engine: HttpClientEngine) {
                 setBody(TextContent(body, type))
             }
         }
-        Answer(response.status.value, response.headers, response.bodyAsText())
+        // Always UTF-8, as JSON is, so an odd Content-Type changes nothing.
+        Answer(response.status.value, response.headers, response.readRawBytes().decodeToString())
     } catch (_: IOException) {
         // The cause is left out: its message can hold the full address.
         throw HypersonaException(ErrorCodes.UNREACHABLE, "The server could not be reached")
+    } catch (error: CancellationException) {
+        throw error
+    } catch (_: Exception) {
+        throw invalidResponse("The server's answer could not be read")
     }
 
     suspend fun getJson(address: Address): Answer = send(HttpMethod.Get, address, mapOf(HttpHeaders.Accept to JSON))
@@ -70,7 +76,11 @@ internal class Http(engine: HttpClientEngine) {
     suspend fun postForm(address: Address, form: String): Answer =
         send(HttpMethod.Post, address, mapOf(HttpHeaders.Accept to JSON), form, FORM)
 
-    fun close(): Unit = client.close()
+    /** Ktor closes only an engine it made itself. */
+    fun close() {
+        client.close()
+        engine.close()
+    }
 
     companion object {
         const val JSON = "application/json"

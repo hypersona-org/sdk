@@ -79,7 +79,7 @@ internal class Lws(private val session: Session, private val http: Http) {
     /** The address, checked to be in the persona's own storage: a token goes nowhere else. */
     private fun within(authorized: Authorized, iri: String): Address {
         val root = root(authorized)
-        return Address.parse(iri)?.takeIf { iri.startsWith(root) && DOTS !in it.path }
+        return Address.parse(iri)?.takeIf { iri.startsWith(root) && !it.climbs() }
             ?: throw HypersonaException(ErrorCodes.INVALID_REQUEST, "The address is not in the connected storage")
     }
 
@@ -91,11 +91,17 @@ internal class Lws(private val session: Session, private val http: Http) {
 
     private companion object {
         const val JSON_LD = "application/ld+json"
-        const val DOTS = "/.."
 
         fun conformsTo(shape: String) = "<$shape>; rel=\"http://purl.org/dc/terms/conformsTo\""
     }
 }
+
+private val ENCODED_DOT = Regex("%2e", RegexOption.IGNORE_CASE)
+private val ENCODED_SLASH = Regex("%2f", RegexOption.IGNORE_CASE)
+
+/** Whether the path has a `.` or `..` in it, plain or encoded: an HTTP stack resolves both to another folder. */
+private fun Address.climbs(): Boolean =
+    path.replace(ENCODED_DOT, ".").replace(ENCODED_SLASH, "/").split('/').any { it == "." || it == ".." }
 
 private val CHALLENGE_ERROR = Regex("""(?:^|[\s,])error="([A-Za-z0-9_.-]{1,64})"""")
 private val CHALLENGE_DETAIL = Regex("""(?:^|[\s,])error_description="([^"\\]*)"""")

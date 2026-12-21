@@ -154,11 +154,33 @@ class TodosTest {
     fun sendsTheTokenToThePersonasStorageOnly() = runTest {
         phone.signIn()
         val before = server.seen.size
-        val elsewhere = listOf("https://evil.test/p/persona-1/r/1", "$BASE/p/persona-2/r/1", "${ROOT}../persona-2/r/1", "$BASE/p/persona-1", "r/1")
+        val elsewhere = listOf("https://evil.test/p/persona-1/r/1", "$BASE/p/persona-2/r/1", "${ROOT}../persona-2/r/1", "$BASE/p/persona-1", "r/1") +
+            listOf("%2e%2e/other/r/1", "%2E%2E/%2e%2e/api/admin/personas", ".%2e/other/r/1", "r/%2e/1", "r/..%2f..%2fother", "r/1?%").map { ROOT + it } +
+            "https://evil.test/?%"
         for (iri in elsewhere) {
             assertEquals(ErrorCodes.INVALID_REQUEST, failure { todos.read(iri) }.code, iri)
         }
         assertEquals(before, server.seen.size)
+    }
+
+    @Test
+    fun readsAnAnswerWhateverItsContentTypeSays() = runTest {
+        phone.signIn()
+        val iri = todos.create("Dust").iri
+        for (type in listOf("nonsense", "application/ld+json; charset=nonsense", "")) {
+            server.instead = {
+                respond(document("name" to "Caf\u00e9").toString(), HttpStatusCode.OK, headersOf(HttpHeaders.ContentType to listOf(type), HttpHeaders.ETag to listOf("\"1\"")))
+            }
+            assertEquals("Caf\u00e9", todos.read(iri).name, type)
+        }
+    }
+
+    @Test
+    fun saysThatAnAnswerCannotBeRead() = runTest {
+        phone.signIn()
+        server.instead = { throw IllegalStateException("broken") }
+
+        assertEquals(ErrorCodes.INVALID_RESPONSE, failure { todos.read("${ROOT}r/1") }.code)
     }
 
     @Test
