@@ -7,6 +7,7 @@ Typegen (`hypersona typegen`, `generateShapeModule`) reads the JSON Schema and J
 | --- | --- | --- | --- |
 | string | supported |  | The `todo` 1.0.0 shape gives a required `name: string`. |
 | date-time string | supported |  | A string with `format: date-time` and the pattern beside it is accepted. The emitted type is `string`. |
+| date string | supported |  | A string with `format: date`, or one without a format whose context term has `@type` `xsd:date`, as ShapeHub serves it. It is written as an `xsd:date`. The emitted type is `string`. |
 | string enumeration | supported |  | A local `$ref` to a string enum becomes a union of short names. The full IRI is not a member of that type. |
 | required property | supported |  | A property listed in `required` is emitted without `?`. |
 | optional property (0..1) | supported |  | A property absent from `required` is emitted as optional (`endTime?: string`). |
