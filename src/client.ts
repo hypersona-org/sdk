@@ -1,5 +1,5 @@
-import { postShare, readSharedWithMe, shareRequest } from './sharing.js'
-import type { ShareOptions, SharedWithMe, StartedShare } from './sharing.js'
+import { postShare, readSharedByMe, readSharedWithMe, shareRequest } from './sharing.js'
+import type { ShareOptions, SharedByMe, SharedWithMe, StartedShare } from './sharing.js'
 import { atHubFile, kindOf, registered, sameVersion, servedBy, slashForm } from './shape-iri.js'
 import { folderTitles } from './plural.js'
 import type { Authors, CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
@@ -246,6 +246,11 @@ export interface Client {
    * `permission` is false until the person lets the app see it. Open a storage with `session.visit(storage)`.
    */
   sharedWithMe(): Promise<SharedWithMe>
+  /**
+   * The shares this app started, newest first, as far as its grant still reads them. Whether the other person accepted
+   * is never told; keep your own marker when the person comes back with `sent`.
+   */
+  sharedByMe(): Promise<SharedByMe[]>
 }
 
 export function createClient(options: ClientOptions): Client {
@@ -298,6 +303,9 @@ export function createClient(options: ClientOptions): Client {
     },
     sharedWithMe() {
       return readSharedWithMe(doFetch, base, persona)
+    },
+    sharedByMe() {
+      return readSharedByMe(doFetch, base, persona)
     },
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
       const title = folderTitles(binding.name, shapeOptions.container)[0]!

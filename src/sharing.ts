@@ -309,6 +309,37 @@ function sharedThing(value: unknown): SharedThing[] {
   return []
 }
 
+/** One share the app started, as far as its grant still reads what it shares. */
+export interface SharedByMe {
+  /** The handle the person shared with: present only when they kept the one the app filled in. */
+  to?: { handle: string }
+  things: (SharedThing & { rights: ('look' | 'change')[] })[]
+}
+
+/**
+ * Reads `GET {base}/p/{persona}/shared-by-me` with the app's own token: the shares this app started, newest first. It
+ * says nothing of whether the other person accepted, and an entry leaves the list 44 days after it was sent.
+ */
+export async function readSharedByMe(doFetch: typeof fetch, base: string, persona: string): Promise<SharedByMe[]> {
+  const response = await doFetch(`${base}/p/${encodeURIComponent(persona)}/shared-by-me`, { cache: 'no-store', headers: { Accept: 'application/json' } })
+  if (!response.ok) throw new LwsError(await problemOf(response, 'The shares this app started could not be read'))
+  const body = await response.json() as { shared?: unknown }
+  return Array.isArray(body.shared) ? body.shared.flatMap(startedShare) : []
+}
+
+function startedShare(value: unknown): SharedByMe[] {
+  const entry = value as { to?: { handle?: unknown }, things?: unknown }
+  if (entry === null || typeof entry !== 'object') return []
+  const things = Array.isArray(entry.things)
+    ? entry.things.flatMap((thing: { rights?: unknown }) => {
+        const rights = Array.isArray(thing?.rights) ? thing.rights.filter((right): right is 'look' | 'change' => right === 'look' || right === 'change') : []
+        return sharedThing(thing).map(read => ({ ...read, rights }))
+      })
+    : []
+  const handle = typeof entry.to?.handle === 'string' ? entry.to.handle : undefined
+  return [{ ...(handle === undefined ? {} : { to: { handle } }), things }]
+}
+
 /** The target of the `Link` with relation `rel`, from one `Link` header. */
 export function linkWith(header: string | null, rel: string): string | undefined {
   if (header === null) return undefined

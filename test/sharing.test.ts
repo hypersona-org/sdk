@@ -253,6 +253,28 @@ describe('client.sharedWithMe', () => {
   })
 })
 
+describe('client.sharedByMe', () => {
+  it('reads the shares the app started, with rights, and the handle only when given', async () => {
+    const { fetch, sent } = recording(() => new Response(JSON.stringify({
+      shared: [
+        { to: { handle: 'sam' }, things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change', 'own'] }] },
+        { things: [{ scope: 'item', item: `${ROOT}/a`, rights: ['look'] }, { scope: 'nope' }] },
+        7,
+      ],
+    }), { status: 200 }))
+    expect(await createClient({ base: BASE, persona: PERSONA, fetch }).sharedByMe()).toEqual([
+      { to: { handle: 'sam' }, things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change'] }] },
+      { things: [{ scope: 'item', item: `${ROOT}/a`, rights: ['look'] }] },
+    ])
+    expect(sent[0]!.url).toBe(`${BASE}/p/${PERSONA}/shared-by-me`)
+  })
+
+  it('throws a refusal, such as 404 while sharing is off', async () => {
+    const { fetch } = recording(() => new Response('', { status: 404 }))
+    expect((await refused(createClient({ base: BASE, persona: PERSONA, fetch }).sharedByMe())).problem.status).toBe(404)
+  })
+})
+
 describe('linkWith', () => {
   it('finds the link by relation among several', () => {
     const header = `<https://a.example/x>; rel="next", <https://a.example/y>; rel="other ${APPROVAL_RELATION}"`
