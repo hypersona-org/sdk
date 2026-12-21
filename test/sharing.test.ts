@@ -89,10 +89,11 @@ describe('findHandle', () => {
 describe('handleParts', () => {
   it('reads @name, name, name@domain and acct:', () => {
     const on = { issuer: ISSUER }
-    expect(handleParts('@a.b', on)).toEqual({ name: 'a.b', domain: 'hypersona.org' })
-    expect(handleParts('acct:A@Example.org', on)).toEqual({ name: 'a', domain: 'example.org' })
-    expect(handleParts('a@b', on)).toBeUndefined()
-    expect(handleParts('-a', on)).toBeUndefined()
+    expect(handleParts('@noor-2', on)).toEqual({ name: 'noor-2', domain: 'hypersona.org' })
+    expect(handleParts('acct:Sam@Example.org', on)).toEqual({ name: 'sam', domain: 'example.org' })
+    expect(handleParts('sam@b', on)).toBeUndefined()
+    for (const name of ['ab', 'a'.repeat(31), '-sam', 'sam-', 'sa--m', 'a.b.c', 'sam_x']) expect(handleParts(name, on), name).toBeUndefined()
+    expect(handleParts('a'.repeat(30), on)?.name).toBe('a'.repeat(30))
   })
 })
 

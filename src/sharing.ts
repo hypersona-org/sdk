@@ -17,8 +17,8 @@ export const APPROVAL_RELATION = 'https://hypersona.org/ns#approval'
 const MOST_THINGS = 20
 const MOST_KINDS = 20
 const MOST_STATE = 500
-/** A handle's name, as the server reads it: letters, digits, dots, dashes and underscores. */
-const NAME = /^[a-z0-9][a-z0-9._-]{0,62}$/u
+/** A handle's name, as the server takes it: 3 to 30 of a to z and digits, single hyphens inside. */
+const NAME = /^(?=.{3,30}$)[a-z0-9]+(?:-[a-z0-9]+)*$/u
 const DOMAIN = /^[a-z0-9.-]+\.[a-z]{2,}$/u
 
 /** Someone found by their handle. */
