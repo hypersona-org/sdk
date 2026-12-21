@@ -37,7 +37,7 @@ echo "== The sample starts on the simulator"
 xcrun simctl install "$phone" "$out/TodoSample.app"
 xcrun simctl launch "$phone" org.hypersona.sample
 sleep 5
-xcrun simctl spawn "$phone" launchctl list | grep -q org.hypersona.sample
+xcrun simctl spawn "$phone" launchctl list | grep org.hypersona.sample >/dev/null
 echo "ok: still running after 5 seconds"
 
 echo "== Size on the iPhone, stripped"

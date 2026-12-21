@@ -55,6 +55,8 @@ sample-ios/check.sh                          # the Swift sample, await from Swif
 
 On Linux, `./gradlew :client:compileKotlinIosArm64` still type-checks the iPhone code. CI runs all of these except the first in [kotlin.yml](../.github/workflows/kotlin.yml), and the first for SonarQube Cloud in [sonar.yml](../.github/workflows/sonar.yml). The tests use a fake server in memory, so they say nothing about the real one.
 
+Dependency versions are locked. After a change to `gradle/libs.versions.toml`, run `./gradlew lockDependencies --write-locks` and commit the lock files.
+
 A commit that touches only `kotlin/` stays out of the TypeScript release (`exclude-paths` in `release-please-config.json`). One that touches other files too needs a type that makes no release, such as `chore(kotlin):`.
 
 ## The bridge to Swift
