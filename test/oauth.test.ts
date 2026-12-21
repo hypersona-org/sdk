@@ -1332,7 +1332,7 @@ describe('disconnect revokes the tokens (fake OP, RFC 7009)', () => {
     expect(sent[0]!.headers.has('Authorization')).toBe(false)
     const init = inits.find(i => i.url === `${BASE}/revoke`)!.init
     expect(init).toMatchObject({ method: 'POST', credentials: 'omit', redirect: 'error', keepalive: true, cache: 'no-store' })
-    expect(op.revoked).toBe(true)
+    expect(op.ended(refreshToken)).toBe(true)
   })
 
   it('sends the access token when the connection has no refresh token', async () => {
@@ -1448,10 +1448,10 @@ describe('signing out while an answer is on its way (fake OP)', () => {
   }
 
   const setup = (options: { resource?: string } = {}) => {
-    const op = new FakeOp({ refresh: true, revocation: true })
+    const clock = { time: 1_000 }
+    const op = new FakeOp({ refresh: true, revocation: true, now: () => clock.time })
     const store = memory()
     const wire = held(op)
-    const clock = { time: 1_000 }
     const session = () => new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, ...options, fetch: wire.fetch, store, now: () => clock.time })
     return { op, store, wire, clock, session }
   }
@@ -1508,18 +1508,59 @@ describe('signing out while an answer is on its way (fake OP)', () => {
     const next = where === 'here' ? s : session()
     next.disconnect()
     await settled()
-    op.revoked = false
     await connect(op, next)
     const kept = lastRefreshToken(op)
     wire.release()
     expect(await refreshing).toBe(ACCESS_TOKEN)
     await settled()
     expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
-    expect(revoked(op)).toContain(late)
-    expect(revoked(op)).not.toContain(kept)
-    op.revoked = false
+    expect(op.ended(late)).toBe(true)
+    expect(op.ended(kept)).toBe(false)
     clock.time += 3_600_001
     expect(await session().fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps both tabs connected when they refresh at the same moment without Web Locks', async () => {
+    const { op, clock, session } = setup()
+    const first = session()
+    await connect(op, first)
+    const second = session()
+    clock.time += 3_600_001
+    expect(await Promise.all([first.fresh(), second.fresh()])).toEqual([ACCESS_TOKEN, ACCESS_TOKEN])
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await first.fresh()).toBe(ACCESS_TOKEN)
+    expect(await second.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps both tabs connected when one refreshes while the answer to the other is slow', async () => {
+    const { op, wire, clock, session } = setup()
+    const slow = session()
+    await connect(op, slow)
+    const quick = session()
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = slow.fresh()
+    await wire.answered()
+    expect(await quick.fresh()).toBe(ACCESS_TOKEN)
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await slow.fresh()).toBe(ACCESS_TOKEN)
+    expect(await quick.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('revokes the tokens of a connection whose identifier document names no storage', async () => {
+    const clock = () => 1_000
+    const op = new FakeOp({ refresh: true, revocation: true, cid: {}, now: clock })
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, now: clock })
+    await failure(connect(op, s))
+    await settled()
+    expect(s.connection()).toBeUndefined()
+    expect(op.ended(lastRefreshToken(op))).toBe(true)
   })
 
   it('does not drop a new connection when the refresh of the old one is refused', async () => {

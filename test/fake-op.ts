@@ -53,6 +53,8 @@ export interface FakeOpOptions {
   revocation?: true | unknown
   /** Make the revocation endpoint answer with this status. */
   revocationStatus?: number
+  /** The server's clock. With it a used refresh token is answered once more within 30 seconds, as on the real server. */
+  now?: () => number
 }
 
 export class FakeOp {
@@ -63,9 +65,12 @@ export class FakeOp {
   private readonly options: FakeOpOptions
   /** Pushed requests by `request_uri`: the form the client sent. */
   readonly pushed = new Map<string, URLSearchParams>()
-  /** Refresh tokens issued, and whether each was used. Sending a used one again revokes them all, as the server does. */
-  readonly refreshTokens = new Map<string, { used: boolean }>()
-  /** Set when a used refresh token came back: every refresh token is refused from then on. */
+  /** Refresh tokens issued. Each code starts a family, and sending a used token again ends its family, as the server does. */
+  readonly refreshTokens = new Map<string, { family: number, usedAt?: number, repeated?: boolean }>()
+  /** The families that ended, by a revocation or a used token that came back. */
+  private readonly endedFamilies = new Set<number>()
+  private families = 0
+  /** Set to refuse every refresh token, or by a used one that came back. */
   revoked = false
   /** Set to make the token endpoint unreachable, as with no network. */
   offline = false
@@ -141,8 +146,8 @@ export class FakeOp {
     if (url === `${BASE}/revoke`) {
       if (this.offline) throw new TypeError('Failed to fetch')
       const status = this.options.revocationStatus ?? 200
-      // A refresh token revokes its family on the real server; this fixture refuses every refresh token from then on.
-      if (status === 200 && this.refreshTokens.has(new URLSearchParams(body).get('token') ?? '')) this.revoked = true
+      const sent = this.refreshTokens.get(new URLSearchParams(body).get('token') ?? '')
+      if (status === 200 && sent !== undefined) this.endedFamilies.add(sent.family)
       return new Response('', { status })
     }
     if (url === `${BASE}/par`) {
@@ -183,28 +188,39 @@ export class FakeOp {
       expires_in: this.options.expiresIn ?? 3600,
       ...(issued.nonce === '' ? {} : { id_token: `fixture.${claims}.unsigned` }),
       ...(this.options.details === undefined ? {} : { authorization_details: this.options.details }),
-      ...this.nextRefresh(),
+      ...this.nextRefresh(++this.families),
     })
   }
 
-  private nextRefresh(): { refresh_token?: string } {
+  /** Whether the family of a refresh token has ended, so that none of its tokens works any more. */
+  ended(token: string | undefined): boolean {
+    const sent = this.refreshTokens.get(token ?? '')
+    return sent !== undefined && this.endedFamilies.has(sent.family)
+  }
+
+  private nextRefresh(family: number): { refresh_token?: string } {
     if (this.options.refresh !== true) return {}
     const token = `fixture-refresh-${this.refreshTokens.size + 1}-not-a-real-credential`
-    this.refreshTokens.set(token, { used: false })
+    this.refreshTokens.set(token, { family })
     return { refresh_token: token }
   }
 
   private refreshed(form: URLSearchParams): Response {
     const sent = this.refreshTokens.get(form.get('refresh_token') ?? '')
-    if (sent === undefined || this.revoked || form.get('client_id') !== (this.options.clientId ?? CLIENT_ID)) {
+    if (sent === undefined || this.revoked || this.endedFamilies.has(sent.family) || form.get('client_id') !== (this.options.clientId ?? CLIENT_ID)) {
       return json({ error: 'invalid_grant' }, 400)
     }
-    if (sent.used) {
-      this.revoked = true
-      return json({ error: 'invalid_grant' }, 400)
+    const now = this.options.now?.()
+    if (sent.usedAt !== undefined) {
+      if (now === undefined || sent.repeated === true || now - sent.usedAt > 30_000) {
+        this.revoked = true
+        this.endedFamilies.add(sent.family)
+        return json({ error: 'invalid_grant' }, 400)
+      }
+      sent.repeated = true
     }
-    sent.used = true
-    return json({ access_token: ACCESS_TOKEN, token_type: 'Bearer', expires_in: this.options.expiresIn ?? 3600, ...this.nextRefresh() })
+    sent.usedAt ??= now ?? 0
+    return json({ access_token: ACCESS_TOKEN, token_type: 'Bearer', expires_in: this.options.expiresIn ?? 3600, ...this.nextRefresh(sent.family) })
   }
 }
 

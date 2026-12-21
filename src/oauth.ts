@@ -796,7 +796,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
       // The token response names the storage; a server that does not say is asked through the identifier document.
       const found = token.storage !== undefined && text(token.subject)
         ? { subject: token.subject, storage: token.storage }
-        : await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
+        : await this.storageOf(token, issuer)
       this.stillConnecting(signOuts, issuer, token)
       this.found = token.name === undefined ? found : { ...found, name: token.name }
     }
@@ -812,6 +812,16 @@ export class OAuthSession extends EventTarget implements TokenSource {
     if (previous !== undefined && now !== undefined && this.found !== undefined && (previous !== now || moved)) {
       const detail: PersonaChangedDetail = { previous, ...(previousStorage === undefined ? {} : { previousStorage }), connection: this.found }
       this.dispatchEvent(new CustomEvent<PersonaChangedDetail>(PERSONA_CHANGED_EVENT, { detail }))
+    }
+  }
+
+  /** The storage the identifier document names. Without it the token is of no use, so it is revoked. */
+  private async storageOf(token: Token, issuer: IssuerMetadata): Promise<Connection> {
+    try {
+      return await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: this.options.fetch, timeoutMs: this.options.timeoutMs })
+    } catch (error) {
+      this.revoke(issuer, token)
+      throw error
     }
   }
 
@@ -888,7 +898,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
       })
     } catch (error) {
       // A connection made or ended while this one waited is not this answer's to drop.
-      if (this.replaced(current)) return this.token()
+      if (this.outcome(current) !== 'unchanged') return this.token()
       // Only the token endpoint's refusal ends the connection. No network, a timeout or a server error keep the
       // refresh token for the next try, so an app opened offline is still connected once it is back online.
       if (!(error instanceof OAuthError) || error.status === undefined || error.status >= 500 || error.status === 429) return this.token()
@@ -896,10 +906,12 @@ export class OAuthSession extends EventTarget implements TokenSource {
       this.forget(true)
       return undefined
     }
-    if (this.replaced(current)) {
-      // The person signed out, here or in another tab, or connected again. A late answer must not bring the old
-      // connection back, and its tokens stop working at the server too.
-      this.revoke(issuer, next)
+    const outcome = this.outcome(current)
+    if (outcome !== 'unchanged') {
+      // A late answer must not bring a connection back that the person ended, and its tokens stop working at the
+      // server too. Not when another tab wrote newer tokens: without Web Locks both tabs may have renewed the same
+      // connection, and revoking one answer would end the other.
+      if (outcome === 'ended') this.revoke(issuer, next)
       return this.token()
     }
     this.current = { ...next, ...(current.subject === undefined ? {} : { subject: current.subject }), ...(current.name === undefined ? {} : { name: current.name }) }
@@ -908,22 +920,22 @@ export class OAuthSession extends EventTarget implements TokenSource {
   }
 
   /**
-   * Whether the connection a refresh started from is no longer the session's: `disconnect()` or `complete()` ran here,
-   * or another tab changed the store both share, which this session then follows.
+   * What became of the connection a refresh started from. `ended`: `disconnect()` or `complete()` ran here, or another
+   * tab signed out. `followed`: another tab wrote other tokens to the store both share, and this session took them.
    */
-  private replaced(before: Token): boolean {
-    if (this.current !== before) return true
+  private outcome(before: Token): 'unchanged' | 'ended' | 'followed' {
+    if (this.current !== before) return 'ended'
     const { store } = this.options
-    if (store === undefined) return false
+    if (store === undefined) return 'unchanged'
     let kept: Kept
     try {
       kept = keptRecord(JSON.parse(store.getItem(this.key()) ?? 'null'))
     } catch {
-      return false
+      return 'unchanged'
     }
-    if (kept.current?.refreshToken === before.refreshToken) return false
+    if (kept.current?.refreshToken === before.refreshToken) return 'unchanged'
     this.restore()
-    return true
+    return kept.current === undefined ? 'ended' : 'followed'
   }
 
   /**
