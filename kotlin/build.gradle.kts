@@ -8,14 +8,4 @@ plugins {
 allprojects {
     group = "org.hypersona.client"
     version = providers.gradleProperty("hypersona.version").get()
-
-    // Every build resolves the same versions. After a dependency change: ./gradlew lockDependencies --write-locks
-    dependencyLocking { lockAllConfigurations() }
-
-    val lockable = configurations
-    tasks.register("lockDependencies") {
-        notCompatibleWithConfigurationCache("it resolves every configuration")
-        doFirst { require(gradle.startParameter.isWriteDependencyLocks) { "Run this with --write-locks" } }
-        doLast { lockable.filter { it.isCanBeResolved }.forEach { it.incoming.resolutionResult.root } }
-    }
 }

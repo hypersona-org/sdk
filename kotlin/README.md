@@ -55,7 +55,14 @@ sample-ios/check.sh                          # the Swift sample, await from Swif
 
 On Linux, `./gradlew :client:compileKotlinIosArm64` still type-checks the iPhone code. CI runs all of these except the first in [kotlin.yml](../.github/workflows/kotlin.yml), and the first for SonarQube Cloud in [sonar.yml](../.github/workflows/sonar.yml). The tests use a fake server in memory, so they say nothing about the real one.
 
-Dependency versions are locked. After a change to `gradle/libs.versions.toml`, run `./gradlew lockDependencies --write-locks` and commit the lock files.
+`gradle/verification-metadata.xml` pins a checksum for every library and plugin, so a changed or unlisted file fails the build. After a dependency change, refresh it with an empty Gradle cache and read the diff:
+
+```shell
+GRADLE_USER_HOME="$(mktemp -d)" ./gradlew --write-verification-metadata sha256 :client:createAndroidHostTestCoverageReport \
+  :client:compileTestKotlinIosSimulatorArm64 :client:assembleAndroidDeviceTest :sample-android:assembleRelease
+```
+
+A run on Linux leaves out two files a Mac uses, the `macos-aarch64` archive of `kotlin-native-prebuilt` and the `osx` jar of `aapt2`. Add their checksums by hand when those versions change.
 
 A commit that touches only `kotlin/` stays out of the TypeScript release (`exclude-paths` in `release-please-config.json`). One that touches other files too needs a type that makes no release, such as `chore(kotlin):`.
 
