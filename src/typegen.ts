@@ -284,7 +284,9 @@ function mapProperty(schema: Json, defs: Json, term: unknown, path: string): { k
     case 'string':
       if (schema.format === 'uri') return { kind: 'iri', tsType: 'string' }
       if (schema.format === 'date-time') return { kind: 'dateTime', tsType: 'string' }
-      return { kind: schema.format === 'date' ? 'date' : 'string', tsType: 'string' }
+      // ShapeHub's schema gives an xsd:date no format; only the context says what it is. A file's details are written
+      // without the context, so a date bound as plain text would be stored as text and refused.
+      return { kind: schema.format === 'date' || coercedTo(term, `${XSD}date`) ? 'date' : 'string', tsType: 'string' }
     case 'boolean':
       return { kind: 'boolean', tsType: 'boolean' }
     case 'integer':
@@ -294,6 +296,15 @@ function mapProperty(schema: Json, defs: Json, term: unknown, path: string): { k
     default:
       return unsupported('type', path, `type ${JSON.stringify(schema.type)} has no verified mapping`)
   }
+}
+
+const XSD = 'http://www.w3.org/2001/XMLSchema#'
+
+/** Whether the property's context term gives its values this datatype. ShapeHub writes the datatype as `xsd:date`. */
+function coercedTo(term: unknown, datatype: string): boolean {
+  if (typeof term !== 'object' || term === null) return false
+  const type = (term as Json)['@type']
+  return type === datatype || type === datatype.replace(XSD, 'xsd:')
 }
 
 function enumeration(schema: Json, term: unknown, path: string): { kind: 'enum', tsType: string, values: Record<string, string> } {

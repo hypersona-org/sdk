@@ -42,6 +42,15 @@ export const supportedFeatures: SupportedFeature[] = [
     },
   },
   {
+    feature: 'date string',
+    detail: 'A string with `format: date`, or one without a format whose context term has `@type` `xsd:date`, as ShapeHub serves it. It is written as an `xsd:date`. The emitted type is `string`.',
+    mutate: (input) => {
+      input.schema.properties.endTime = { type: 'string' }
+      input.context['@context'].Todo['@context'].endTime = { '@id': 'https://schema.org/endTime', '@type': 'xsd:date' }
+    },
+    shownBy: source => source.includes('  endTime?: string') && source.includes('endTime: {"iri":"https://schema.org/endTime","kind":"date"'),
+  },
+  {
     feature: 'string enumeration',
     detail: 'A local `$ref` to a string enum becomes a union of short names. The full IRI is not a member of that type.',
     shownBy: (source, input) => input.schema.properties.actionStatus?.$ref === '#/$defs/TodoStatus'

@@ -34,6 +34,21 @@ describe('typegen on the recorded todo 1.0.0 fixture', () => {
     expect(generateShapeModule(i)).toContain('endTime: {"iri":"https://schema.org/endTime","kind":"date","required":false}')
   })
 
+  it.each(['xsd:date', 'http://www.w3.org/2001/XMLSchema#date'])('binds a plain string the context types as %s as the date kind', (type) => {
+    // ShapeHub's schema of journal@1.0.0#EntryDetails says only { type: 'string' } for its day.
+    const i = input()
+    i.schema.properties.endTime = { type: 'string' }
+    i.context['@context'].Todo['@context'].endTime = { '@id': 'https://schema.org/endTime', '@type': type }
+    expect(generateShapeModule(i)).toContain('endTime: {"iri":"https://schema.org/endTime","kind":"date","required":false}')
+  })
+
+  it('leaves a plain string the context types as something else as text', () => {
+    const i = input()
+    i.schema.properties.endTime = { type: 'string' }
+    i.context['@context'].Todo['@context'].endTime = { '@id': 'https://schema.org/endTime', '@type': 'xsd:duration' }
+    expect(generateShapeModule(i)).toContain('endTime: {"iri":"https://schema.org/endTime","kind":"string","required":false}')
+  })
+
   it('puts scheme labels and definitions in a comment and leaves the binding alone', () => {
     const withScheme = generateShapeModule(input())
     const { concepts: _concepts, ...bare } = input()
