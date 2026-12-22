@@ -2776,6 +2776,19 @@ describe('a second tab of the app, offline', () => {
     expect([...outbox.values.values()][0]).toContain('Of another sync')
   })
 
+  it('answers a second disconnect with the first, so a tab opened since keeps its copy', async () => {
+    const first = tab()
+    await first.ready
+    await first.disconnect()
+    const later = tab()
+    await later.ready
+    fake.offline = true
+    later.insert(milk)
+    await until(() => outboxed() === 1, 'the write kept')
+    await first.disconnect()
+    expect(outboxed()).toBe(1)
+  })
+
   it.each([['waits', false], ['is being taken over', true]])('keeps nothing on the device after a disconnect while a change in another tab %s', async (_, taking) => {
     const [first, other] = [tab(), tab()]
     await Promise.all([first.ready, other.ready])

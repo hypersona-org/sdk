@@ -91,7 +91,8 @@ export class TabOutbox implements LeaderElection {
         if (this.inMemory) return
         // A change that is written again, after a failed try, but is gone from the device: another tab disconnected, and
         // this one hears of it in a moment. It must not put the change back.
-        if (this.onDevice.has(key) && await queue.get(key) === null) return
+        // Told while that was read, or the change is done: it stays off the device too.
+        if (this.onDevice.has(key) && (await queue.get(key) === null || this.inMemory || !this.kept.has(key))) return
         await queue.set(key, change)
         this.onDevice.add(key)
       },

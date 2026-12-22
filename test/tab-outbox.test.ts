@@ -46,6 +46,20 @@ describe('a disconnect in another tab', () => {
     expect([...device.values.values()]).toEqual(['a new change'])
   })
 
+  it('is not undone by a change that is being written again when this tab hears of it', async () => {
+    const device = new Device()
+    const outbox = await tab(device)
+    await outbox.storage.set('tx:1', 'first try')
+    const read = device.get
+    vi.spyOn(device, 'get').mockImplementationOnce(async (key) => {
+      const change = await read(key)
+      await new Promise(resolve => setTimeout(resolve, 5))
+      return change
+    })
+    await Promise.all([outbox.storage.set('tx:1', 'second try'), outbox.letGo()])
+    expect(device.values.size).toBe(0)
+  })
+
   it('writes a change to the device after all when the first time failed', async () => {
     const device = new Device()
     const outbox = await tab(device)

@@ -1862,6 +1862,28 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     executor.dispose()
   }
 
+  let gone: Promise<void> | undefined
+  const disconnect = async (): Promise<void> => {
+    disconnecting = true
+    // Where the shape lives is remembered per persona; a disconnect forgets it with the copy.
+    await home?.then(found => found.forget()).catch(() => undefined)
+    // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
+    await executor.clearOutbox().catch(() => undefined)
+    await tabOutbox?.clear().catch(() => undefined)
+    // An app that left its page first has closed this sync and its channel: the other tabs hear it over a new one then.
+    if (closed && channel !== undefined) {
+      const again = new BroadcastChannel(id)
+      again.postMessage(DISCONNECTED)
+      again.close()
+    }
+    else channel?.postMessage(DISCONNECTED)
+    close()
+    const kept = await keptSubscription()
+    if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
+    await Promise.all([store.delete(id), store.delete(liveKey)]).catch(() => undefined)
+    stored.clear()
+  }
+
   return {
     rows,
     folders,
@@ -1934,26 +1956,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }
       await settled()
     },
-    async disconnect() {
-      disconnecting = true
-      // Where the shape lives is remembered per persona; a disconnect forgets it with the copy.
-      await home?.then(found => found.forget()).catch(() => undefined)
-      // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
-      await executor.clearOutbox().catch(() => undefined)
-      await tabOutbox?.clear().catch(() => undefined)
-      // An app that left its page first has closed this sync and its channel: the other tabs hear it over a new one then.
-      if (closed && channel !== undefined) {
-        const again = new BroadcastChannel(id)
-        again.postMessage(DISCONNECTED)
-        again.close()
-      }
-      else channel?.postMessage(DISCONNECTED)
-      close()
-      const kept = await keptSubscription()
-      if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
-      await Promise.all([store.delete(id), store.delete(liveKey)]).catch(() => undefined)
-      stored.clear()
-    },
+    // A second call answers with the first: by then a tab opened since may keep a copy of its own.
+    disconnect: () => gone ??= disconnect(),
     close,
   }
 }
