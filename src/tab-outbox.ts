@@ -11,6 +11,8 @@ import type { LeaderElection, StorageAdapter } from '@tanstack/offline-transacti
 
 /** How often an open tab looks for changes that a closed one left. */
 const LOOK_EVERY = 10_000
+/** How often a disconnect looks again for changes that another tab was just moving. One more look is enough for one tab. */
+const CLEAR_PASSES = 10
 const TAB = 'tab '
 /** What the executor puts before the id of a change it stores, and the SDK before the first key of a row it stored. */
 const CHANGE = 'tx:'
@@ -51,6 +53,8 @@ export class TabOutbox implements LeaderElection {
   private readonly held: (() => void)[] = []
   /** What is in this tab's outbox, as last read or written here. */
   private readonly kept = new Map<string, string>()
+  /** What this tab wrote to the device or read there. */
+  private readonly onDevice = new Set<string>()
   /** Set once another tab disconnected: from then on this one has its outbox in memory only. */
   private inMemory = false
   private readonly adapter: StorageAdapter
@@ -76,16 +80,25 @@ export class TabOutbox implements LeaderElection {
     this.storage = {
       get: async (key) => {
         // Another tab that disconnects removes it a moment before this one hears of it.
-        const change = (this.inMemory ? null : await queue.get(key)) ?? this.kept.get(key) ?? null
+        const there = this.inMemory ? null : await queue.get(key)
+        if (there !== null) this.onDevice.add(key)
+        const change = there ?? this.kept.get(key) ?? null
         if (change !== null) this.kept.set(key, change)
         return change
       },
       set: async (key, change) => {
         this.kept.set(key, change)
-        if (!this.inMemory) await queue.set(key, change)
+        if (this.inMemory) return
+        // A change that is written again, after a failed try, but is gone from the device: another tab disconnected, and
+        // this one hears of it in a moment. It must not put the change back.
+        // Told while that was read, or the change is done: it stays off the device too.
+        if (this.onDevice.has(key) && (await queue.get(key) === null || this.inMemory || !this.kept.has(key))) return
+        await queue.set(key, change)
+        this.onDevice.add(key)
       },
       delete: async (key) => {
         this.kept.delete(key)
+        this.onDevice.delete(key)
         if (!this.inMemory) await queue.delete(key)
         // A take-over under way brings addresses before the changes that need them: after it, then.
         if (key.startsWith(CHANGE)) void (this.looking ?? Promise.resolve()).then(() => this.tidy()).catch(() => undefined)
@@ -93,6 +106,7 @@ export class TabOutbox implements LeaderElection {
       keys: async () => this.inMemory ? [...this.kept.keys()] : queue.keys(),
       clear: async () => {
         this.kept.clear()
+        this.onDevice.clear()
         await queue.clear()
       },
     }
@@ -175,7 +189,9 @@ export class TabOutbox implements LeaderElection {
   async clear(): Promise<void> {
     this.closed = true
     await this.looking
-    await scoped(this.adapter, this.scope).clear()
+    const all = scoped(this.adapter, this.scope)
+    // A tab that takes over a closed one's changes can keep its own of a change after the keys were read: look again.
+    for (let pass = 0; pass < CLEAR_PASSES && (await all.keys()).length > 0; pass++) await all.clear()
   }
 
   /** What an earlier page kept. The executor reads the changes themselves. */
