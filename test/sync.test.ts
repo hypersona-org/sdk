@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
@@ -63,6 +63,43 @@ function withoutWebLocks(): { restore: () => void } {
       else Object.defineProperty(globalThis, 'navigator', own)
     },
   }
+}
+
+/** Web Locks as a browser grants them: a lock is held until its callback's promise settles, and waiters queue. */
+function webLocks() {
+  const held = new Set<string>()
+  const waiting = new Map<string, Array<() => void>>()
+  const locks = {
+    request: async (name: string, ...rest: unknown[]) => {
+      const callback = rest.at(-1) as (lock: unknown) => unknown
+      const options = (rest.length > 1 ? rest[0] : {}) as { ifAvailable?: boolean, signal?: AbortSignal }
+      // A browser answers a request in a later task, never in the call.
+      await new Promise(resolve => setTimeout(resolve, 0))
+      if (held.has(name)) {
+        if (options.ifAvailable === true) return callback(null)
+        await new Promise<void>((granted, refused) => {
+          const queue = waiting.get(name) ?? []
+          waiting.set(name, queue)
+          queue.push(granted)
+          options.signal?.addEventListener('abort', () => {
+            queue.splice(queue.indexOf(granted), 1)
+            refused(new DOMException('withdrawn', 'AbortError'))
+          })
+        })
+      }
+      held.add(name)
+      try {
+        return await callback({ name })
+      }
+      finally {
+        const next = waiting.get(name)?.shift()
+        if (next === undefined) held.delete(name)
+        else next()
+      }
+    },
+  }
+  Object.defineProperty(navigator, 'locks', { value: locks, configurable: true })
+  return { waiting }
 }
 
 class Online implements OnlineDetector {
@@ -1913,43 +1950,6 @@ describe('live updates over the event stream (fixture server)', () => {
 
   // A browser opens six connections to a host, and a stream keeps one: a stream per sync left a page's other requests
   // waiting (the scenarios of Docs and Tasks open side by side). One sync of the page holds the stream, as before.
-  /** Web Locks as a browser grants them: a lock is held until its callback's promise settles, and waiters queue. */
-  function webLocks() {
-    const held = new Set<string>()
-    const waiting = new Map<string, Array<() => void>>()
-    const locks = {
-      request: async (name: string, ...rest: unknown[]) => {
-        const callback = rest.at(-1) as (lock: unknown) => unknown
-        const options = (rest.length > 1 ? rest[0] : {}) as { ifAvailable?: boolean, signal?: AbortSignal }
-        // A browser answers a request in a later task, never in the call.
-        await new Promise(resolve => setTimeout(resolve, 0))
-        if (held.has(name)) {
-          if (options.ifAvailable === true) return callback(null)
-          await new Promise<void>((granted, refused) => {
-            const queue = waiting.get(name) ?? []
-            waiting.set(name, queue)
-            queue.push(granted)
-            options.signal?.addEventListener('abort', () => {
-              queue.splice(queue.indexOf(granted), 1)
-              refused(new DOMException('withdrawn', 'AbortError'))
-            })
-          })
-        }
-        held.add(name)
-        try {
-          return await callback({ name })
-        }
-        finally {
-          const next = waiting.get(name)?.shift()
-          if (next === undefined) held.delete(name)
-          else next()
-        }
-      },
-    }
-    Object.defineProperty(navigator, 'locks', { value: locks, configurable: true })
-    return { waiting }
-  }
-
   it('holds one stream for all the syncs of a page, and hands it over when its holder closes', async () => {
     const { waiting } = webLocks()
     try {
@@ -2189,5 +2189,443 @@ describe('live updates over the event stream (fixture server)', () => {
     synced.close()
     await until(() => fake.open === 0, 'the stream to close')
     expect(fake.subscriptions.size).toBe(1)
+  })
+})
+
+// THU-1217: only the leading tab had an outbox, so a change made offline in another tab was dropped.
+describe('a second tab of the app, offline', () => {
+  let store: { restore: () => void }
+  const tab = (options: SyncOptions<Todo> = {}) => sync({ leaderElection: undefined, live: false, broadcast: true, ...options })
+  /** What the server holds, by name. */
+  const saved = () => stored().map(([, r]) => (JSON.parse(r.body) as { name: string }).name).sort()
+
+  beforeEach(() => {
+    store = withoutWebLocks()
+    webLocks()
+  })
+
+  afterEach(async () => {
+    open.splice(0).forEach(synced => synced.close())
+    await new Promise(resolve => setTimeout(resolve, 20))
+    store.restore()
+  })
+
+  it('keeps a change made there, and sends it once Hypersona is back', async () => {
+    const online = new Online()
+    const first = tab()
+    await first.ready
+    const second = tab({ onlineDetector: online })
+    await second.ready
+    fake.offline = true
+    const row = second.insert(milk)
+    await until(() => second.status(row.key) === 'waiting', 'the write to wait')
+
+    expect(names(second)).toEqual(['Buy milk'])
+    expect(second.pending()).toBe(1)
+    expect(outboxed()).toBe(1)
+
+    fake.offline = false
+    second.retryNow()
+    await until(() => second.status(row.key) === 'synced', 'the write to be stored')
+    expect(saved()).toEqual(['Buy milk'])
+    expect(second.pending()).toBe(0)
+    expect(outboxed()).toBe(0)
+  })
+
+  it('sends what each tab changed, once each', async () => {
+    const tabs = [tab(), tab(), tab()]
+    await Promise.all(tabs.map(one => one.ready))
+    fake.offline = true
+    tabs.forEach((one, index) => one.insert({ ...milk, name: `From tab ${index + 1}` }))
+    await until(() => outboxed() === 3, 'three writes kept')
+    fake.offline = false
+    tabs.forEach(one => one.retryNow())
+    await until(() => tabs.every(one => one.pending() === 0), 'the writes to be stored')
+    expect(saved()).toEqual(['From tab 1', 'From tab 2', 'From tab 3'])
+  })
+
+  it('shows the change again after that tab is reloaded', async () => {
+    const first = tab()
+    await first.ready
+    const second = tab()
+    await second.ready
+    await until(() => device.values.size > 0, 'the device copy')
+    fake.offline = true
+    second.insert(milk)
+    await until(() => outboxed() === 1, 'the write kept')
+    second.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const reloaded = tab()
+    await reloaded.ready
+    expect(names(reloaded)).toEqual(['Buy milk'])
+    expect(reloaded.pending()).toBe(1)
+    fake.offline = false
+    reloaded.retryNow()
+    await until(() => reloaded.pending() === 0, 'the write to be stored')
+    expect(saved()).toEqual(['Buy milk'])
+  })
+
+  it.each([
+    ['the first tab', true],
+    ['the second tab', true],
+    ['the second tab, not heard from,', false],
+  ])('sends from the tab left open what %s left when it closed', async (which, broadcast) => {
+    const tabs = [tab({ broadcast }), tab()]
+    await Promise.all(tabs.map(one => one.ready))
+    const [closing, left] = which === 'the first tab' ? tabs as [Synced<Todo>, Synced<Todo>] : [tabs[1]!, tabs[0]!]
+    const row = closing.insert(milk)
+    await until(() => closing.currentKey(row.key) !== row.key, 'the row to be stored')
+    await until(() => [...device.values.values()].some(copy => copy.includes('Buy milk')), 'the device copy')
+    fake.offline = true
+    // An update of a row the open tab has not heard of yet.
+    closing.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 1, 'the write kept')
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    left.retryNow()
+    await until(() => left.pending() === 1, 'the open tab to take the write over')
+    expect(names(left)).toEqual(['Buy oat milk'])
+    fake.offline = false
+    left.retryNow()
+    await until(() => left.pending() === 0, 'the write to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(outboxed()).toBe(0)
+  })
+
+  it.each(['an update', 'a removal'])('sends %s of a row the open tab never heard of', async (what) => {
+    const left = tab()
+    await left.ready
+    const closing = tab({ broadcast: false })
+    await closing.ready
+    const row = closing.insert(milk)
+    await until(() => closing.currentKey(row.key) !== row.key, 'the row to be stored')
+    fake.offline = true
+    if (what === 'an update') closing.update(row.key, { name: 'Buy oat milk' })
+    else closing.remove(row.key)
+    await until(() => outboxed() === 1, 'the write kept')
+    // Closed before its device copy was saved.
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    fake.offline = false
+    left.retryNow()
+    await until(() => outboxed() === 0, 'the write to be sent')
+    await until(() => left.pending() === 0, 'the write to be stored')
+    expect(saved()).toEqual(what === 'an update' ? ['Buy oat milk'] : [])
+    expect(names(left)).toEqual(saved())
+  })
+
+  // The row gets its new key only once nothing is waiting any more, so these changes name the key it had at first. The
+  // other tab found the row on the server, under its address, and its device copy replaced the one with both.
+  it.each([
+    ['made before the row was stored', 'before'],
+    ['made after the row was stored', 'after'],
+    ['that adds a row to a folder just made', 'folder'],
+    ['that was reloaded once', 'reloaded'],
+  ])('sends a change of a new row %s, when its tab closes before the row has its new key', async (_, when) => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const plain = client
+    let armed = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      // Making a folder takes more than one request, so there the row's own one is the first that fails.
+      if (when === 'folder' && armed && String(init?.body).includes('Buy oat milk')) fake.offline = true
+      const answer = await fake.fetch(input, init)
+      if (init?.method === 'POST' && armed && when !== 'folder') {
+        await gate
+        // Stored, and the next request does not get through.
+        fake.offline = true
+      }
+      return answer
+    } })
+    const closing = tab({ folders: true, broadcast: false })
+    await closing.ready
+    client = plain
+    armed = true
+    const folder = when === 'folder' ? closing.addFolder('Groceries').key : undefined
+    const row = folder === undefined ? closing.insert(milk) : undefined
+    const change = () => folder === undefined
+      ? closing.update(row!.key, { name: 'Buy oat milk' })
+      : void closing.insert({ ...milk, name: 'Buy oat milk' }, { folder })
+    if (when === 'after') {
+      // Just stored, and leaving the outbox: nothing else waited, so its address was not kept there.
+      const gone = outbox.delete.bind(outbox)
+      vi.spyOn(outbox, 'delete').mockImplementationOnce((key) => {
+        change()
+        return gone(key)
+      })
+    }
+    else {
+      change()
+    }
+    release()
+    // What is left: the change, and the address the first one got.
+    await until(() => fake.offline && outboxed() === (when === 'after' ? 1 : 2), 'the first write to be stored')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect([...outbox.values.keys()].filter(key => key.includes('|address:'))).toHaveLength(when === 'after' ? 0 : 1)
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    device.values.clear()
+    fake.offline = false
+
+    if (when === 'reloaded') {
+      fake.offline = true
+      const again = tab({ folders: true, broadcast: false })
+      void again.ready.catch(() => undefined)
+      await until(() => again.pending() === 1, 'the change again')
+      again.close()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      fake.offline = false
+    }
+    const left = tab({ folders: true })
+    await left.ready
+    left.retryNow()
+    await until(() => left.pending() === 0, 'the change to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    await until(() => outboxed() === 0, 'the outbox to be empty')
+    if (folder !== undefined) await until(() => rows(left)[0]?.folder === [...left.folders.values()][0]?.key && left.folders.size === 1, 'the folder of the row')
+  })
+
+  it('does not call a change a conflict because the open tab has an older row', async () => {
+    const left = tab()
+    await left.ready
+    const row = left.insert(milk)
+    await until(() => left.currentKey(row.key) !== row.key, 'the row to be stored')
+    await until(() => device.values.size > 0, 'the device copy')
+    const closing = tab({ broadcast: false })
+    await closing.ready
+    const key = rows(closing)[0]!.key
+    closing.update(key, { name: 'Buy oat milk' })
+    await until(() => saved()[0] === 'Buy oat milk' && closing.pending() === 0, 'the first change to be stored')
+    fake.offline = true
+    closing.update(key, { name: 'Buy soy milk' })
+    await until(() => outboxed() === 1, 'the write kept')
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    fake.offline = false
+    left.retryNow()
+    await until(() => outboxed() === 0 && left.pending() === 0, 'the write to be stored')
+    expect(saved()).toEqual(['Buy soy milk'])
+    expect(left.status(key)).toBe('synced')
+  })
+
+  it('does not call a removal a conflict because the open tab has an older row', async () => {
+    const left = tab()
+    await left.ready
+    const row = left.insert(milk)
+    await until(() => left.currentKey(row.key) !== row.key, 'the row to be stored')
+    await until(() => device.values.size > 0, 'the device copy')
+    const closing = tab({ broadcast: false })
+    await closing.ready
+    const key = rows(closing)[0]!.key
+    closing.update(key, { name: 'Buy oat milk' })
+    await until(() => saved()[0] === 'Buy oat milk' && closing.pending() === 0, 'the change to be stored')
+    fake.offline = true
+    closing.remove(key)
+    await until(() => outboxed() === 1, 'the removal kept')
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    fake.offline = false
+    left.retryNow()
+    await until(() => outboxed() === 0 && left.pending() === 0, 'the removal to be sent')
+    expect(saved()).toEqual([])
+    expect(left.conflict(key)).toBeUndefined()
+  })
+
+  it('sends what it took over also when the storage fails right after', async () => {
+    const left = tab()
+    await left.ready
+    const closing = tab()
+    await closing.ready
+    fake.offline = true
+    closing.insert(milk)
+    await until(() => outboxed() === 1, 'the write kept')
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    vi.spyOn(outbox, 'delete').mockRejectedValueOnce(new Error('busy'))
+    fake.offline = false
+    left.retryNow()
+    await until(() => saved().length === 1, 'the write to be stored')
+    left.retryNow()
+    await until(() => outboxed() === 0, 'the rest to be cleaned up')
+    expect(saved()).toEqual(['Buy milk'])
+  })
+
+  it('looks for what a closed tab left by itself, every ten seconds', async () => {
+    const timers = vi.spyOn(globalThis, 'setInterval')
+    try {
+      const left = tab()
+      await left.ready
+      const look = timers.mock.calls.find(([, every]) => every === 10_000)![0]
+      const closing = tab()
+      await closing.ready
+      fake.offline = true
+      closing.insert(milk)
+      await until(() => outboxed() === 1, 'the write kept')
+      closing.close()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      look()
+      await until(() => left.pending() === 1, 'the open tab to take the write over')
+      expect(names(left)).toEqual(['Buy milk'])
+    }
+    finally {
+      timers.mockRestore()
+    }
+  })
+
+  it('leaves alone what an open tab still has to send', async () => {
+    const tabs = [tab(), tab()]
+    await Promise.all(tabs.map(one => one.ready))
+    fake.offline = true
+    tabs[1]!.insert(milk)
+    await until(() => outboxed() === 1, 'the write kept')
+    tabs[0]!.retryNow()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(tabs[0]!.pending()).toBe(0)
+    expect(tabs[1]!.pending()).toBe(1)
+  })
+
+  it('sends what a page with an earlier version of the SDK left', async () => {
+    const before = sync()
+    await before.ready
+    await until(() => device.values.size > 0, 'the device copy')
+    fake.offline = true
+    before.insert(milk)
+    await until(() => outboxed() === 1, 'the write kept')
+    before.close()
+
+    const later = tab()
+    await until(() => later.pending() === 1, 'the write to be found')
+    expect(names(later)).toEqual(['Buy milk'])
+    fake.offline = false
+    later.retryNow()
+    await until(() => later.pending() === 0, 'the write to be stored')
+    expect(saved()).toEqual(['Buy milk'])
+  })
+
+  it('removes what every tab kept on disconnect', async () => {
+    const tabs = [tab(), tab()]
+    await Promise.all(tabs.map(one => one.ready))
+    const other = tab({ container: 'Lists' })
+    await other.ready
+    fake.offline = true
+    tabs.forEach(one => one.insert(milk))
+    other.insert({ ...milk, name: 'Of another sync' })
+    await until(() => outboxed() === 3, 'three writes kept')
+    tabs[1]!.close()
+    await tabs[0]!.disconnect()
+    expect(outboxed()).toBe(1)
+    expect([...outbox.values.values()][0]).toContain('Of another sync')
+  })
+
+  it.each([['waits', false], ['is being taken over', true]])('keeps nothing on the device after a disconnect while a change in another tab %s', async (_, taking) => {
+    const [first, other] = [tab(), tab()]
+    await Promise.all([first.ready, other.ready])
+    fake.offline = true
+    const row = other.insert(milk)
+    other.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 2, 'the writes kept')
+    if (taking) {
+      const closing = tab()
+      await closing.ready.catch(() => undefined)
+      closing.insert({ ...milk, name: 'From a closed tab' })
+      await until(() => outboxed() === 3, 'the third write kept')
+      closing.close()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      other.retryNow()
+    }
+    await first.disconnect()
+    other.retryNow()
+    await new Promise(resolve => setTimeout(resolve, 600))
+    expect(outboxed()).toBe(0)
+    expect(device.values.size).toBe(0)
+
+    // The other tab goes on with what it has, in memory.
+    expect(names(other)).toContain('Buy oat milk')
+    expect(other.status(row.key)).toBe('waiting')
+    fake.offline = false
+    other.insert({ ...milk, name: 'Buy bread' })
+    other.retryNow()
+    await until(() => other.pending() === 0, 'the writes to be stored')
+    expect(saved()).toEqual(expect.arrayContaining(['Buy bread', 'Buy oat milk']))
+    await other.refresh()
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(outboxed()).toBe(0)
+    expect(device.values.size).toBe(0)
+  })
+
+  it('does not keep what a disconnect removed while it was being taken over', async () => {
+    const [left, closing] = [tab(), tab()]
+    await Promise.all([left.ready, closing.ready])
+    fake.offline = true
+    closing.insert(milk)
+    await until(() => outboxed() === 1, 'the write kept')
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const from = [...outbox.values.keys()][0]!
+    const set = outbox.set.bind(outbox)
+    // The disconnect removes it just as this tab stores its own copy.
+    vi.spyOn(outbox, 'set').mockImplementation(async (key, value) => {
+      await set(key, value)
+      await outbox.delete(from)
+    })
+    left.retryNow()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(outboxed()).toBe(0)
+    expect(left.pending()).toBe(0)
+  })
+
+  it('sends an edit that waits behind a write under way when another tab disconnects', async () => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    let held = 0
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      if (init?.method === 'POST' && String(init.body).includes('Buy milk') && held++ === 0) await gate
+      return fake.fetch(input, init)
+    } })
+    const [first, other] = [tab(), tab()]
+    await Promise.all([first.ready, other.ready])
+    const row = other.insert(milk)
+    other.update(row.key, { name: 'Buy oat milk' })
+    await until(() => held === 1, 'the write under way')
+    await first.disconnect()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    release()
+    await until(() => other.pending() === 0, 'the writes to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(outboxed()).toBe(0)
+  })
+
+  // No Web Locks, or no storage: the tab has no outbox, so the app must hear that the change was not kept.
+  it.each([['an insert', false], ['a batch', true]])('says that %s failed where it cannot be kept, and sends it when asked', async (_, inBatch) => {
+    const synced = sync({ leaderElection: follower })
+    await synced.ready
+    fake.offline = true
+    let key = ''
+    let bread = ''
+    if (inBatch) {
+      synced.batch(() => {
+        key = synced.insert(milk).key
+        bread = synced.insert({ ...milk, name: 'Buy bread' }).key
+      })
+    }
+    else {
+      key = synced.insert(milk).key
+    }
+    await until(() => synced.status(key) === 'failed', 'the failure')
+    const before = [key, bread]
+    expect(synced.failure(key)?.detail).toBeTruthy()
+
+    fake.offline = false
+    synced.retry(key)
+    await until(() => synced.status(key) === 'synced', 'the write to be stored')
+    await until(() => synced.status(bread) === 'synced', 'the rest of the batch')
+    expect(saved()).toEqual(inBatch ? ['Buy bread', 'Buy milk'] : ['Buy milk'])
+    expect(before.map(one => synced.failure(one))).toEqual([undefined, undefined])
+    expect(before.map(one => synced.status(one))).toEqual(['synced', 'synced'])
   })
 })

@@ -1,6 +1,6 @@
 {
   "name": "@hypersona-org/sdk",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "description": "TypeScript SDK for Hypersona: connect an app to a person's Hypersona store and read and write typed data. Includes the Connect with Hypersona button and an agent skill.",
   "license": "Apache-2.0",
   "homepage": "https://developer.hypersona.org/",
@@ -96,7 +96,7 @@
     "n3": "^2.13.12"
   },
   "peerDependencies": {
-    "@tanstack/db": "1.0.0-rc.1.8",
+    "@tanstack/db": "1.0.0-rc.1.10",
     "@tanstack/offline-transactions": "^1.2.1"
   },
   "peerDependenciesMeta": {
@@ -109,7 +109,7 @@
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@tanstack/db": "1.0.0-rc.1.8",
+    "@tanstack/db": "1.0.0-rc.1.10",
     "@tanstack/offline-transactions": "1.2.1",
     "@types/jsonld": "^1.5.15",
     "@types/n3": "^1.26.0",
