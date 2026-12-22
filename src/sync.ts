@@ -27,6 +27,8 @@ export type { FileData, FileKind } from './files.js'
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 const MUTATION = 'hypersona'
 const SNAPSHOT_VERSION = 1
+/** How many other tabs a copy names, the latest: closed ones need no place. */
+const TABS_NAMED = 50
 /** Waits before opening a stream again: the first, and the longest after failures in a row. */
 const LIVE_RETRY = 1_000
 const LIVE_RETRY_MAX = 60_000
@@ -263,6 +265,8 @@ interface Snapshot<T> {
   aliases?: [string, string][]
   /** Saved before a first read was done: rows are missing. It saves reading these again, and is not a copy to go by. */
   partial?: true
+  /** Per tab, the number of its last write this copy includes: a tab sees by it whether the copy predates its own. */
+  writes?: [string, number][]
 }
 
 type Handles = {
@@ -545,8 +549,20 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     folderHandles.commit()
   }
 
+  /** Names this tab in the copies it saves, and counts its writes. */
+  const tab = crypto.randomUUID()
+  let wrote = 0
+  /** What this tab wrote or removed: the address of the row or folder, and the number of its latest write. */
+  const own = new Map<string, number>()
+  /** The last write of each other tab that the rows here include. */
+  let theirs: [string, number][] = []
+  /** The last write of each other tab that any copy named. The server has them all, so a read that starts now includes them. */
+  const named = new Map<string, number>()
+  const noteWrite = (address: string) => own.set(address, ++wrote)
+
   /** Puts one stored entry in place, in the merge base and in the synced rows. */
   const keep = (entry: Stored<T>) => {
+    noteWrite(entry.resource)
     const had = stored.has(entry.key)
     stored.set(entry.key, entry)
     applyRows([{ type: had ? 'update' : 'insert', row: rowOf(entry) }])
@@ -557,6 +573,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const entry = stored.get(key)
     if (entry === undefined) return
     takenOut.add(entry.resource)
+    noteWrite(entry.resource)
     stored.delete(key)
     applyRows([{ type: 'delete', row: rowOf(entry) }])
     saveSoon()
@@ -634,7 +651,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const awaitsKey = (key: string) => toRekey.has(key) && !queued.has(key) && !statuses.has(key)
 
   /** The rows, folders and aliases to save: what waits for its new key has it in the copy, for a later page or another tab. */
-  const copied = (): Pick<Snapshot<T>, 'rows' | 'folders' | 'aliases'> => {
+  const copied = (): Pick<Snapshot<T>, 'rows' | 'folders' | 'aliases' | 'writes'> => {
     const renamed = new Map<string, string>()
     for (const [key, entry] of stored) if (awaitsKey(key) && !stored.has(entry.resource)) renamed.set(key, entry.resource)
     for (const [key, folder] of folderRows) if (folder.container !== undefined && awaitsKey(key) && !folderRows.has(folder.container)) renamed.set(key, folder.container)
@@ -643,6 +660,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       rows: [...stored.values()].map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
       folders: [...folderRows.values()].filter(folder => folder.container !== undefined).map(folder => ({ ...folder, key: now(folder.key) })),
       aliases: [...aliases, ...renamed],
+      writes: [...theirs, [tab, wrote]],
     }
   }
 
@@ -707,6 +725,44 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ])
   }
 
+  /**
+   * A copy of another tab with what this tab wrote and the copy does not include yet: it was saved before the other tab
+   * knew. A copy that does include the write is the newer one, so a row it lacks was removed there (THU-1222).
+   * Nothing when neither copy is the newer one: it is not taken over, and the server is read instead.
+   */
+  const withOwnWrites = (copy: Snapshot<T>): Snapshot<T> | undefined => {
+    const writes = Array.isArray(copy.writes) ? copy.writes : []
+    const included = new Map(writes).get(tab) ?? 0
+    const others = writes.filter(([name]) => name !== tab)
+    for (const [name, number] of others) {
+      const last = Math.max(number, named.get(name) ?? 0)
+      named.delete(name)
+      named.set(name, last)
+    }
+    const missing = new Set([...own].filter(([, number]) => number > included).map(([address]) => address))
+    const knew = new Map(theirs)
+    if (missing.size > 0 && others.some(([name, number]) => number > (knew.get(name) ?? 0))) {
+      // Both tabs wrote without knowing of the other: only the server knows which write came last. A read that is under
+      // way may have begun too early to tell.
+      const readAgain = () => void refresh().catch(() => undefined)
+      if (reading === undefined) setTimeout(readAgain, 0)
+      else void reading.then(readAgain, readAgain)
+      return undefined
+    }
+    theirs = others.slice(-TABS_NAMED)
+    if (missing.size === 0) return copy
+    // The other tabs, and the next page, get them too.
+    saveSoon()
+    return {
+      ...copy,
+      rows: [...copy.rows.filter(entry => !missing.has(entry.resource)), ...[...stored.values()].filter(entry => missing.has(entry.resource))],
+      folders: [
+        ...copy.folders.filter(folder => !missing.has(folder.container!)),
+        ...[...folderRows.values()].filter(folder => folder.container !== undefined && missing.has(folder.container)),
+      ],
+    }
+  }
+
   /** Shows the device copy and answers whether it is a whole one. A partial one is taken only when `orPartial`. */
   const loadSnapshot = async (orPartial = false): Promise<boolean> => {
     let text: string | null
@@ -721,7 +777,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       const snapshot = JSON.parse(text) as Snapshot<T>
       if (snapshot.version !== SNAPSHOT_VERSION || !Array.isArray(snapshot.rows) || !Array.isArray(snapshot.folders)) return false
       if (snapshot.partial && !orPartial) return false
-      adopt(snapshot)
+      const taken = withOwnWrites(snapshot)
+      if (taken === undefined) return false
+      adopt(taken)
       haveAll ||= !snapshot.partial
       return !snapshot.partial
     }
@@ -858,6 +916,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
     takenOut = new Set()
+    const included = [...named].slice(-TABS_NAMED)
     const home = await collection()
     const { lws } = client
     let contents: Awaited<ReturnType<Client['contents']>>
@@ -952,6 +1011,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     })
     adopt({ version: SNAPSHOT_VERSION, rows: next, folders: nextFolders })
     haveAll = true
+    // A copy taken over while it ran may include writes this read came too early for.
+    theirs = included
     fresh = true
     saveSoon()
   }
@@ -1052,6 +1113,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return classify(error, [folder.key], 'insert', () => addFolderAgain(folder))
     }
     const done: Folder = { key: folder.key, container: made.container, title: folder.title }
+    noteWrite(made.container)
     folderRows.set(folder.key, done)
     applyFolders([{ type: 'insert', folder: done }])
     toRekey.add(folder.key)
