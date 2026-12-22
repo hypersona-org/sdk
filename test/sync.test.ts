@@ -2520,6 +2520,47 @@ describe('a second tab of the app, offline', () => {
     expect(saved()).toEqual(['Buy milk'])
   })
 
+  // THU-1242: the outbox sorts by the millisecond, and lists its keys by their random ids.
+  it('sends the changes of one millisecond in the order they were made, after a reload', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    const row = before.insert(milk)
+    before.update(row.key, { name: 'Buy oat milk' })
+    before.update(row.key, { name: 'Buy soy milk' })
+    await until(() => outboxed() === 3, 'the writes kept')
+    before.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const kept = [...outbox.values].reverse()
+    outbox.values.clear()
+    kept.forEach(([key, change]) => outbox.values.set(key, JSON.stringify({ ...JSON.parse(change) as object, createdAt: '2026-11-17T16:00:00.000Z' })))
+
+    fake.offline = false
+    const reloaded = tab()
+    await reloaded.ready
+    expect(names(reloaded)).toEqual(['Buy soy milk'])
+    await until(() => reloaded.pending() === 0, 'the writes to be stored')
+    expect(saved()).toEqual(['Buy soy milk'])
+    expect(reloaded.failure(row.key)).toBeUndefined()
+  })
+
+  it('still sends a change that an SDK without that order stored', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    before.insert(milk)
+    await until(() => outboxed() === 1, 'the write kept')
+    before.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    outbox.values.forEach((change, key) => outbox.values.set(key, JSON.stringify({ ...JSON.parse(change) as object, metadata: {} })))
+
+    fake.offline = false
+    const reloaded = tab()
+    await reloaded.ready
+    await until(() => reloaded.pending() === 0, 'the write to be stored')
+    expect(saved()).toEqual(['Buy milk'])
+  })
+
   it.each([
     ['the first tab', true],
     ['the second tab', true],
