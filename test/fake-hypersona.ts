@@ -87,6 +87,8 @@ export class FakeHypersona {
   claimStatus: number | undefined
   /** Idempotency-Key to the Location the first create with it answered. */
   readonly keys = new Map<string, string>()
+  /** Idempotency-Key to the request it came with: a key that comes with another one is refused. */
+  private readonly prints = new Map<string, string>()
   private next = 0
   private clock = 0
   private readonly options: Required<FakeOptions>
@@ -399,12 +401,17 @@ export class FakeHypersona {
   private create(request: Request, container: string): Response {
     const key = request.headers.get('Idempotency-Key')
     const repeated = key === null ? undefined : this.keys.get(key)
+    const print = JSON.stringify([container, request.headers.get('Content-Type'), request.headers.get('Link'), request.body])
+    if (repeated !== undefined && this.prints.get(key!) !== print) {
+      return json({ status: 422, detail: 'This Idempotency-Key was sent before with another request.' }, 422)
+    }
     if (repeated !== undefined) {
       return new Response(null, { status: 201, headers: { Location: repeated, ETag: `"${this.resources.get(repeated)?.version ?? 1}"` } })
     }
     const response = this.store(request, container)
     if (key !== null && response.status === 201) {
       this.keys.set(key, response.headers.get('Location')!)
+      this.prints.set(key, print)
     }
     return response
   }

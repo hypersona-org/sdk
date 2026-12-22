@@ -23,6 +23,18 @@ export function leaderName(scope: string): string {
   return `hypersona-leader ${scope}`
 }
 
+/** The outbox of the sync named `scope` that a stored key belongs to, or none when it is another sync's. */
+export function queueOf(key: string, scope: string): string | undefined {
+  if (!key.startsWith(`${scope}|`)) return undefined
+  const rest = key.slice(scope.length + 1)
+  return rest.startsWith(TAB) ? `${scope}|${rest.slice(0, rest.indexOf('|'))}` : scope
+}
+
+/** A new outbox of the sync named `scope` with no tab that has it, as a closed tab leaves one: an open tab takes it over. */
+export function closedQueue(scope: string): string {
+  return `${scope}|${TAB}${crypto.randomUUID()}`
+}
+
 /** A view of `adapter` that only sees, and only clears, the keys under the scope. */
 export function scoped(adapter: StorageAdapter, scope: string | (() => string)): StorageAdapter {
   const prefix = () => `${typeof scope === 'string' ? scope : scope()}|`
@@ -62,18 +74,23 @@ export class TabOutbox implements LeaderElection {
   private readonly scope: string
   private readonly locks: LockManager
   private readonly beforeTaking: () => Promise<unknown>
+  private readonly found: Promise<unknown>
   private timer: ReturnType<typeof setInterval> | undefined
   private mine: string
   private leading = false
   private closed = false
   private looking: Promise<void> | undefined
 
-  /** `beforeTaking` runs before this tab sends what another one left: the rows it changes may be new to this tab. */
-  constructor(adapter: StorageAdapter, scope: string, locks: LockManager, beforeTaking: () => Promise<unknown>) {
+  /**
+   * `beforeTaking` runs before this tab sends what another one left: the rows it changes may be new to this tab. The
+   * outbox is read once `found` settles: what another version of the shape left is among the closed tabs' by then.
+   */
+  constructor(adapter: StorageAdapter, scope: string, locks: LockManager, beforeTaking: () => Promise<unknown>, found: Promise<unknown> = Promise.resolve()) {
     this.adapter = adapter
     this.scope = scope
     this.locks = locks
     this.beforeTaking = beforeTaking
+    this.found = found
     this.mine = scope
     const queue = scoped(adapter, () => this.mine)
     this.queue = queue
@@ -113,8 +130,9 @@ export class TabOutbox implements LeaderElection {
   }
 
   async requestLeadership(): Promise<boolean> {
+    await this.found
     if (!await this.hold(this.scope)) {
-      this.mine = `${this.scope}|${TAB}${crypto.randomUUID()}`
+      this.mine = closedQueue(this.scope)
       // Without a lock another tab would take this one for closed and send its changes too.
       if (!await this.hold(this.mine)) return false
     }
@@ -225,13 +243,13 @@ export class TabOutbox implements LeaderElection {
   /** Moves what tabs that are gone left into this tab's outbox. True when there was something. */
   private async takeOver(): Promise<boolean> {
     let found = false
-    const left = new Set((await this.adapter.keys()).flatMap(key => this.queueOf(key) ?? []))
+    const left = new Set((await this.adapter.keys()).flatMap(key => queueOf(key, this.scope) ?? []))
     // Moving a change onto itself would remove it.
     left.delete(this.mine)
     await sequentially([...left], async (queue) => {
       await this.locks.request(leaderName(queue), { ifAvailable: true }, async (lock) => {
         if (lock === null) return
-        const all = (await this.adapter.keys()).filter(key => this.queueOf(key) === queue)
+        const all = (await this.adapter.keys()).filter(key => queueOf(key, this.scope) === queue)
         const address = (key: string) => key.startsWith(ADDRESS, queue.length + 1)
         // The addresses first: a change is never here without the address it needs.
         const keys = [...all.filter(address), ...all.filter(key => !address(key))]
@@ -251,12 +269,5 @@ export class TabOutbox implements LeaderElection {
       }).catch(() => undefined) // The next look tries this queue again; what was moved is sent now.
     })
     return found
-  }
-
-  /** The outbox a stored key belongs to, or none when it is another sync's. */
-  private queueOf(key: string): string | undefined {
-    if (!key.startsWith(`${this.scope}|`)) return undefined
-    const rest = key.slice(this.scope.length + 1)
-    return rest.startsWith(TAB) ? `${this.scope}|${rest.slice(0, rest.indexOf('|'))}` : this.scope
   }
 }

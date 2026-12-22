@@ -41,6 +41,16 @@ describe('the skill worked example check (THU-946)', () => {
     await expect(newestTodo(redirect(302, 'https://shapehub.org/hypersona/todo@1.6.2'))).resolves.toBe('1.6.2')
   })
 
+  it('gives up when ShapeHub does not answer in time', async () => {
+    const asked: RequestInit[] = []
+    const hangs = ((_url: string, init: RequestInit) => {
+      asked.push(init)
+      return new Promise((_resolve, reject) => init.signal?.addEventListener('abort', () => reject(new Error('aborted'))))
+    }) as unknown as typeof fetch
+    await expect(newestTodo(hangs, 20)).rejects.toThrow(/timed out|aborted/i)
+    expect(asked[0]?.redirect).toBe('manual')
+  })
+
   it('refuses an answer that is no redirect to a todo version', async () => {
     await expect(newestTodo(redirect(404))).rejects.toThrow(/answered 404 to nowhere/)
     await expect(newestTodo(redirect(302, 'https://shapehub.org/hypersona/notes@1.2.0'))).rejects.toThrow(
