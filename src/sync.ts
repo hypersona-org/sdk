@@ -27,9 +27,13 @@ export type { FileData, FileKind } from './files.js'
 
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 const MUTATION = 'hypersona'
+/** Tells the other tabs that one of them disconnected; any other message says that the device copy changed. */
+const DISCONNECTED = 'disconnected'
 const SNAPSHOT_VERSION = 1
 /** How many other tabs a copy names, the latest: closed ones need no place. */
 const TABS_NAMED = 50
+/** Why a change failed that was not stored yet when another tab disconnected. */
+const DISCONNECTED_DETAIL = 'The app was disconnected in another tab before this was saved'
 /** Waits before opening a stream again: the first, and the longest after failures in a row. */
 const LIVE_RETRY = 1_000
 const LIVE_RETRY_MAX = 60_000
@@ -226,7 +230,10 @@ export interface Synced<T> {
   retryNow(): void
   /** Waits until every write so far is stored, failed or in conflict. */
   flush(): Promise<void>
-  /** Removes the device copy, the outbox and the remembered addresses of this persona, and stops. */
+  /**
+   * Removes the device copy, the outbox and the remembered addresses of this persona, and stops. Changes that other open
+   * tabs have not sent yet go too, and are `failed` there.
+   */
   disconnect(): Promise<void>
   /** Stops timers and listeners. The device copy stays. */
   close(): void
@@ -466,9 +473,21 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   // With Web Locks every tab keeps an outbox of its own. Without them one tab leads and has the outbox, and a change
   // another tab cannot send is reported as failed.
   const tabOutbox = locks === undefined || adapter === undefined ? undefined : new TabOutbox(adapter, id, locks, () => loadSnapshot())
+  /** The transaction being sent. */
+  let sending: string | undefined
+  /** Counts the disconnects in other tabs: a change made before one is not put in the outbox again after it. */
+  let disconnects = 0
   const executor: OfflineExecutor = startOfflineExecutor({
     collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
-    mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => persist(transaction.mutations as PendingMutation[], idempotencyKey) },
+    mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => {
+      sending = transaction.id
+      try {
+        await persist(transaction.mutations as PendingMutation[], idempotencyKey)
+      }
+      finally {
+        sending = undefined
+      }
+    } },
     // The outbox is scoped to this sync, so disconnecting one persona or shape leaves the others' writes alone.
     ...withOutbox(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id))),
     // One leader per sync, not one per page: TanStack's default lock name is shared by every executor of the origin, so
@@ -765,6 +784,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     try {
       const snapshot = JSON.parse(text) as Snapshot<T>
       if (snapshot.version !== SNAPSHOT_VERSION || !Array.isArray(snapshot.rows) || !Array.isArray(snapshot.folders)) return false
+      // The new keys hold also when the copy itself is not taken: a change taken over may name a row by its first key.
+      if (Array.isArray(snapshot.aliases)) for (const [from, to] of snapshot.aliases) if (!stored.has(from)) aliases.set(from, to)
       const taken = withOwnWrites(snapshot)
       if (taken !== undefined) adopt(taken)
       return true
@@ -774,7 +795,30 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
-  channel?.addEventListener('message', () => {
+  /**
+   * Another tab disconnected and removed what this sync kept on the device. This tab still has its own unsent changes in
+   * memory and would store them again: it lets go of them, and the app hears that they were not saved.
+   */
+  const letGo = async () => {
+    disconnects++
+    if (saving !== undefined) clearTimeout(saving)
+    saving = undefined
+    if (tabOutbox === undefined) return
+    const before = await tabOutbox.changes()
+    await executor.clearOutbox().catch(() => undefined)
+    const ids = new Set([...before, ...await tabOutbox.changes()])
+    // What came in while the outbox was cleared.
+    await tabOutbox.storage.clear().catch(() => undefined)
+    // The one being sent ends by itself.
+    ids.forEach(change => change === sending || executor.rejectTransaction(change, new NonRetriableError(DISCONNECTED_DETAIL)))
+    setStatus([...statuses].filter(([key, status]) => status === 'waiting' && !queued.has(key)).map(([key]) => key), undefined)
+  }
+
+  channel?.addEventListener('message', (event: MessageEvent<unknown>) => {
+    if (event.data === DISCONNECTED) {
+      void letGo()
+      return
+    }
     // Another tab wrote or read: take its copy instead of asking the server again.
     if (running === 0) void loadSnapshot()
   })
@@ -1027,7 +1071,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const persistRow = async (mutation: PendingMutation<Row<T>>, idempotencyKey: string) => {
     // A write the outbox kept from before the row was keyed anew names its old key.
-    const key = current(mutation.key as string)
+    let key = current(mutation.key as string)
     const again = (type: FailedWrite['kind']) => () => {
       if (type === 'insert') insertAgain(mutation.modified)
       else if (type === 'update') updateAgain(key, changesOf(mutation))
@@ -1038,6 +1082,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const home = await collection().catch(error => classify(error, [key], kind, again(kind), wanted))
     try {
       if (mutation.type === 'insert') return await insertStored(home, key, mutation.modified, idempotencyKey)
+      key = await keyHere(home, key, mutation.original as Row<T>)
       if (mutation.type === 'delete') return await removeStored(home, key)
       if (rebase.delete(key) && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
@@ -1049,6 +1094,29 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (error instanceof RetryableError || error instanceof NonRetriableError) throw error
       return classify(error, [key], kind, again(kind), wanted)
     }
+  }
+
+  /**
+   * The key this tab has the changed row under. A row it does not have is read first: another tab may have stored it and
+   * closed before this one heard of it, and a change of an unknown row would be dropped (THU-1217).
+   */
+  const keyHere = async (home: Collection<T>, key: string, row: Row<T>): Promise<string> => {
+    const { resource } = row
+    if (stored.has(key) || resource === undefined) return key
+    let here = [...stored.values()].find(entry => entry.resource === resource)?.key
+    if (here === undefined) {
+      try {
+        const now = await home.read(resource)
+        here = now.id
+        keep({ key: here, resource, id: now.id, etag: now.etag, modified: '', ...(row.folder === undefined ? {} : { folder: current(row.folder) }), data: now.data, rest: now.rest })
+      }
+      catch (error) {
+        if (error instanceof LwsError && error.status === 404) return key
+        throw error
+      }
+    }
+    if (here !== key) aliases.set(key, here)
+    return here
   }
 
   /** Stores a new row, and keys it anew by its resource once nothing else of it is queued. */
@@ -1139,7 +1207,19 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         throw error
       }
     }
-    return attempt(base, 4)
+    // Another tab may have made the change on a newer row than this one has: that is no change by someone else.
+    const held = toKeys(base.data) as Record<string, unknown>
+    const differs = Object.entries(mine).some(([name, value]) => !same(original[name], held[name]) && !same(value, held[name]))
+    if (!differs) return attempt(base, 4)
+    const now = await home.readIfChanged(base.resource, base.etag).catch((error: unknown) => {
+      // Gone: the write below says so.
+      if (error instanceof LwsError && error.status === 404) return 'unchanged' as const
+      throw error
+    })
+    if (now === 'unchanged') return attempt(base, 4)
+    const next = { ...base, id: now.id, etag: now.etag, modified: '', data: now.data, rest: now.rest }
+    keep(next)
+    return attempt(next, 4)
   }
 
   const removeStored = async (home: Collection<T>, key: string) => {
@@ -1199,6 +1279,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
     // A batch fills `keys` while it runs; a put-back starts it from an empty list again.
     const given = keys.length
+    const since = disconnects
     const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false })
     transaction.mutate(() => change(keys))
     const mine = new Map(keys.map(key => [key, (made.get(key) ?? 0) + 1]))
@@ -1208,8 +1289,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     keys.forEach(key => failures.delete(key))
     void transaction.commit().then(() => {
       countQueued(keys, -1)
-      // An earlier write of the row ended while this one waited: it left the row 'saving'.
-      setStatus(keys.filter(key => !queued.has(key) && statuses.get(key) === 'saving'), 'synced')
+      // An earlier write of the row ended while this one waited: it left the row 'saving'. Or the row got its new key in
+      // between, and an earlier attempt left 'waiting' there.
+      const now = [...new Set(keys.flatMap(key => [key, current(key)]))]
+      setStatus(now.filter(key => !queued.has(key) && ['saving', 'waiting'].includes(statuses.get(key) ?? '')), 'synced')
       keys.forEach(rekeySoon)
     }, (error: unknown) => {
       countQueued(keys, -1)
@@ -1220,7 +1303,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // the older value after the newer.
       // Without an outbox (a tab that does not lead, or no storage) a write that could not be sent now is not kept
       // either: the row must not go on saying it waits, or that it is saved (THU-1217).
-      const unkept = error instanceof RetryableError
+      const letGoOf = () => since !== disconnects
+      const unkept = error instanceof RetryableError || letGoOf()
       const lost = (status: SyncStatus | undefined) => status === 'saving' || (unkept && status === 'waiting')
       const stuck = keys.filter(key => lost(statuses.get(key)) && made.get(key) === mine.get(key))
       if (closed) return
@@ -1241,9 +1325,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         }
         transact(given === 0 ? [] : [...stuck], change, left)
       }
+      const fail = (detail: string) => record(stuck, { kind: 'update', detail }, () => again())
+      if (letGoOf()) {
+        fail(DISCONNECTED_DETAIL)
+        return
+      }
       if (retries > 0) {
         setTimeout(() => {
           if (closed) return
+          if (letGoOf()) {
+            fail(DISCONNECTED_DETAIL)
+            return
+          }
           try {
             again(retries - 1)
           }
@@ -1253,7 +1346,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         }, 250)
         return
       }
-      record(stuck, { kind: 'update', detail: errorText(error) }, () => again())
+      fail(errorText(error))
     })
   }
 
@@ -1627,6 +1720,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
       await executor.clearOutbox().catch(() => undefined)
       await tabOutbox?.clear().catch(() => undefined)
+      channel?.postMessage(DISCONNECTED)
       close()
       const kept = await keptSubscription()
       if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)

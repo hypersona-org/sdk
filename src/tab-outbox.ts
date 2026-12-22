@@ -12,6 +12,8 @@ import type { LeaderElection, StorageAdapter } from '@tanstack/offline-transacti
 /** How often an open tab looks for changes that a closed one left. */
 const LOOK_EVERY = 10_000
 const TAB = 'tab '
+/** What the executor puts before the id of a change it stores. */
+const CHANGE = 'tx:'
 
 /** The name of the lock, or channel, a sync's leading tab holds. */
 export function leaderName(scope: string): string {
@@ -46,6 +48,8 @@ export class TabOutbox implements LeaderElection {
   readonly storage: StorageAdapter
   private readonly listeners = new Set<(leading: boolean) => void>()
   private readonly held: (() => void)[] = []
+  /** The changes in this tab's outbox, by the executor's id. */
+  private readonly kept = new Set<string>()
   private readonly adapter: StorageAdapter
   private readonly scope: string
   private readonly locks: LockManager
@@ -63,7 +67,23 @@ export class TabOutbox implements LeaderElection {
     this.locks = locks
     this.beforeTaking = beforeTaking
     this.mine = scope
-    this.storage = scoped(adapter, () => this.mine)
+    const queue = scoped(adapter, () => this.mine)
+    this.storage = {
+      ...queue,
+      keys: async () => {
+        const keys = await queue.keys()
+        keys.forEach(key => this.note(key, true))
+        return keys
+      },
+      set: (key, value) => {
+        this.note(key, true)
+        return queue.set(key, value)
+      },
+      delete: async (key) => {
+        await queue.delete(key)
+        this.note(key, false)
+      },
+    }
   }
 
   async requestLeadership(): Promise<boolean> {
@@ -114,11 +134,23 @@ export class TabOutbox implements LeaderElection {
     return this.looking
   }
 
-  /** Removes what every tab of this sync keeps here. */
+  /** The ids of the changes this tab still has to send, those of a take-over under way included. */
+  async changes(): Promise<string[]> {
+    await this.looking
+    return [...this.kept]
+  }
+
+  /** Removes what every tab of this sync keeps here. Open tabs still have their changes in memory and must be told. */
   async clear(): Promise<void> {
     this.closed = true
     await this.looking
     await scoped(this.adapter, this.scope).clear()
+  }
+
+  private note(key: string, here: boolean) {
+    if (!key.startsWith(CHANGE)) return
+    if (here) this.kept.add(key.slice(CHANGE.length))
+    else this.kept.delete(key.slice(CHANGE.length))
   }
 
   /** Takes a lock and keeps it until this tab stops. False when another tab has it, or none can be had. */
@@ -150,10 +182,15 @@ export class TabOutbox implements LeaderElection {
           if (change === null || this.closed) return
           // Kept here before it is removed there: a page that closes in between leaves it twice, and never not at all.
           await this.storage.set(key.slice(queue.length + 1), change)
-          await this.adapter.delete(key)
+          // Under the lock only a tab that disconnected removes it: then it must not stay here either.
+          if (await this.adapter.get(key) === null) {
+            await this.storage.delete(key.slice(queue.length + 1))
+            return
+          }
           found = true
+          await this.adapter.delete(key)
         })
-      })
+      }).catch(() => undefined) // The next look tries this queue again; what was moved is sent now.
     })
     return found
   }
