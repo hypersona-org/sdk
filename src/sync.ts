@@ -542,6 +542,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const own = new Map<string, number>()
   /** The last write of each other tab that the rows here include. */
   let theirs: [string, number][] = []
+  /** The last write of each other tab that any copy named. The server has them all, so a read that starts now includes them. */
+  const named = new Map<string, number>()
   const noteWrite = (address: string) => own.set(address, ++wrote)
 
   /** Puts one stored entry in place, in the merge base and in the synced rows. */
@@ -710,17 +712,29 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /**
    * A copy of another tab with what this tab wrote and the copy does not include yet: it was saved before the other tab
    * knew. A copy that does include the write is the newer one, so a row it lacks was removed there (THU-1222).
+   * Nothing when neither copy is the newer one: it is not taken over, and the server is read instead.
    */
-  const withOwnWrites = (copy: Snapshot<T>): Snapshot<T> => {
+  const withOwnWrites = (copy: Snapshot<T>): Snapshot<T> | undefined => {
     const writes = Array.isArray(copy.writes) ? copy.writes : []
     const included = new Map(writes).get(tab) ?? 0
-    const knew = new Map(theirs)
-    const unseen = writes.some(([name, number]) => name !== tab && number > (knew.get(name) ?? 0))
-    theirs = writes.filter(([name]) => name !== tab).slice(-TABS_NAMED)
+    const others = writes.filter(([name]) => name !== tab)
+    for (const [name, number] of others) {
+      const last = Math.max(number, named.get(name) ?? 0)
+      named.delete(name)
+      named.set(name, last)
+    }
     const missing = new Set([...own].filter(([, number]) => number > included).map(([address]) => address))
+    const knew = new Map(theirs)
+    if (missing.size > 0 && others.some(([name, number]) => number > (knew.get(name) ?? 0))) {
+      // Both tabs wrote without knowing of the other: only the server knows which write came last. A read that is under
+      // way may have begun too early to tell.
+      const readAgain = () => void refresh().catch(() => undefined)
+      if (reading === undefined) setTimeout(readAgain, 0)
+      else void reading.then(readAgain, readAgain)
+      return undefined
+    }
+    theirs = others.slice(-TABS_NAMED)
     if (missing.size === 0) return copy
-    // Both tabs wrote without knowing of the other: only the server knows which write came last.
-    if (unseen) setTimeout(() => void refresh().catch(() => undefined), 0)
     // The other tabs, and the next page, get them too.
     saveSoon()
     return {
@@ -745,7 +759,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     try {
       const snapshot = JSON.parse(text) as Snapshot<T>
       if (snapshot.version !== SNAPSHOT_VERSION || !Array.isArray(snapshot.rows) || !Array.isArray(snapshot.folders)) return false
-      adopt(withOwnWrites(snapshot))
+      const taken = withOwnWrites(snapshot)
+      if (taken !== undefined) adopt(taken)
       return true
     }
     catch {
@@ -803,7 +818,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
-    const included = theirs
+    const included = [...named].slice(-TABS_NAMED)
     const home = await collection()
     const { lws } = client
     let contents: Awaited<ReturnType<Client['contents']>>

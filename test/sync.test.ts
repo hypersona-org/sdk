@@ -459,6 +459,80 @@ describe('offline-first sync (fixture server)', () => {
       expect(rows(slower)[0]!.data).toMatchObject(both)
     })
 
+    // The other tab read the first change from the server before it wrote its own, and this tab is reading the server when
+    // that copy arrives. What this tab saves meanwhile must not say that it includes the other tab's change.
+    it('keeps the newer change when the other tab changed a row this tab had just changed', async () => {
+      const { other } = await tabs()
+      client = createClient({
+        base: BASE,
+        persona: PERSONA,
+        fetch: async (input, init) => {
+          const answer = await fake.fetch(input, init)
+          await new Promise(resolve => setTimeout(resolve, 150))
+          return answer
+        },
+      })
+      const slower = sync({ broadcast: true, outbox: new MemoryStore() })
+      await slower.refresh()
+      await settle()
+      slower.update(rows(slower)[0]!.key, { name: 'Changed first' })
+      const sent = slower.flush()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      await other.refresh()
+      other.update(rows(other)[0]!.key, { actionStatus: 'CompletedActionStatus' })
+      await other.flush()
+      await sent
+      await slower.refresh()
+      for (let i = 0; i < 5; i++) await settle()
+      const both = { name: 'Changed first', actionStatus: 'CompletedActionStatus' }
+      expect(JSON.parse(stored()[0]![1].body)).toMatchObject(both)
+      expect(rows(other)[0]!.data).toMatchObject(both)
+      expect(rows(slower)[0]!.data).toMatchObject(both)
+    })
+
+    it('reads again after a read that began too early, also when the other tab is gone', async () => {
+      const { other } = await tabs()
+      let answer: () => void = () => undefined
+      let hold: Promise<void> | undefined
+      client = createClient({
+        base: BASE,
+        persona: PERSONA,
+        fetch: async (input, init) => {
+          const response = await fake.fetch(input, init)
+          if ((init?.method ?? 'GET') === 'GET') await hold
+          return response
+        },
+      })
+      const reader = sync({ broadcast: true, outbox: new MemoryStore() })
+      await reader.ready
+      await reader.refresh()
+      await settle()
+      // A row of its own that no copy of the other tab names yet, as when that tab is busy.
+      const key = [...device.values.keys()].find(one => device.values.get(one)!.includes('"writes"'))!
+      const before = JSON.parse(device.values.get(key)!) as { writes: [string, number][] }
+      reader.insert({ ...milk, name: 'Read here' })
+      await reader.flush()
+      await settle()
+      other.close()
+
+      hold = new Promise<void>(resolve => { answer = resolve })
+      const read = reader.refresh()
+      await new Promise(resolve => setTimeout(resolve, 50))
+      // The tab that is gone stored a row and saved its copy last, without the row of this tab.
+      const [resource, first] = stored()[0]!
+      fake.update(resource, first.body.replace('Shared', 'Changed there'))
+      device.values.set(key, JSON.stringify({ ...before, writes: [['a tab that is gone', 1]] }))
+      const channel = new BroadcastChannel(key)
+      channel.postMessage('changed')
+      await settle()
+      channel.close()
+      hold = undefined
+      answer()
+      await read
+      await settle()
+      expect(names(reader)).toEqual(['Changed there', 'Read here'])
+    })
+
     it('still lets a row go that the other tab removed after it took it over', async () => {
       const { other, here } = await tabs()
       here.insert({ ...milk, name: 'New here' })
