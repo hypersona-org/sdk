@@ -1022,6 +1022,48 @@ describe('offline-first sync (fixture server)', () => {
     expect(stored()).toHaveLength(1)
   })
 
+  // The answer to a repeated create has the ETag of the row as it is now, whoever changed it (THU-1244).
+  describe('when the answer to a create was lost and someone else came by before the next try', () => {
+    /** A row that is stored here without this sync hearing so. */
+    const unheard = async () => {
+      const synced = sync()
+      await synced.ready
+      fake.loseAnswers = true
+      const row = synced.insert(milk)
+      await until(() => synced.status(row.key) === 'waiting', 'waiting')
+      fake.loseAnswers = false
+      return { synced, resource: stored()[0]![0] }
+    }
+    const sentAgain = async (synced: Synced<Todo>) => {
+      synced.retryNow()
+      await until(() => synced.pending() === 0, 'the create to be answered')
+    }
+
+    it('shows what they changed, and does not write over it', async () => {
+      const { synced, resource } = await unheard()
+      const there = fake.resources.get(resource)!
+      await fake.fetch(resource, {
+        method: 'PUT', headers: { 'Content-Type': there.mediaType, 'If-Match': `"${there.version}"` }, body: there.body.replace('Buy milk', 'Buy oat milk'),
+      })
+      await sentAgain(synced)
+      expect(names(synced)).toEqual(['Buy oat milk'])
+
+      synced.update(rows(synced)[0]!.key, { actionStatus: 'CompletedActionStatus' })
+      await synced.flush()
+      expect(stored()).toHaveLength(1)
+      expect(JSON.parse(stored()[0]![1].body)).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
+    })
+
+    it('drops the row when they removed it', async () => {
+      const { synced, resource } = await unheard()
+      fake.resources.delete(resource)
+      await sentAgain(synced)
+      await synced.refresh()
+      expect(names(synced)).toEqual([])
+      expect(stored()).toEqual([])
+    })
+  })
+
   // TanStack DB holds back what is read while a write waits for its next try, for as long as that takes (THU-1221).
   describe('while a write waits for a new try', () => {
     const add = (name: string) => fake.add({

@@ -1320,8 +1320,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** Stores a new row, and keys it anew by its resource once nothing else of it is queued. */
   const insertStored = async (home: Collection<T>, key: string, row: Row<T>, idempotencyKey: string) => {
-    const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
+    const first = neverSent.delete(key)
+    const created = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
       { idempotencyKey, ...(row.rest === undefined ? {} : { rest: row.rest }) })
+    // An earlier try may have stored it, and someone may have changed it since: the answer then has the ETag of now,
+    // but not the values. Kept with the values sent here, a later change would write over the other person's.
+    const entity = first ? created : await home.read(created.resource).catch((error: unknown) => {
+      // Removed since: the next read takes the row away.
+      if (error instanceof LwsError && error.status === 404) return created
+      throw error
+    })
     const folder = row.folder === undefined ? undefined : current(row.folder)
     // The answer to an earlier try was lost, and a read brought the row meanwhile: it is this one.
     const twin = [...stored.values()].find(entry => entry.resource === entity.resource && entry.key !== key)
@@ -1493,6 +1501,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     })
   }
 
+  /** Rows made on this page whose create was not sent yet. One from an earlier page may have been. */
+  const neverSent = new Set<string>()
+
   /** The keys of a `batch` under way: its writes join its one transaction. */
   let batched: string[] | undefined
 
@@ -1509,6 +1520,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false, metadata: { addresses } })
     const { mutations } = transaction.mutate(() => change(keys))
     addresses.push(...addressesIn(mutations))
+    mutations.filter(mutation => mutation.type === 'insert').forEach(mutation => neverSent.add(String(mutation.key)))
     const mine = new Map(keys.map(key => [key, (made.get(key) ?? 0) + 1]))
     mine.forEach((count, key) => made.set(key, count))
     countQueued(keys, 1)
