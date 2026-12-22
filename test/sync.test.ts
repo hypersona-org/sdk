@@ -2081,6 +2081,77 @@ describe('a second tab of the app, offline', () => {
     expect(names(left)).toEqual(saved())
   })
 
+  // The row gets its new key only once nothing is waiting any more, so these changes name the key it had at first. The
+  // other tab found the row on the server, under its address, and its device copy replaced the one with both.
+  it.each([
+    ['made before the row was stored', 'before'],
+    ['made after the row was stored', 'after'],
+    ['that adds a row to a folder just made', 'folder'],
+    ['that was reloaded once', 'reloaded'],
+  ])('sends a change of a new row %s, when its tab closes before the row has its new key', async (_, when) => {
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const plain = client
+    let armed = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      // Making a folder takes more than one request, so there the row's own one is the first that fails.
+      if (when === 'folder' && armed && String(init?.body).includes('Buy oat milk')) fake.offline = true
+      const answer = await fake.fetch(input, init)
+      if (init?.method === 'POST' && armed && when !== 'folder') {
+        await gate
+        // Stored, and the next request does not get through.
+        fake.offline = true
+      }
+      return answer
+    } })
+    const closing = tab({ folders: true, broadcast: false })
+    await closing.ready
+    client = plain
+    armed = true
+    const folder = when === 'folder' ? closing.addFolder('Groceries').key : undefined
+    const row = folder === undefined ? closing.insert(milk) : undefined
+    const change = () => folder === undefined
+      ? closing.update(row!.key, { name: 'Buy oat milk' })
+      : void closing.insert({ ...milk, name: 'Buy oat milk' }, { folder })
+    if (when === 'after') {
+      // Just stored, and leaving the outbox: nothing else waited, so its address was not kept there.
+      const gone = outbox.delete.bind(outbox)
+      vi.spyOn(outbox, 'delete').mockImplementationOnce((key) => {
+        change()
+        return gone(key)
+      })
+    }
+    else {
+      change()
+    }
+    release()
+    // What is left: the change, and the address the first one got.
+    await until(() => fake.offline && outboxed() === (when === 'after' ? 1 : 2), 'the first write to be stored')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect([...outbox.values.keys()].filter(key => key.includes('|address:'))).toHaveLength(when === 'after' ? 0 : 1)
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    device.values.clear()
+    fake.offline = false
+
+    if (when === 'reloaded') {
+      fake.offline = true
+      const again = tab({ folders: true, broadcast: false })
+      void again.ready.catch(() => undefined)
+      await until(() => again.pending() === 1, 'the change again')
+      again.close()
+      await new Promise(resolve => setTimeout(resolve, 20))
+      fake.offline = false
+    }
+    const left = tab({ folders: true })
+    await left.ready
+    left.retryNow()
+    await until(() => left.pending() === 0, 'the change to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    await until(() => outboxed() === 0, 'the outbox to be empty')
+    if (folder !== undefined) await until(() => rows(left)[0]?.folder === [...left.folders.values()][0]?.key && left.folders.size === 1, 'the folder of the row')
+  })
+
   it('does not call a change a conflict because the open tab has an older row', async () => {
     const left = tab()
     await left.ready
@@ -2195,33 +2266,36 @@ describe('a second tab of the app, offline', () => {
     const [first, other] = [tab(), tab()]
     await Promise.all([first.ready, other.ready])
     fake.offline = true
-    let row = other.insert(milk)
-    await until(() => other.status(row.key) === 'waiting', 'the write to wait')
+    const row = other.insert(milk)
+    other.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 2, 'the writes kept')
     if (taking) {
       const closing = tab()
       await closing.ready.catch(() => undefined)
       closing.insert({ ...milk, name: 'From a closed tab' })
-      await until(() => outboxed() === 2, 'the second write kept')
+      await until(() => outboxed() === 3, 'the third write kept')
       closing.close()
       await new Promise(resolve => setTimeout(resolve, 20))
       other.retryNow()
     }
     await first.disconnect()
-    await until(() => other.status(row.key) === 'failed', 'the failure')
     other.retryNow()
     await new Promise(resolve => setTimeout(resolve, 600))
-
     expect(outboxed()).toBe(0)
-    expect(other.pending()).toBe(0)
-    expect(names(other)).toEqual([])
-    expect(other.failure(row.key)?.detail).toContain('disconnected in another tab')
+    expect(device.values.size).toBe(0)
 
-    // The other tab goes on: what the person asks for after that is kept and sent.
+    // The other tab goes on with what it has, in memory.
+    expect(names(other)).toContain('Buy oat milk')
+    expect(other.status(row.key)).toBe('waiting')
     fake.offline = false
-    other.retry(row.key)
-    row = other.insert({ ...milk, name: 'Buy bread' })
-    await until(() => other.pending() === 0 && saved().length === 2, 'the writes to be stored')
-    expect(saved()).toEqual(['Buy bread', 'Buy milk'])
+    other.insert({ ...milk, name: 'Buy bread' })
+    other.retryNow()
+    await until(() => other.pending() === 0, 'the writes to be stored')
+    expect(saved()).toEqual(expect.arrayContaining(['Buy bread', 'Buy oat milk']))
+    await other.refresh()
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(outboxed()).toBe(0)
+    expect(device.values.size).toBe(0)
   })
 
   it('does not keep what a disconnect removed while it was being taken over', async () => {
@@ -2245,28 +2319,25 @@ describe('a second tab of the app, offline', () => {
     expect(left.pending()).toBe(0)
   })
 
-  it('says a change failed that was being sent when another tab disconnected', async () => {
+  it('sends an edit that waits behind a write under way when another tab disconnects', async () => {
     let release: () => void = () => undefined
     const gate = new Promise<void>((resolve) => { release = resolve })
     let held = 0
     client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
-      if (init?.method === 'POST' && String(init.body).includes('Buy milk') && held++ === 0) {
-        await gate
-        throw new TypeError('Failed to fetch')
-      }
+      if (init?.method === 'POST' && String(init.body).includes('Buy milk') && held++ === 0) await gate
       return fake.fetch(input, init)
     } })
     const [first, other] = [tab(), tab()]
     await Promise.all([first.ready, other.ready])
     const row = other.insert(milk)
+    other.update(row.key, { name: 'Buy oat milk' })
     await until(() => held === 1, 'the write under way')
     await first.disconnect()
     await new Promise(resolve => setTimeout(resolve, 50))
     release()
-    await until(() => other.status(row.key) === 'failed', 'the failure')
-    await new Promise(resolve => setTimeout(resolve, 400))
+    await until(() => other.pending() === 0, 'the writes to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
     expect(outboxed()).toBe(0)
-    expect(saved()).toEqual([])
   })
 
   // No Web Locks, or no storage: the tab has no outbox, so the app must hear that the change was not kept.

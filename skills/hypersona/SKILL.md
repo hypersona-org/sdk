@@ -259,7 +259,7 @@ todos.update(row.key, { starred: true })         // shown at once, stored in the
 - Writes wait in an outbox while the device is offline and are retried, in every tab the app is open in; a create never stores twice. What a closed tab left is sent by another tab, or when the app opens again. Show `status(key)` (`synced`, `saving`, `waiting`, `failed`, `conflict`) where it helps the person.
 - When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail` and `code` (such as `quota_exceeded` when the storage is full): show it, then `retry(key)` or `dismiss(key)`.
 - Changes made elsewhere arrive on their own. When the token is no longer accepted, `onAuthRequired` is called and the writes wait: connect again, then call `retryNow()`.
-- On disconnect or a persona switch, call `todos.disconnect()`: it removes this device copy and its outbox, and what other open tabs had not sent yet: those rows become `failed` there. The copy holds the person's data, never a token.
+- On disconnect or a persona switch, call `todos.disconnect()`: it removes this device copy and its outbox. Another open tab goes on sending what it has, but keeps none of it on the device any more. The copy holds the person's data, never a token.
 
 ## 7. Handle every refusal
 
