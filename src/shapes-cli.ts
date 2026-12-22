@@ -118,13 +118,18 @@ export function showHelp(io: ShapesIo, name: string | undefined): number {
 /**
  * The address to send the publish credential to and the credential, or the exit code after saying what is missing.
  * The address is the one given with --base or HYPERSONA_BASE_URL, or the hosted service. A repository's hypersona.json
- * never decides where the credential goes: one that names another service stops the command until the caller says so.
+ * never decides where the credential goes: one that names another service stops the command until the caller says so,
+ * also when the command names its file or package and needs nothing else from the manifest.
  */
-function destination(given: string, manifest: Manifest | undefined, io: ShapesIo): { base: string, token: string } | number {
-  const service = withoutTrailingSlash(manifest?.service ?? '')
-  if (!given && service && service !== DEFAULT_BASE) {
-    refuse(io, `The manifest names the service ${service}. Say where your publish key goes with --base or HYPERSONA_BASE_URL.`)
-    return 2
+function destination(given: string, manifestFile: string, io: ShapesIo): { base: string, token: string } | number {
+  if (!given && existsSync(manifestFile)) {
+    const manifest = readManifest(manifestFile, io)
+    if (!manifest) return 2
+    const service = withoutTrailingSlash(manifest.service ?? '')
+    if (service && service !== DEFAULT_BASE) {
+      refuse(io, `${manifestFile} names the service ${service}. Say where your publish key goes with --base or HYPERSONA_BASE_URL.`)
+      return 2
+    }
   }
   const base = given || DEFAULT_BASE
   if (!safeAddress(base)) {
@@ -152,10 +157,9 @@ async function ownVersion(command: string, manifestFile: string, named: string |
     return 2
   }
   let slug = named
-  let manifest: Manifest | undefined
   if (slug === undefined) {
     // As for check and publish, the manifest names the package and never the address the credential goes to.
-    manifest = readManifest(manifestFile, io)
+    const manifest = readManifest(manifestFile, io)
     if (!manifest) return 2
     if (!manifest.publish) {
       refuse(io, `Give --package and --version, or describe the package under "publish" in ${manifestFile}.`)
@@ -164,7 +168,7 @@ async function ownVersion(command: string, manifestFile: string, named: string |
     slug = manifest.publish.name
     version = manifest.publish.version
   }
-  const to = destination(given, manifest, io)
+  const to = destination(given, manifestFile, io)
   if (typeof to === 'number') return to
   const { base } = to
   // The version's address holds the developer name, which the service tells for the publish credential.
@@ -255,7 +259,7 @@ async function send(command: 'check' | 'publish', draft: boolean, file: string |
       return 2
     }
   }
-  const to = destination(given, manifest, io)
+  const to = destination(given, manifestFile, io)
   if (typeof to === 'number') return to
   const { base } = to
   const turtle = manifest ? await manifestTurtle(manifestFile, manifest, base, to.token, io) : fileTurtle(file!, io)

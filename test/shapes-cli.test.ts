@@ -429,7 +429,7 @@ describe('hypersona shapes (fake service)', () => {
     expect(await runShapes(['shapes', 'release', '--manifest', manifest], fake)).toBe(2)
     expect(await runShapes(['shapes', 'status', '--manifest', manifest], fake)).toBe(2)
     expect(calls).toEqual([])
-    expect(err[0]).toBe('✗ The manifest names the service https://elsewhere.example. Say where your publish key goes with --base or HYPERSONA_BASE_URL.')
+    expect(err[0]).toBe(`✗ ${manifest} names the service https://elsewhere.example. Say where your publish key goes with --base or HYPERSONA_BASE_URL.`)
   })
 
   it('check, publish, release and status go to the hosted service when no address is given (THU-1235)', async () => {
@@ -446,6 +446,24 @@ describe('hypersona shapes (fake service)', () => {
     const { fake, calls } = io(answer, { HYPERSONA_PUBLISH_TOKEN: TOKEN })
     await runShapes(['shapes', 'check', packageFile()], fake)
     expect(calls.map((call) => call.url)).toEqual(['https://app.hypersona.org/shapes/checks'])
+  })
+
+  it('a manifest that names another service also stops a command that names its file or package', async () => {
+    const manifest = project({ service: 'https://elsewhere.example', publish: PACKAGE })
+    const answer = (call: Call) => (call.method === 'PATCH' ? json(200, {}) : ACCOUNT('ruben')(call))
+    const went: string[] = []
+    for (const args of [['check', packageFile()], ['publish', packageFile()], ['release', '--package', 'recipes', '--version', '1.0.0'], ['status', '--package', 'recipes', '--version', '1.0.0']]) {
+      const { fake, calls } = io(answer, { HYPERSONA_PUBLISH_TOKEN: TOKEN })
+      const code = await runShapes(['shapes', ...args, '--manifest', manifest], fake)
+      went.push(`${args[0]} ${code} ${calls.map(call => `${call.method} ${call.url}`).join(', ')}`)
+    }
+    expect(went).toEqual(['check 2 ', 'publish 2 ', 'release 2 ', 'status 2 '])
+
+    // One that cannot be read may name another service too.
+    writeFileSync(manifest, '{')
+    const { fake, calls } = io(answer, { HYPERSONA_PUBLISH_TOKEN: TOKEN })
+    expect(await runShapes(['shapes', 'check', packageFile(), '--manifest', manifest], fake)).toBe(2)
+    expect(calls).toEqual([])
   })
 
   it('init without an address names the package for the hosted service', async () => {
