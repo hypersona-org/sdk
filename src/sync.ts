@@ -714,9 +714,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const withOwnWrites = (copy: Snapshot<T>): Snapshot<T> => {
     const writes = Array.isArray(copy.writes) ? copy.writes : []
     const included = new Map(writes).get(tab) ?? 0
+    const knew = new Map(theirs)
+    const unseen = writes.some(([name, number]) => name !== tab && number > (knew.get(name) ?? 0))
     theirs = writes.filter(([name]) => name !== tab).slice(-TABS_NAMED)
     const missing = new Set([...own].filter(([, number]) => number > included).map(([address]) => address))
     if (missing.size === 0) return copy
+    // Both tabs wrote without knowing of the other: only the server knows which write came last.
+    if (unseen) setTimeout(() => void refresh().catch(() => undefined), 0)
     // The other tabs, and the next page, get them too.
     saveSoon()
     return {

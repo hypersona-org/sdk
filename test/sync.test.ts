@@ -432,6 +432,33 @@ describe('offline-first sync (fixture server)', () => {
       expect(names(third)).toEqual(['Shared', 'Stored meanwhile'])
     })
 
+    // The slower tab's write gets 412 and is merged over the first one's, so its copy holds the newest row and still does
+    // not name the first tab's write. Neither copy is newer; the server knows.
+    it('shows both changes when two tabs change one row at the same moment', async () => {
+      const { other } = await tabs()
+      client = createClient({
+        base: BASE,
+        persona: PERSONA,
+        fetch: async (input, init) => {
+          await new Promise(resolve => setTimeout(resolve, 150))
+          return fake.fetch(input, init)
+        },
+      })
+      const slower = sync({ broadcast: true, outbox: new MemoryStore() })
+      await slower.ready
+      await settle()
+      other.update(rows(other)[0]!.key, { name: 'Changed first' })
+      slower.update(rows(slower)[0]!.key, { actionStatus: 'CompletedActionStatus' })
+      await Promise.all([other.flush(), slower.flush()])
+      await settle()
+      await settle()
+      await settle()
+      const both = { name: 'Changed first', actionStatus: 'CompletedActionStatus' }
+      expect(JSON.parse(stored()[0]![1].body)).toMatchObject(both)
+      expect(rows(other)[0]!.data).toMatchObject(both)
+      expect(rows(slower)[0]!.data).toMatchObject(both)
+    })
+
     it('still lets a row go that the other tab removed after it took it over', async () => {
       const { other, here } = await tabs()
       here.insert({ ...milk, name: 'New here' })
