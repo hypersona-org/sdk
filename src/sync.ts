@@ -1334,20 +1334,41 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /**
    * Creates a row that another version of the binding made. This one writes it a little differently, so when that
-   * version stored it and only the answer was lost, the server refuses the key: it saw another request with it. The row
-   * is there then, and is looked for. One that was changed since is not recognised, and is made once more.
+   * version stored it already, the server refuses the key: it saw another request with it. A row whose address is known
+   * is read; one whose answer was lost is looked for. One that was changed since is not recognised, and is made once
+   * more.
    */
-  const createMoved = async (into: Collection<T>, row: Row<T>, create: (idempotencyKey: string) => Promise<Entity<T>>, idempotencyKey: string): Promise<Entity<T>> => {
+  const createMoved = async (into: Collection<T>, key: string, row: Row<T>, create: (idempotencyKey: string) => Promise<Entity<T>>, idempotencyKey: string): Promise<Entity<T>> => {
+    // Stored by an earlier try, which stopped at a later row of the same change.
+    const address = stored.get(current(key))?.resource ?? addressOf(key)
+    const known = address === undefined ? undefined : await readUnlessGone(into, address)
+    if (known !== undefined) return known
     try {
       return await create(idempotencyKey)
     }
     catch (error) {
       // A document the shape refuses is a 422 too, and says what is wrong with it.
       if (!(error instanceof LwsError) || error.status !== 422 || (error.problem.violations ?? []).length > 0) throw error
-      const mine = new Set([...aliases.values(), ...[...stored.values()].filter(entry => entry.key.startsWith('urn:uuid:')).map(entry => entry.resource)])
+      const others = await otherRows(key)
       const there = await into.list()
-      return there.find(entity => !mine.has(entity.resource) && alike(row, entity.data)) ?? create(`${idempotencyKey}.moved`)
+      return there.find(entity => !others.has(entity.resource) && alike(row, entity.data)) ?? create(`${idempotencyKey}.moved`)
     }
+  }
+
+  const readUnlessGone = (from: Collection<T>, resource: string): Promise<Entity<T> | undefined> =>
+    from.read(resource).catch((error: unknown) => {
+      if (error instanceof LwsError && error.status === 404) return undefined
+      throw error
+    })
+
+  /** The addresses of rows that are certainly not the one with this key: made here as another, or named by a waiting change. */
+  const otherRows = async (key: string): Promise<Set<string>> => {
+    const made = [...stored.values()].filter(entry => entry.key.startsWith('urn:uuid:')).map(entry => entry.resource)
+    const waiting = (await executor.peekOutbox()).flatMap(change => [
+      ...((change.metadata as { addresses?: [string, string][] } | undefined)?.addresses ?? []).map(([, address]) => address),
+      ...change.mutations.filter(mutation => mutation.key !== key).map(mutation => stored.get(current(String(mutation.key)))?.resource ?? (mutation.original as Partial<Row<T>>).resource),
+    ])
+    return new Set([...aliases.values(), ...made, ...waiting].filter(address => address !== undefined))
   }
 
   /** Stores a new row, and keys it anew by its resource once nothing else of it is queued. */
@@ -1355,7 +1376,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const into = home.in(containerOf(home, row.folder))
     const create = (as: string) => into.create(toAddresses(row.data as Record<string, unknown>) as T,
       { idempotencyKey: as, ...(row.rest === undefined ? {} : { rest: row.rest }) })
-    const entity = moved ? await createMoved(into, row, create, idempotencyKey) : await create(idempotencyKey)
+    const entity = moved ? await createMoved(into, key, row, create, idempotencyKey) : await create(idempotencyKey)
     const folder = row.folder === undefined ? undefined : current(row.folder)
     // The answer to an earlier try was lost, and a read brought the row meanwhile: it is this one.
     const twin = [...stored.values()].find(entry => entry.resource === entity.resource && entry.key !== key)
@@ -1451,11 +1472,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (base.other) {
       // Another version of the binding read it, so a property this one names may still be in its rest.
       const { other: _other, ...row } = base
-      const now = await home.read(base.resource).catch((error: unknown) => {
-        // Gone: the write below says so.
-        if (error instanceof LwsError && error.status === 404) return undefined
-        throw error
-      })
+      // Gone: the write below says so.
+      const now = await readUnlessGone(home, base.resource)
       const next = now === undefined ? row : { ...row, id: now.id, etag: now.etag, data: now.data, rest: now.rest }
       if (now !== undefined) keep(next)
       return attempt(next, 4)

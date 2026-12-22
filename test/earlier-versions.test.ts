@@ -267,6 +267,74 @@ describe('an app that moved to another version of its kind', () => {
     expect(stored()).toEqual(['Buy milk', 'Soy milk'])
   })
 
+  /** A fetch whose creates of a row may never arrive, or lose their answer. */
+  const unsteady = (what: (body: string) => 'cut' | 'lost' | 'fine') => (async (input: string, init?: RequestInit) => {
+    const creates = init?.method === 'POST' && String(init.body).includes('actionStatus')
+    const end = creates ? what(String(init.body)) : 'fine'
+    if (end === 'cut') throw new TypeError('no network')
+    const response = await fake.fetch(input, init)
+    if (end === 'lost') throw new TypeError('the answer is lost')
+    return response
+  }) as typeof fetch
+
+  it.each([
+    ['its answer came', 'fine', 0],
+    ['its answer was lost, and the change is tried twice', 'lost', 1],
+  ] as const)('stores the first row of a batch once when the second did not arrive and %s', async (_, first, cutAfter) => {
+    let cut = Infinity
+    client = createClient({ base: BASE, persona: PERSONA, fetch: unsteady((body) => {
+      if (body.includes('Eggs')) return cut-- > 0 ? 'cut' : 'fine'
+      return cut === Infinity ? first : 'fine'
+    }) })
+    const before = sync(EARLIER)
+    await before.ready
+    before.batch(() => {
+      before.insert(milk)
+      before.insert({ ...milk, name: 'Eggs' })
+    })
+    await until(() => stored().length === 1, 'the first of the batch')
+    await saved()
+    before.close()
+    cut = cutAfter
+
+    const after = sync(NEWER)
+    await after.ready
+    await until(() => {
+      after.retryNow()
+      return after.pending() === 0
+    }, 'an empty outbox')
+    expect(stored()).toEqual(['Buy milk', 'Eggs'])
+  })
+
+  it('does not take another row with the same data for it when a waiting change names that one', async () => {
+    let lost = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: losing(() => lost) })
+    const elsewhere = sync(EARLIER, { store: new MemoryStore(), outbox: new MemoryStore() })
+    await elsewhere.ready
+    elsewhere.insert(milk)
+    await elsewhere.flush()
+    const before = sync(EARLIER)
+    await before.ready
+    const [old] = [...before.rows.keys()]
+    lost = true
+    const row = before.insert(milk)
+    await until(() => stored().length === 2, 'the create to land')
+    fake.offline = true
+    await pause(5)
+    before.update(row.key, { name: 'Oat milk' })
+    await pause(5)
+    before.remove(old!)
+    await saved()
+    before.close()
+    lost = false
+    fake.offline = false
+
+    const after = sync(NEWER)
+    await after.ready
+    await until(() => after.pending() === 0, 'an empty outbox')
+    expect(stored()).toEqual(['Oat milk'])
+  })
+
   it('says so when the newer version refuses a row that waited', async () => {
     const before = sync(EARLIER)
     await before.ready
