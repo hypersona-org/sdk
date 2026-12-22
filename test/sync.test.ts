@@ -612,6 +612,10 @@ describe('offline-first sync (fixture server)', () => {
     let asked: string[]
     /** Lets this many documents be read; the others wait. */
     let allow: (count: number) => void
+    /** What the answer to an insert waits for. */
+    let inserted: Promise<void> | undefined
+    /** What listing the folder waits for. */
+    let listing: Promise<void> | undefined
 
     const store = (count: number, body: (index: number) => object, parent = home) => {
       for (let i = 0; i < count; i++) {
@@ -623,6 +627,8 @@ describe('offline-first sync (fixture server)', () => {
       home = fake.folder('Todos')
       documents = []
       asked = []
+      inserted = undefined
+      listing = undefined
       let allowed = 0
       const waiting: (() => void)[] = []
       allow = (count) => {
@@ -638,7 +644,10 @@ describe('offline-first sync (fixture server)', () => {
           if (allowed-- <= 0) await new Promise<void>(resolve => waiting.push(resolve))
           await new Promise(resolve => setTimeout(resolve, 250))
         }
-        return fake.fetch(input, init)
+        if (method === 'GET' && url === home) await listing
+        const answer = await fake.fetch(input, init)
+        if (method === 'POST' && !url.includes('search')) await inserted
+        return answer
       }
       client = createClient({ base: BASE, persona: PERSONA, fetch: gated })
     })
@@ -725,6 +734,61 @@ describe('offline-first sync (fixture server)', () => {
       expect(new Set(asked.slice(before)).size).toBeLessThanOrEqual(7)
 
       await until(() => [...device.values.values()].every(text => !text.includes('"partial":true')), 'the whole copy saved')
+    })
+
+    /** Holds the answer to an insert, which the server stores at once, until released. */
+    const holdInsert = () => {
+      let release: () => void = () => undefined
+      inserted = new Promise<void>(resolve => { release = resolve })
+      return () => release()
+    }
+
+    it('is ready with every row when a write still runs as the read ends, and reads no row twice', async () => {
+      store(12, i => ({ name: `Number ${i}` }))
+      const release = holdInsert()
+      const synced = sync()
+      const ready = settled(synced)
+      allow(6)
+      await until(() => rows(synced).length >= 6, 'the first rows')
+      const mine = synced.insert({ ...milk, name: 'Added here' })
+      await until(() => stored().length === 13, 'the insert at the server')
+      allow(100)
+      await until(() => asked.length === 12, 'every document asked for')
+      await new Promise(resolve => setTimeout(resolve, 500))
+      expect(ready()).toBe(false)
+      release()
+
+      await synced.ready
+      expect(rows(synced)).toHaveLength(13)
+      expect(synced.fresh).toBe(true)
+      expect(synced.status(mine.key)).toBe('synced')
+      expect(asked).toHaveLength(12)
+    })
+
+    it('does not bring back a row that was added and removed while the rest was read', async () => {
+      store(12, i => ({ name: `Number ${i}` }))
+      const release = holdInsert()
+      const synced = sync()
+      // Stored before the folder is listed, so this read brings the new row too.
+      let list: () => void = () => undefined
+      listing = new Promise<void>(resolve => { list = resolve })
+      const mine = synced.insert({ ...milk, name: 'Added here' })
+      await until(() => stored().length === 13, 'the insert at the server')
+      list()
+      await until(() => asked.length > 0, 'the first documents asked for')
+      synced.remove(mine.key)
+      await new Promise(resolve => setTimeout(resolve, 300))
+      release()
+      await until(() => stored().length === 12, 'the remove at the server')
+      await until(() => synced.pending() === 0, 'both writes done')
+
+      allow(6)
+      await until(() => rows(synced).length >= 6, 'the first rows')
+      expect(names(synced)).not.toContain('Added here')
+      allow(100)
+      await synced.ready
+      expect(names(synced)).not.toContain('Added here')
+      expect(rows(synced)).toHaveLength(12)
     })
 
     it('keeps the key a row was first shown with when two documents have one @id', async () => {

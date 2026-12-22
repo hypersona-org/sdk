@@ -393,6 +393,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let fresh = false
   /** Whether `stored` holds the whole kind, as last read here or by an earlier page. */
   let haveAll = false
+  /** Addresses of rows taken out since the read under way began: what that read still brings of them is not shown. */
+  let takenOut = new Set<string>()
   let reading: Promise<void> | undefined
 
   const notify = () => listeners.forEach(listener => {
@@ -550,6 +552,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const drop = (key: string) => {
     const entry = stored.get(key)
     if (entry === undefined) return
+    takenOut.add(entry.resource)
     stored.delete(key)
     applyRows([{ type: 'delete', row: rowOf(entry) }])
     saveSoon()
@@ -758,7 +761,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }, Math.max(shown + wait - Date.now(), 50))
     }
     const show = () => {
-      if (closed || disconnecting) held = []
+      // Another tab may have read the whole kind meanwhile: its copy, taken over here, is the newer one.
+      if (closed || disconnecting || haveAll) held = []
       if (running > 0 || held.length === 0) return
       const known = new Set([...folderRows.values()].map(folder => folder.container))
       const newFolders = titled.filter(folder => !known.has(folder.container))
@@ -766,8 +770,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       newFolders.forEach(folder => folderRows.set(folder.key, folder))
       applyFolders(newFolders.map(folder => ({ type: 'insert', folder })))
       const added: Stored<T>[] = []
+      const here = new Set([...takenOut, ...[...stored.values()].map(entry => entry.resource)])
       for (const entry of held) {
-        if (stored.keyAt(entry.resource) !== undefined) continue
+        if (here.has(entry.resource)) continue
         // Two resources with one @id keep apart by their address. The read's own entry gets the key too.
         if (stored.has(entry.key)) entry.key = entry.resource
         stored.set(entry.key, entry)
@@ -796,6 +801,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
+  /** Waits until no write is being sent. One that waits for the network is not. */
+  const written = async (): Promise<void> => {
+    if (running === 0 || closed) return
+    await lastWrite
+    return written()
+  }
+
   /** Rows shown before `added` whose references name one of them, to show its key where they had its address. */
   const pointingAt = (added: Stored<T>[]): { type: 'update', row: Row<T> }[] => {
     const rekeyed = new Set(added.filter(entry => entry.key !== entry.resource).map(entry => entry.resource))
@@ -808,6 +820,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
+    takenOut = new Set()
     const home = await collection()
     const { lws } = client
     let contents: Awaited<ReturnType<Client['contents']>>
@@ -876,6 +889,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       arriving?.end()
       throw error
     })
+    // On a first load what is left is shown once the write under way is done, not dropped and read again.
+    if (arriving !== undefined) await written()
     if (writes !== writesDone || running > 0) {
       // A write landed while this read ran, so the read may predate it. The next read shows what is stored. Rows of a
       // first load that no write can have touched yet stay, so the next read does not start over.
@@ -1498,6 +1513,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
   if (typeof window !== 'undefined') window.addEventListener('online', onVisible)
 
+  /** Reads until every row is in: a read that a write crossed is set aside, and the next one has only the rest to do. */
+  const readWhole = async (): Promise<void> => {
+    if (haveAll || closed) return
+    await refresh()
+    return readWhole()
+  }
+
   const ready = (async () => {
     await executor.waitForInit().catch(() => undefined)
     const fromDevice = await loadSnapshot(true)
@@ -1505,9 +1527,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     markFoldersReady()
     // Without a device copy there is nothing to wait for: the rows come from the server, as before.
     markKnown()
-    const first = refresh()
-    if (!fromDevice) await first
-    else first.catch(() => undefined)
+    if (fromDevice) refresh().catch(() => undefined)
+    else await readWhole()
   })()
   void rowsReady
 
