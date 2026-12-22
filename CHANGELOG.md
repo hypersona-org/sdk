@@ -2,6 +2,24 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.13.1](https://github.com/hypersona-org/sdk/compare/v0.13.0...v0.13.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **oauth:** read the shared store before start() writes to it ([#49](https://github.com/hypersona-org/sdk/issues/49)) ([629095c](https://github.com/hypersona-org/sdk/commit/629095c8b054c59a016dea55bd716aeb185d87e3))
+* **oauth:** stay signed out when disconnect meets a waiting answer ([#48](https://github.com/hypersona-org/sdk/issues/48)) ([442be81](https://github.com/hypersona-org/sdk/commit/442be81692bf561463dfc67058c9f09945cba79b))
+* **sync:** keep what a tab wrote when it takes over an older copy ([#52](https://github.com/hypersona-org/sdk/issues/52)) ([77eb8cc](https://github.com/hypersona-org/sdk/commit/77eb8cca1de0a26059ad30309a9900c74a3c856e))
+* **sync:** let a row that was just stored be changed while another write is sent ([#51](https://github.com/hypersona-org/sdk/issues/51)) ([9283be6](https://github.com/hypersona-org/sdk/commit/9283be639cedc3e0cc086201329e43eec0af8bae))
+* **sync:** look up references once per change, not once per row ([#43](https://github.com/hypersona-org/sdk/issues/43)) ([cce05e2](https://github.com/hypersona-org/sdk/commit/cce05e2cc28518a15dc739d4bd396f02fbb952ac))
+* **typegen:** bind a field the context types as xsd:date as a date (THU-1195) ([#41](https://github.com/hypersona-org/sdk/issues/41)) ([375df82](https://github.com/hypersona-org/sdk/commit/375df82ca9861d4499b45bb0fadf44c44cbc13ff))
+
+
+### Documentation
+
+* **readme:** the Connect sentence is detail.problem.text ([#44](https://github.com/hypersona-org/sdk/issues/44)) ([2da3152](https://github.com/hypersona-org/sdk/commit/2da315241231b1d7e368f78fcaed25c5bbd8621e))
+* **skill:** current Claude and ChatGPT steps, the circle, and a base path ([#39](https://github.com/hypersona-org/sdk/issues/39)) ([b19fcc6](https://github.com/hypersona-org/sdk/commit/b19fcc63eb08a0600b287bfeb27382361313e680))
+
 ## [0.13.0](https://github.com/hypersona-org/sdk/compare/v0.12.0...v0.13.0) (2026-12-20)
 
 
