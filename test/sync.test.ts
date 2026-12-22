@@ -2484,6 +2484,111 @@ describe('a second tab of the app, offline', () => {
     expect(saved()).toEqual(['Buy milk'])
   })
 
+  // THU-1242: the outbox sorts by the millisecond, and lists its keys by their random ids.
+  it('sends the changes of one millisecond in the order they were made, after a reload', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    const row = before.insert(milk)
+    before.update(row.key, { name: 'Buy oat milk' })
+    before.update(row.key, { name: 'Buy soy milk' })
+    await until(() => outboxed() === 3, 'the writes kept')
+    before.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const kept = [...outbox.values].reverse()
+    outbox.values.clear()
+    kept.forEach(([key, change]) => outbox.values.set(key, JSON.stringify({ ...JSON.parse(change) as object, createdAt: '2026-11-17T16:00:00.000Z' })))
+
+    fake.offline = false
+    const reloaded = tab()
+    await reloaded.ready
+    expect(names(reloaded)).toEqual(['Buy soy milk'])
+    await until(() => reloaded.pending() === 0, 'the writes to be stored')
+    expect(saved()).toEqual(['Buy soy milk'])
+    expect(reloaded.failure(row.key)).toBeUndefined()
+  })
+
+  it('keeps that order when a change had a failed try in between, and the app opens once more', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    before.insert({ ...milk, name: 'Bread' })
+    before.insert({ ...milk, name: 'Eggs' })
+    const row = before.insert(milk)
+    before.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 4, 'the writes kept')
+    before.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // Three in one millisecond, the fourth in the next.
+    outbox.values.forEach((change, key) => {
+      const made = JSON.parse(change) as { mutations: { type: string }[] }
+      outbox.values.set(key, JSON.stringify({ ...made, createdAt: made.mutations[0]!.type === 'insert' ? '2026-11-17T16:00:00.000Z' : '2026-11-17T16:00:00.001Z' }))
+    })
+
+    // The network drops at the third create.
+    const real = fake.fetch
+    let cut = true
+    client = createClient({ base: BASE, persona: PERSONA, fetch: (async (input: string, init?: RequestInit) => {
+      if (cut && init?.method === 'POST' && String(init.body).includes('Buy milk')) throw new TypeError('no network')
+      return real(input, init)
+    }) as typeof fetch })
+    fake.offline = false
+    const second = tab()
+    await second.ready
+    await until(() => saved().length === 2, 'the first two')
+    await new Promise(resolve => setTimeout(resolve, 300))
+    second.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    cut = false
+    const third = tab()
+    await third.ready
+    await until(() => {
+      third.retryNow()
+      return third.pending() === 0
+    }, 'the writes to be stored')
+    expect(saved()).toEqual(['Bread', 'Buy oat milk', 'Eggs'])
+  })
+
+  it('sends a change made just after a reload behind the ones it builds on', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    const made = Array.from({ length: 400 }, (_, i) => before.insert({ ...milk, name: `Item ${i}` }))
+    await until(() => outboxed() === 400, 'the writes kept')
+    before.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const at = new Date().toISOString()
+    outbox.values.forEach((change, key) => outbox.values.set(key, JSON.stringify({ ...JSON.parse(change) as object, createdAt: at })))
+    const reloaded = tab()
+    // Opened offline: its first read fails.
+    reloaded.ready.catch(() => undefined)
+    await until(() => names(reloaded).length === 400, 'the rows on screen')
+    reloaded.update(made.at(-1)!.key, { name: 'Changed' })
+    fake.offline = false
+    await until(() => {
+      reloaded.retryNow()
+      return reloaded.pending() === 0
+    }, 'the writes to be stored')
+    expect(saved()).toContain('Changed')
+  }, 20000)
+
+  it('still sends a change that an SDK without that order stored', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    before.insert(milk)
+    await until(() => outboxed() === 1, 'the write kept')
+    before.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    outbox.values.forEach((change, key) => outbox.values.set(key, JSON.stringify({ ...JSON.parse(change) as object, metadata: {} })))
+
+    fake.offline = false
+    const reloaded = tab()
+    await reloaded.ready
+    await until(() => reloaded.pending() === 0, 'the write to be stored')
+    expect(saved()).toEqual(['Buy milk'])
+  })
+
   it.each([
     ['the first tab', true],
     ['the second tab', true],

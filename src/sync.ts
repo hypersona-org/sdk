@@ -10,7 +10,7 @@
 import { createCollection } from '@tanstack/db'
 import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
 import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
-import type { LeaderElection, OfflineExecutor, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
+import type { LeaderElection, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
 import { ClientViolationError, inParallel, restFor } from './client.js'
 import { LwsError } from './lws.js'
@@ -535,6 +535,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ...withLeader(tabOutbox ?? leadsAfter(found, options.leaderElection ?? defaultLeader(id))),
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
+    beforeRetry: inOrder,
     onLeadershipChange: (leader) => {
       if (!ownStream) leadershipChanged(leader)
     },
@@ -1557,6 +1558,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     })
   }
 
+  /** How many changes this sync made: the place of the next one among those of the same millisecond. */
+  let ordered = 0
+
   /** The keys of a `batch` under way: its writes join its one transaction. */
   let batched: string[] | undefined
 
@@ -1570,7 +1574,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // A batch fills `keys` while it runs; a put-back starts it from an empty list again.
     const given = keys.length
     const addresses: [string, string][] = []
-    const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false, metadata: { addresses } })
+    const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false, metadata: { addresses, order: ordered++ } })
     const { mutations } = transaction.mutate(() => change(keys))
     addresses.push(...addressesIn(mutations))
     const mine = new Map(keys.map(key => [key, (made.get(key) ?? 0) + 1]))
@@ -2112,6 +2116,26 @@ function defaultOutbox(): StorageAdapter | undefined {
 
 function errorText(error: unknown): string {
   return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * The changes an outbox held, each at a time of its own, in the order they were made. The executor sorts them by the
+ * millisecond, and those of the same one come back in any order: a change to a new row was then sent before the row,
+ * and lost (THU-1242). One that an SDK before this stored has no place among them, and keeps the one it is read in.
+ *
+ * Times only move back, never forward: a change made later may build on these, and keeps the time it has.
+ */
+function inOrder(changes: OfflineTransaction[]): OfflineTransaction[] {
+  const place = (change: OfflineTransaction) => (change.metadata as { order?: number } | undefined)?.order ?? 0
+  let next = Infinity
+  return changes
+    .toSorted((one, two) => one.createdAt.getTime() - two.createdAt.getTime() || place(one) - place(two))
+    .reduceRight<OfflineTransaction[]>((later, change) => {
+      next = Math.min(change.createdAt.getTime(), next - 1)
+      later.push({ ...change, createdAt: new Date(next) })
+      return later
+    }, [])
+    .reverse()
 }
 
 function same(left: unknown, right: unknown): boolean {
