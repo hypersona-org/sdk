@@ -1000,6 +1000,242 @@ describe('offline-first sync (fixture server)', () => {
 
   // THU-481: a to-do another app stored with a property this shape does not name keeps it when it is ticked, renamed
   // or moved, also when the other app changes it again while this device's change is on its way.
+  // A kind of thousands of documents is read one request each, so the rows show while the rest comes in (THU-1209).
+  describe('a first load that takes a while', () => {
+    let home: string
+    /** Addresses of the documents, in the order they were stored. */
+    let documents: string[]
+    /** Addresses read so far, in order. */
+    let asked: string[]
+    /** Lets this many documents be read; the others wait. */
+    let allow: (count: number) => void
+    /** What the answer to an insert waits for. */
+    let inserted: Promise<void> | undefined
+    /** What listing the folder waits for. */
+    let listing: Promise<void> | undefined
+
+    const store = (count: number, body: (index: number) => object, parent = home) => {
+      for (let i = 0; i < count; i++) {
+        documents.push(fake.add({ kind: 'data', parent, body: JSON.stringify({ '@context': `${BASE}/shapes/todo/1.0.0/Todo.context.jsonld`, '@id': '', '@type': 'Todo', ...milk, ...body(i) }), mediaType: 'application/ld+json', conformsTo: [SHAPE] }))
+      }
+    }
+
+    beforeEach(() => {
+      home = fake.folder('Todos')
+      documents = []
+      asked = []
+      inserted = undefined
+      listing = undefined
+      let allowed = 0
+      const waiting: (() => void)[] = []
+      allow = (count) => {
+        allowed += count
+        waiting.splice(0, count).forEach(go => go())
+      }
+      const gated: typeof fetch = async (input, init) => {
+        const url = input instanceof Request ? input.url : String(input)
+        const method = (init?.method ?? 'GET').toUpperCase()
+        if (method === 'GET' && documents.includes(url)) {
+          asked.push(url)
+          // The first rows show 200 ms after the first load began, so each document takes a while here.
+          if (allowed-- <= 0) await new Promise<void>(resolve => waiting.push(resolve))
+          await new Promise(resolve => setTimeout(resolve, 250))
+        }
+        if (method === 'GET' && url === home) await listing
+        const answer = await fake.fetch(input, init)
+        if (method === 'POST' && !url.includes('search')) await inserted
+        return answer
+      }
+      client = createClient({ base: BASE, persona: PERSONA, fetch: gated })
+    })
+
+    /** Whether `ready` has resolved, without waiting for it. */
+    const settled = (synced: Synced<Todo>) => {
+      let done = false
+      void synced.ready.then(() => { done = true }, () => undefined)
+      return () => done
+    }
+
+    it('shows the last changed first, before the rest is in, and is ready when all are', async () => {
+      store(20, i => ({ name: `Number ${String(i).padStart(2, '0')}` }))
+      const synced = sync()
+      const ready = settled(synced)
+      allow(6)
+      await until(() => rows(synced).length >= 6, 'the first rows')
+      expect(names(synced)).toEqual(['Number 14', 'Number 15', 'Number 16', 'Number 17', 'Number 18', 'Number 19'])
+      expect(ready()).toBe(false)
+      expect(synced.fresh).toBe(false)
+
+      allow(14)
+      await synced.ready
+      expect(rows(synced)).toHaveLength(20)
+      expect(synced.fresh).toBe(true)
+      expect(asked).toHaveLength(20)
+    })
+
+    it('shows the folder of a row that arrived', async () => {
+      const list = fake.folder('Groceries', home)
+      store(8, i => ({ name: `Number ${i}` }), list)
+      const synced = sync({ folders: true })
+      allow(6)
+      await until(() => rows(synced).length >= 6, 'the first rows')
+      expect([...synced.folders.values()]).toMatchObject([{ key: list, container: list, title: 'Groceries' }])
+      expect(rows(synced).every(row => row.folder === list)).toBe(true)
+      allow(2)
+      await synced.ready
+      expect(synced.folders.size).toBe(1)
+    })
+
+    it('keeps a change to a row that arrived, and does not read the rows it has again', async () => {
+      store(12, i => ({ name: `Number ${i}` }))
+      const synced = sync()
+      allow(6)
+      await until(() => rows(synced).length >= 6, 'the first rows')
+      const row = rows(synced).find(each => each.data.name === 'Number 9')!
+      synced.update(row.key, { name: 'Changed here' })
+      const mine = synced.insert({ ...milk, name: 'Added here' })
+      await until(() => synced.status(row.key) === 'synced' && synced.status(mine.key) === 'synced', 'both stored')
+
+      allow(100)
+      await until(() => synced.fresh, 'the whole kind')
+      expect(rows(synced)).toHaveLength(13)
+      expect(names(synced)).toContain('Changed here')
+      expect(names(synced)).not.toContain('Number 9')
+      expect(names(synced).filter(name => name === 'Added here')).toHaveLength(1)
+      expect(new Set(rows(synced).map(each => each.resource)).size).toBe(13)
+      // Every document once, and the changed one again, since its stamp is new.
+      expect(asked.filter(url => url !== row.resource)).toHaveLength(11)
+    })
+
+    it('goes on from the rows it had when the page closed halfway, and is ready only when all are in', async () => {
+      store(12, i => ({ name: `Number ${i}` }))
+      const first = sync()
+      allow(6)
+      await until(() => rows(first).length >= 6, 'the first rows')
+      const row = rows(first)[0]!
+      first.update(row.key, { actionStatus: 'CompletedActionStatus' })
+      await until(() => first.status(row.key) === 'synced', 'the change stored')
+      await until(() => device.values.size > 0 && [...device.values.values()].some(text => text.includes('"partial":true')), 'the rows so far saved')
+      first.close()
+      const before = asked.length
+
+      const second = sync()
+      const ready = settled(second)
+      await until(() => rows(second).length >= 6, 'the rows of the copy')
+      await new Promise(resolve => setTimeout(resolve, 50))
+      expect(ready()).toBe(false)
+      allow(100)
+      await second.ready
+      expect(rows(second)).toHaveLength(12)
+      // The six that were missing, and the changed one, whose stamp this device did not know.
+      expect(new Set(asked.slice(before)).size).toBeLessThanOrEqual(7)
+
+      await until(() => [...device.values.values()].every(text => !text.includes('"partial":true')), 'the whole copy saved')
+    })
+
+    /** Holds the answer to an insert, which the server stores at once, until released. */
+    const holdInsert = () => {
+      let release: () => void = () => undefined
+      inserted = new Promise<void>(resolve => { release = resolve })
+      return () => release()
+    }
+
+    it('is ready with every row when a write still runs as the read ends, and reads no row twice', async () => {
+      store(12, i => ({ name: `Number ${i}` }))
+      const release = holdInsert()
+      const synced = sync()
+      const ready = settled(synced)
+      allow(6)
+      await until(() => rows(synced).length >= 6, 'the first rows')
+      const mine = synced.insert({ ...milk, name: 'Added here' })
+      await until(() => stored().length === 13, 'the insert at the server')
+      allow(100)
+      await until(() => asked.length === 12, 'every document asked for')
+      await new Promise(resolve => setTimeout(resolve, 500))
+      expect(ready()).toBe(false)
+      release()
+
+      await synced.ready
+      expect(rows(synced)).toHaveLength(13)
+      expect(synced.fresh).toBe(true)
+      expect(synced.status(mine.key)).toBe('synced')
+      expect(asked).toHaveLength(12)
+    })
+
+    it('does not bring back a row that was added and removed while the rest was read', async () => {
+      store(12, i => ({ name: `Number ${i}` }))
+      const release = holdInsert()
+      const synced = sync()
+      // Stored before the folder is listed, so this read brings the new row too.
+      let list: () => void = () => undefined
+      listing = new Promise<void>(resolve => { list = resolve })
+      const mine = synced.insert({ ...milk, name: 'Added here' })
+      await until(() => stored().length === 13, 'the insert at the server')
+      list()
+      await until(() => asked.length > 0, 'the first documents asked for')
+      synced.remove(mine.key)
+      await new Promise(resolve => setTimeout(resolve, 300))
+      release()
+      await until(() => stored().length === 12, 'the remove at the server')
+      await until(() => synced.pending() === 0, 'both writes done')
+
+      allow(6)
+      await until(() => rows(synced).length >= 6, 'the first rows')
+      expect(names(synced)).not.toContain('Added here')
+      allow(100)
+      await synced.ready
+      expect(names(synced)).not.toContain('Added here')
+      expect(rows(synced)).toHaveLength(12)
+    })
+
+    it('keeps the key a row was first shown with when two documents have one @id', async () => {
+      store(8, i => ({ name: `Number ${i}`, ...(i === 0 || i === 7 ? { '@id': 'urn:uuid:same' } : {}) }))
+      const synced = sync()
+      allow(6)
+      await until(() => rows(synced).length >= 6, 'the first rows')
+      expect(synced.rows.get('urn:uuid:same')?.data.name).toBe('Number 7')
+      allow(2)
+      await synced.ready
+      expect(synced.rows.get('urn:uuid:same')?.data.name).toBe('Number 7')
+      expect(synced.rows.get(documents[0]!)?.data.name).toBe('Number 0')
+    })
+
+    it('shows a reference by the key of its row once that row is in', async () => {
+      type Step = Todo & { stepOf?: string }
+      const stepShape = { ...todoShape, properties: { ...todoShape.properties, stepOf: { iri: 'https://hypersona.org/ns/todo#stepOf', kind: 'string' as const, required: false } } }
+      fake.context = fake.context.replace('"name":"https://schema.org/name"', '"name":"https://schema.org/name","stepOf":"https://hypersona.org/ns/todo#stepOf"')
+      store(1, () => ({ '@id': 'urn:uuid:parent', 'name': 'Parent' }))
+      store(6, i => ({ name: `Step ${i}`, stepOf: documents[0] }))
+      const synced = openSync<Step>(client, stepShape, { container: 'Todos', store: device, outbox, leaderElection: leader, onlineDetector: new Online(), refreshEvery: 0, broadcast: false, references: ['stepOf'] })
+      open.push(synced)
+      const steps = () => [...synced.rows.values()].filter(row => row.data.name.startsWith('Step'))
+      allow(6)
+      await until(() => steps().length === 6, 'the steps')
+      expect(steps().map(row => row.data.stepOf)).toEqual(Array.from({ length: 6 }, () => documents[0]))
+      allow(1)
+      await synced.ready
+      expect(steps().map(row => row.data.stepOf)).toEqual(Array.from({ length: 6 }, () => 'urn:uuid:parent'))
+    })
+
+    it('shows what it read when the network fails halfway, and reads only the rest later', async () => {
+      store(12, i => ({ name: `Number ${i}` }))
+      const synced = sync()
+      const failed = synced.ready.then(() => false, () => true)
+      allow(6)
+      await until(() => rows(synced).length >= 6, 'the first rows')
+      fake.offline = true
+      allow(6)
+      expect(await failed).toBe(true)
+      expect(rows(synced)).toHaveLength(6)
+      fake.offline = false
+      const before = asked.length
+      allow(100)
+      await synced.refresh()
+      expect(rows(synced)).toHaveLength(12)
+      expect(asked.length - before).toBe(6)
+    })
+  })
+
   describe('what a document holds outside the shape', () => {
     const MOOD = 'https://example.org/vocab#mood'
     const elsewhere = (body: string, mood: string) => JSON.stringify({ ...JSON.parse(body) as Record<string, unknown>, [MOOD]: [{ '@value': mood }] })

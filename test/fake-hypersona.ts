@@ -434,7 +434,7 @@ export class FakeHypersona {
 
   private item(iri: string) {
     const stored = this.resources.get(iri)!
-    return { id: iri, type: [stored.kind === 'container' ? 'Container' : 'DataResource'], modified: String(stored.modified) }
+    return { id: iri, type: [stored.kind === 'container' ? 'Container' : 'DataResource'], modified: new Date(stored.modified * 1000).toISOString() }
   }
 
   private listingVersion(container: string): string {
