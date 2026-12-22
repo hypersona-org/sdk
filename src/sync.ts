@@ -1,7 +1,7 @@
 /**
  * Offline-first sync for one shape: the app reads and writes a copy kept on the device, and the SDK stores the writes
- * in the background. Built on TanStack DB (the collections the app reads) and its offline transactions (the outbox,
- * the leading tab and retries). The SDK adds what is Hypersona's: LWS requests with `If-Match`, safe retries with
+ * in the background. Built on TanStack DB (the collections the app reads) and its offline transactions (the outbox
+ * and retries). The SDK adds what is Hypersona's: LWS requests with `If-Match`, safe retries with
  * `Idempotency-Key`, a merge per property on a conflict, and the device copy.
  *
  * The device copy is the person's own data in their browser. It is kept per server, persona and shape, and
@@ -21,6 +21,7 @@ import type { FileData, FileKind } from './files.js'
 import { fileCollection } from './files.js'
 import { kindOf, slashForm } from './shape-iri.js'
 import { StoredRows } from './stored-rows.js'
+import { TabOutbox, leaderName, scoped, sequentially } from './tab-outbox.js'
 
 export type { FileData, FileKind } from './files.js'
 
@@ -217,7 +218,7 @@ export interface Synced<T> {
   dismiss(key: string): void
   /** Called whenever a status, conflict or failure changes. Returns a function that stops it. */
   onStatus(listener: () => void): () => void
-  /** Writes not yet stored, each counted once: the one being sent counts too. */
+  /** Writes of this tab not yet stored, each counted once: the one being sent counts too. */
   pending(): number
   /** Reads what changed on the server now. */
   refresh(): Promise<void>
@@ -459,15 +460,20 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   // every tab: each stream keeps a connection open, and a browser opens six to one host, so a stream per sync left the
   // page's other requests waiting for good. The others check every `refreshEvery`, as before, until the stream is
   // theirs. The lock is taken below, once the live updates are wired.
-  const ownStream = options.leaderElection === undefined && webLocks() !== undefined
+  const locks = options.leaderElection === undefined ? webLocks() : undefined
+  const ownStream = locks !== undefined
+  const adapter = options.outbox ?? defaultOutbox()
+  // With Web Locks every tab keeps an outbox of its own. Without them one tab leads and has the outbox, and a change
+  // another tab cannot send is reported as failed.
+  const tabOutbox = locks === undefined || adapter === undefined ? undefined : new TabOutbox(adapter, id, locks, () => loadSnapshot())
   const executor: OfflineExecutor = startOfflineExecutor({
     collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
     mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => persist(transaction.mutations as PendingMutation[], idempotencyKey) },
     // The outbox is scoped to this sync, so disconnecting one persona or shape leaves the others' writes alone.
-    ...withOutbox(options.outbox ?? defaultOutbox(), id),
+    ...withOutbox(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id))),
     // One leader per sync, not one per page: TanStack's default lock name is shared by every executor of the origin, so
     // a second sync in the same page never led, and its writes ran beside each other with no outbox (THU-547).
-    ...withLeader(options.leaderElection ?? defaultLeader(id)),
+    ...withLeader(tabOutbox ?? options.leaderElection ?? defaultLeader(id)),
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
     onLeadershipChange: (leader) => {
@@ -953,9 +959,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let lastWrite: Promise<void> = Promise.resolve()
 
   /**
-   * Stores one transaction, after every transaction before it. The outbox runs one at a time, but a tab that does not
-   * lead (or a sync whose outbox could not start) gets plain transactions, which run at once: an update could then be
-   * sent before the insert it changes was stored, find the row unknown and be dropped.
+   * Stores one transaction, after every transaction before it. The outbox runs one at a time, but a sync without
+   * one (no Web Locks and another tab leads, or no storage) gets plain transactions, which run at once: an update could
+   * then be sent before the insert it changes was stored, find the row unknown and be dropped.
    */
   const persist = (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
     const turn = lastWrite.then(() => persistNow(mutations, idempotencyKey))
@@ -1184,17 +1190,17 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The keys of a `batch` under way: its writes join its one transaction. */
   let batched: string[] | undefined
 
-  const transact = (keys: string[], change: () => void, retries = 1) => {
+  const transact = (keys: string[], change: (keys: string[]) => void, retries = 1) => {
     if (closed) throw new Error('This sync is closed')
     if (batched !== undefined) {
       batched.push(...keys)
-      change()
+      change(batched)
       return
     }
     // A batch fills `keys` while it runs; a put-back starts it from an empty list again.
     const given = keys.length
     const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false })
-    transaction.mutate(change)
+    transaction.mutate(() => change(keys))
     const mine = new Map(keys.map(key => [key, (made.get(key) ?? 0) + 1]))
     mine.forEach((count, key) => made.set(key, count))
     countQueued(keys, 1)
@@ -1212,7 +1218,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // and TanStack DB took the change off the screen: put it back once, and otherwise say it was not saved.
       // Not a row written to since: its later change decides how the row ends, and putting this one back would store
       // the older value after the newer.
-      const stuck = keys.filter(key => statuses.get(key) === 'saving' && made.get(key) === mine.get(key))
+      // Without an outbox (a tab that does not lead, or no storage) a write that could not be sent now is not kept
+      // either: the row must not go on saying it waits, or that it is saved (THU-1217).
+      const unkept = error instanceof RetryableError
+      const lost = (status: SyncStatus | undefined) => status === 'saving' || (unkept && status === 'waiting')
+      const stuck = keys.filter(key => lost(statuses.get(key)) && made.get(key) === mine.get(key))
       if (closed) return
       // The later change was made on top of this one, which will never be stored: it is stored on top of the row as it is.
       keys.filter(key => made.get(key) !== mine.get(key) && queued.has(key)).forEach(key => rebase.add(key))
@@ -1223,11 +1233,19 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         record(stuck, { kind: 'update', detail: `${errorText(error)}. Make the change again.` }, () => undefined)
         return
       }
+      const again = (left?: number) => {
+        // A batch runs anew and makes its new rows under new keys: the earlier keys name nothing any more.
+        if (given === 0) {
+          stuck.forEach(key => failures.delete(key))
+          setStatus(stuck, undefined)
+        }
+        transact(given === 0 ? [] : [...stuck], change, left)
+      }
       if (retries > 0) {
         setTimeout(() => {
           if (closed) return
           try {
-            transact(given === 0 ? [] : [...stuck], change, retries - 1)
+            again(retries - 1)
           }
           catch {
             record(stuck, { kind: 'update', detail: errorText(error) }, () => undefined)
@@ -1235,7 +1253,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         }, 250)
         return
       }
-      record(stuck, { kind: 'update', detail: errorText(error) }, () => transact(given === 0 ? [] : [...stuck], change))
+      record(stuck, { kind: 'update', detail: errorText(error) }, () => again())
     })
   }
 
@@ -1244,8 +1262,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       change()
       return
     }
-    const keys: string[] = []
-    transact(keys, () => {
+    transact([], (keys) => {
       batched = keys
       try {
         change()
@@ -1494,7 +1511,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   if (live) liveTimer = setTimeout(() => void listen(0), 0)
   const streams = ownStream ? streamLock(leader => leadershipChanged(leader)) : undefined
   const onVisible = () => {
-    if (visible()) void refresh().catch(() => undefined)
+    if (!visible()) return
+    void tabOutbox?.look()
+    void refresh().catch(() => undefined)
   }
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
   if (typeof window !== 'undefined') window.addEventListener('online', onVisible)
@@ -1587,6 +1606,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     pending: () => executor.getPendingCount(),
     refresh,
     retryNow() {
+      void tabOutbox?.look()
       executor.getOnlineDetector().notifyOnline()
     },
     async flush() {
@@ -1606,6 +1626,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       await home?.then(found => found.forget()).catch(() => undefined)
       // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
       await executor.clearOutbox().catch(() => undefined)
+      await tabOutbox?.clear().catch(() => undefined)
       close()
       const kept = await keptSubscription()
       if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
@@ -1661,41 +1682,21 @@ function streamLock(changed: (leader: boolean) => void): { release: () => void }
 
 /** Elects a leading tab for this sync alone, under a lock or channel named after it. */
 function defaultLeader(scope: string): LeaderElection | undefined {
-  const name = `hypersona-leader ${scope}`
+  const name = leaderName(scope)
   if (webLocks() !== undefined && WebLocksLeader.isSupported()) return new WebLocksLeader(name)
   if (BroadcastChannelLeader.isSupported()) return new BroadcastChannelLeader(name)
   return undefined
 }
 
-/** The outbox to use, or none (TanStack's own pick), with its keys kept apart under this sync's id. */
-function withOutbox(adapter: StorageAdapter | undefined, scope: string): { storage?: StorageAdapter } {
-  return adapter === undefined ? {} : { storage: scoped(adapter, scope) }
+/** The outbox to use, or none (TanStack's own pick). */
+function withOutbox(storage: StorageAdapter | undefined): { storage?: StorageAdapter } {
+  return storage === undefined ? {} : { storage }
 }
 
 function defaultOutbox(): StorageAdapter | undefined {
   if (typeof indexedDB !== 'undefined') return new IndexedDBAdapter('hypersona-outbox', 'transactions')
   if (typeof localStorage !== 'undefined') return new LocalStorageAdapter('hypersona-outbox:')
   return undefined
-}
-
-/** A view of `adapter` that only sees, and only clears, the keys under `scope`. */
-function scoped(adapter: StorageAdapter, scope: string): StorageAdapter {
-  const prefix = `${scope}|`
-  const keys = async () => (await adapter.keys()).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
-  return {
-    get: key => adapter.get(prefix + key),
-    set: (key, value) => adapter.set(prefix + key, value),
-    delete: key => adapter.delete(prefix + key),
-    keys,
-    clear: async () => {
-      await sequentially(await keys(), key => adapter.delete(prefix + key))
-    },
-  }
-}
-
-/** Runs `step` for each item in turn, each after the one before has finished. */
-function sequentially<I>(items: I[], step: (item: I, index: number) => Promise<void>): Promise<void> {
-  return items.reduce<Promise<void>>((before, item, index) => before.then(() => step(item, index)), Promise.resolve())
 }
 
 function errorText(error: unknown): string {
