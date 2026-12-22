@@ -2038,16 +2038,20 @@ function errorText(error: unknown): string {
  * The changes an outbox held, each at a time of its own, in the order they were made. The executor sorts them by the
  * millisecond, and those of the same one come back in any order: a change to a new row was then sent before the row,
  * and lost (THU-1242). One that an SDK before this stored has no place among them, and keeps the one it is read in.
+ *
+ * Times only move back, never forward: a change made later may build on these, and keeps the time it has.
  */
 function inOrder(changes: OfflineTransaction[]): OfflineTransaction[] {
   const place = (change: OfflineTransaction) => (change.metadata as { order?: number } | undefined)?.order ?? 0
-  let last = 0
+  let next = Infinity
   return changes
     .toSorted((one, two) => one.createdAt.getTime() - two.createdAt.getTime() || place(one) - place(two))
-    .map((change) => {
-      last = Math.max(change.createdAt.getTime(), last + 1)
-      return { ...change, createdAt: new Date(last) }
-    })
+    .reduceRight<OfflineTransaction[]>((later, change) => {
+      next = Math.min(change.createdAt.getTime(), next - 1)
+      later.push({ ...change, createdAt: new Date(next) })
+      return later
+    }, [])
+    .reverse()
 }
 
 function same(left: unknown, right: unknown): boolean {
