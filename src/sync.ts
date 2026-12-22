@@ -44,8 +44,9 @@ const STREAMS = 'hypersona event stream'
 export interface Row<T> {
   /**
    * Stable key: the node's IRI, which for a document the SDK made is its resource, so every device keys it alike. A
-   * row made on this device has a `urn:uuid:` until the server stores it, and then its resource. The `urn:uuid:` keeps
-   * naming it on this device: every method that takes a key accepts it, and `currentKey` gives the key it has now.
+   * row made on this device has a `urn:uuid:` until the server stores it and no other change is being sent, and then its
+   * resource. The `urn:uuid:` keeps naming it on this device: every method that takes a key accepts it, and
+   * `currentKey` gives the key it has now.
    */
   key: string
   /** The stored resource, once the server has it. */
@@ -208,7 +209,7 @@ export interface Synced<T> {
   addFolder(title: string): Folder
   /**
    * The key a row or folder has now. A row or folder made on this device is keyed by its resource or container once
-   * the server has it; given the `urn:uuid:` it had before, this answers the new key. Any other key is answered as it is.
+   * the server has it and no other change is being sent; given the `urn:uuid:` it had before, this answers the new key. Any other key is answered as it is.
    */
   currentKey(key: string): string
   status(key: string): SyncStatus
@@ -354,6 +355,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (left > 0) queued.set(key, left)
       else queued.delete(key)
     }
+    if (queued.size > 0) return
+    // What waited until TanStack DB shows synced rows again.
+    toRekey.forEach(rekeySoon)
   }
 
   /**
@@ -562,13 +566,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /**
    * Keys a row or folder made here anew, by its resource or container, once its write is done. After the moment
-   * TanStack DB drops the write's optimistic copy, so the row is never shown twice; and only once nothing else of it is
-   * queued, since a queued change still names the old key on screen.
+   * TanStack DB drops the write's optimistic copy, so the row is never shown twice; and only once nothing at all is
+   * queued: a queued change still names the old key on screen, and while any write is sent or waits for the network,
+   * TanStack DB holds synced rows back, so the row would be asked for by a key it does not show yet (THU-1221).
    */
   const rekeySoon = (key: string) => {
     if (!toRekey.has(key)) return
     setTimeout(() => {
-      if (closed || !toRekey.has(key) || queued.has(key) || statuses.has(key)) return
+      if (closed || !toRekey.has(key) || queued.size > 0 || statuses.has(key)) return
       toRekey.delete(key)
       const entry = stored.get(key)
       if (entry !== undefined) rekeyRow(key, entry)
@@ -625,14 +630,28 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const channel = (options.broadcast ?? true) && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(id) : undefined
   let saving: ReturnType<typeof setTimeout> | undefined
 
+  /** Whether a row or folder is stored and only waits for its new key. */
+  const awaitsKey = (key: string) => toRekey.has(key) && !queued.has(key) && !statuses.has(key)
+
+  /** The rows, folders and aliases to save: what waits for its new key has it in the copy, for a later page or another tab. */
+  const copied = (): Pick<Snapshot<T>, 'rows' | 'folders' | 'aliases'> => {
+    const renamed = new Map<string, string>()
+    for (const [key, entry] of stored) if (awaitsKey(key) && !stored.has(entry.resource)) renamed.set(key, entry.resource)
+    for (const [key, folder] of folderRows) if (folder.container !== undefined && awaitsKey(key) && !folderRows.has(folder.container)) renamed.set(key, folder.container)
+    const now = (key: string) => renamed.get(key) ?? key
+    return {
+      rows: [...stored.values()].map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
+      folders: [...folderRows.values()].filter(folder => folder.container !== undefined).map(folder => ({ ...folder, key: now(folder.key) })),
+      aliases: [...aliases, ...renamed],
+    }
+  }
+
   const save = async () => {
     saving = undefined
     if (closed) return
     const snapshot: Snapshot<T> = {
       version: SNAPSHOT_VERSION,
-      rows: [...stored.values()],
-      folders: [...folderRows.values()].filter(folder => folder.container !== undefined),
-      aliases: [...aliases],
+      ...copied(),
       ...(haveAll ? {} : { partial: true as const }),
     }
     try {
@@ -648,8 +667,26 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     saving ??= setTimeout(() => void save(), 200)
   }
 
+  /** A copy as it is keyed here: what still waits for its new key on this screen keeps the old one until then. */
+  const withKeysHere = (copy: Snapshot<T>): Snapshot<T> => {
+    const waiting = new Map<string, string>()
+    for (const key of toRekey) {
+      const address = stored.get(key)?.resource ?? folderRows.get(key)?.container
+      if (address !== undefined) waiting.set(address, key)
+    }
+    if (waiting.size === 0) return copy
+    const here = (key: string) => waiting.get(key) ?? key
+    return {
+      ...copy,
+      rows: copy.rows.map(entry => ({ ...entry, key: here(entry.key), ...(entry.folder === undefined ? {} : { folder: here(entry.folder) }) })),
+      folders: copy.folders.map(folder => ({ ...folder, key: here(folder.key) })),
+      ...(copy.aliases === undefined ? {} : { aliases: copy.aliases.filter(([from]) => !toRekey.has(from)) }),
+    }
+  }
+
   /** Brings the synced state to a snapshot: the device copy at start, or what another tab saved. */
-  const adopt = (snapshot: Snapshot<T>) => {
+  const adopt = (copy: Snapshot<T>) => {
+    const snapshot = withKeysHere(copy)
     if (Array.isArray(snapshot.aliases)) for (const [from, to] of snapshot.aliases) aliases.set(from, to)
     const nextFolders = new Map(snapshot.folders.map(folder => [folder.key, folder]))
     applyFolders([
