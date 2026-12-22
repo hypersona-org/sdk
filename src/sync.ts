@@ -226,7 +226,7 @@ export interface Synced<T> {
   retry(key: string): void
   /** Forgets a failed write or a kept conflict. */
   dismiss(key: string): void
-  /** Called whenever a status, conflict or failure changes. Returns a function that stops it. */
+  /** Called whenever a status, conflict, failure or the number of waiting writes changes. Returns a function that stops it. */
   onStatus(listener: () => void): () => void
   /** Writes of this tab not yet stored, each counted once: the one being sent counts too. */
   pending(): number
@@ -276,10 +276,10 @@ interface Snapshot<T> {
 }
 
 type Handles = {
-  begin: () => void
+  begin: (options?: { snapshot?: boolean }) => void
   write: (message: { type: WriteKind, value: never }) => void
-  // TanStack's receipt (true or a promise); the callers here never wait for it, as before.
-  commit: () => unknown
+  /** True when the rows show, or a promise for when they will: TanStack DB holds them back while a write waits. */
+  commit: () => true | Promise<void>
 }
 
 /**
@@ -414,14 +414,32 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let takenOut = new Set<string>()
   let reading: Promise<void> | undefined
 
-  const notify = () => listeners.forEach(listener => {
-    try {
-      listener()
-    }
-    catch {
-      // A listener's failure is the app's; the sync goes on.
-    }
-  })
+  /** The number of waiting writes at the last notice. */
+  let told = 0
+  const notify = () => {
+    told = executor.getPendingCount()
+    listeners.forEach(listener => {
+      try {
+        listener()
+      }
+      catch {
+        // A listener's failure is the app's; the sync goes on.
+      }
+    })
+  }
+
+  /**
+   * Tells the listeners once the outbox has let a write go that is done. It does so a moment after the write, once its
+   * storage has taken it out, and says nothing of it, so this looks (THU-1212).
+   */
+  const tellOnceGone = (looks = 100) => {
+    setTimeout(() => {
+      if (closed || looks === 0) return
+      if (executor.getPendingCount() !== told) notify()
+      // The next write that is sent looks again when it is done.
+      else if (running === 0) tellOnceGone(looks - 1)
+    }, 20)
+  }
 
   const setStatus = (keys: string[], status: SyncStatus | undefined) => {
     for (const key of keys) {
@@ -557,14 +575,61 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (changes.length === 0 || rowHandles === undefined) return
     rowHandles.begin()
     for (const change of changes) rowHandles.write({ type: change.type, value: change.row as never })
-    rowHandles.commit()
+    noteHeld(heldRows, rowHandles.commit())
   }
 
   const applyFolders = (changes: { type: WriteKind, folder: Folder }[]) => {
     if (changes.length === 0 || folderHandles === undefined) return
     folderHandles.begin()
     for (const change of changes) folderHandles.write({ type: change.type, value: change.folder as never })
-    folderHandles.commit()
+    noteHeld(heldFolders, folderHandles.commit())
+  }
+
+  /** What was applied and does not show yet. */
+  const heldRows = new Set<Promise<void>>()
+  const heldFolders = new Set<Promise<void>>()
+
+  const noteHeld = (held: Set<Promise<void>>, receipt: true | Promise<void>) => {
+    if (receipt === true) return
+    held.add(receipt)
+    const shown = () => held.delete(receipt)
+    receipt.then(shown, shown)
+    showHeldSoon()
+  }
+
+  /**
+   * Shows what TanStack DB holds back. It does so while a write is not stored, which can take hours when that write
+   * waits for its next try (THU-1221). A snapshot of all rows shows at once, with the changes made here on top. A write
+   * that is being sent is almost done, so nothing is done for that one.
+   */
+  const showHeld = () => {
+    if (closed || running > 0) return
+    if (heldFolders.size > 0 && folderHandles !== undefined) {
+      heldFolders.clear()
+      folderHandles.begin({ snapshot: true })
+      for (const folder of folderRows.values()) if (folder.container !== undefined) folderHandles.write({ type: 'insert', value: folder as never })
+      void folderHandles.commit()
+    }
+    if (heldRows.size > 0 && rowHandles !== undefined) {
+      heldRows.clear()
+      rowHandles.begin({ snapshot: true })
+      for (const entry of stored.values()) rowHandles.write({ type: 'insert', value: rowOf(entry) as never })
+      void rowHandles.commit()
+    }
+  }
+  const showHeldSoon = () => {
+    setTimeout(showHeld, 0)
+  }
+
+  /**
+   * Stored rows that look like one made here that still waits: the server may have that one already, when only its
+   * answer was lost. They do not show here until the write is over, and the copy has them, since other tabs show them.
+   */
+  let twins: Stored<T>[] = []
+
+  /** Reads again once the write that kept rows out is over: they are shown, or are the row itself. */
+  const showTwins = () => {
+    if (twins.length > 0) setTimeout(() => void refresh().catch(() => undefined), 0)
   }
 
   /** Names this tab in the copies it saves, and counts its writes. */
@@ -623,6 +688,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const moved: Stored<T> = { ...entry, key: to }
     stored.delete(from)
     stored.set(to, moved)
+    // The row may have been here under its resource before, when only the answer to its insert was lost.
+    aliases.delete(to)
     aliases.set(from, to)
     // A read under way keyed what it found by the old key: it is set aside, as after a write.
     writesDone++
@@ -674,8 +741,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     for (const [key, entry] of stored) if (awaitsKey(key) && !stored.has(entry.resource)) renamed.set(key, entry.resource)
     for (const [key, folder] of folderRows) if (folder.container !== undefined && awaitsKey(key) && !folderRows.has(folder.container)) renamed.set(key, folder.container)
     const now = (key: string) => renamed.get(key) ?? key
+    const here = new Set([...stored.values()].map(entry => entry.resource))
     return {
-      rows: [...stored.values()].map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
+      rows: [...stored.values(), ...twins.filter(twin => !here.has(twin.resource))].map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
       folders: [...folderRows.values()].filter(folder => folder.container !== undefined).map(folder => ({ ...folder, key: now(folder.key) })),
       aliases: [...aliases, ...renamed],
       writes: [...theirs, [tab, wrote]],
@@ -734,7 +802,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ])
     for (const folder of folderRows.values()) if (folder.container !== undefined && !nextFolders.has(folder.key)) folderRows.delete(folder.key)
     nextFolders.forEach((folder, key) => folderRows.set(key, folder))
-    const next = new Map(snapshot.rows.map(entry => [entry.key, entry]))
+    const waiting = notStored()
+    const here = new Set([...stored.values()].map(entry => entry.resource))
+    const isTwin = (entry: Stored<T>) => !here.has(entry.resource) && waiting.some(row => alike(row, entry.data))
+    twins = snapshot.rows.filter(isTwin)
+    const next = new Map(snapshot.rows.filter(entry => !isTwin(entry)).map(entry => [entry.key, entry]))
     const gone = [...stored.values()].filter(entry => !next.has(entry.key))
     const changed = [...next.values()].filter(entry => JSON.stringify(stored.get(entry.key)) !== JSON.stringify(entry))
     const types = new Map(changed.map(entry => [entry.key, stored.has(entry.key) ? 'update' as const : 'insert' as const]))
@@ -744,6 +816,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       ...gone.map(entry => ({ type: 'delete' as const, row: rowOf(entry) })),
       ...changed.map(entry => ({ type: types.get(entry.key)!, row: rowOf(entry) })),
     ])
+    showHeld()
   }
 
   /**
@@ -948,6 +1021,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       .map(entry => ({ type: 'update', row: rowOf(entry) }))
   }
 
+  /** The rows made here that wait for a new try. The server may have one already, when only its answer was lost. */
+  const notStored = (): Row<T>[] =>
+    [...statuses].flatMap(([key, status]) => status === 'waiting' && key.startsWith('urn:uuid:') && !stored.has(key) ? rows.get(key) ?? [] : [])
+
+  const alike = (row: Row<T>, data: T): boolean =>
+    Object.keys(changedFrom(row.data as Record<string, unknown>, toKeys(data) as Record<string, unknown>)).length === 0
+
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
     takenOut = new Set()
@@ -999,6 +1079,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         throw error
       }
     }
+    const unsent = notStored()
     const arriving = haveAll ? undefined : arrivals(titled)
     // On a first load the newest come first: they are shown as they arrive, and are what a person looks for.
     const order = arriving === undefined ? [...modified] : [...modified].sort(([, a], [, b]) => (Date.parse(b) || 0) - (Date.parse(a) || 0))
@@ -1014,7 +1095,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (entity === 'gone') return undefined
       if (entity === 'unchanged') return { ...known!, modified: stamp, folder, ...elsewhere }
       const entry: Stored<T> = { key: known?.key ?? entity.id, resource, id: entity.id, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data, rest: entity.rest }
-      if (known === undefined) arriving?.add(entry)
+      if (known === undefined && !unsent.some(row => alike(row, entity.data))) arriving?.add(entry)
       return entry
     }).catch((error: unknown) => {
       arriving?.end()
@@ -1127,12 +1208,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }).catch((error: unknown) => {
         // A write refused for good stops the ones after it, and TanStack DB undoes them on screen: they are as stored.
         if (error instanceof NonRetriableError) setStatus(mutations.slice(reached + 1).map(mutation => String(mutation.key)), 'synced')
+        if (!(error instanceof RetryableError)) {
+          tellOnceGone()
+          showTwins()
+        }
         throw error
       })
+      tellOnceGone()
     }
     finally {
       running--
       writesDone++
+      if (heldRows.size > 0 || heldFolders.size > 0) showHeldSoon()
     }
   }
 
@@ -1233,9 +1320,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
       { idempotencyKey, ...(row.rest === undefined ? {} : { rest: row.rest }) })
     const folder = row.folder === undefined ? undefined : current(row.folder)
+    // The answer to an earlier try was lost, and a read brought the row meanwhile: it is this one.
+    const twin = [...stored.values()].find(entry => entry.resource === entity.resource && entry.key !== key)
+    if (twin !== undefined) {
+      stored.delete(twin.key)
+      applyRows([{ type: 'delete', row: rowOf(twin) }])
+    }
     keep({ key, resource: entity.resource, id: entity.id, etag: entity.etag, modified: '', folder, data: entity.data, rest: entity.rest })
     toRekey.add(key)
     setStatus([key], 'synced')
+    showTwins()
     if (queued.size > 1 || (queued.get(key) ?? 0) > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(key, entity.resource)
   }
 
@@ -1596,7 +1690,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (next === 'gone') return []
       return [next ?? entry]
     })
-    adopt({ version: SNAPSHOT_VERSION, rows: rowsNow, folders: [...folderRows.values()].filter(folder => folder.container !== undefined) })
+    adopt({ version: SNAPSHOT_VERSION, rows: [...rowsNow, ...twins], folders: [...folderRows.values()].filter(folder => folder.container !== undefined) })
     saveSoon()
   }
 

@@ -998,6 +998,178 @@ describe('offline-first sync (fixture server)', () => {
     expect(stored()).toHaveLength(1)
   })
 
+  // TanStack DB holds back what is read while a write waits for its next try, for as long as that takes (THU-1221).
+  describe('while a write waits for a new try', () => {
+    const add = (name: string) => fake.add({
+      kind: 'data', parent: fake.folder('Todos'), mediaType: 'application/ld+json', conformsTo: [SHAPE],
+      body: JSON.stringify({ '@context': `${BASE}/shapes/todo/1.0.0/Todo.context.jsonld`, '@id': '', '@type': 'Todo', ...milk, name }),
+    })
+    const busy = () => {
+      fake.refuse = request => request.method === 'GET' || request.url.includes('search') ? undefined : { status: 503, detail: 'Busy' }
+    }
+
+    it('shows what another app stored, and keeps the change made here', async () => {
+      add('Call the vet')
+      const synced = sync()
+      await synced.ready
+      busy()
+      synced.update(rows(synced)[0]!.key, { name: 'Call the vet today' })
+      await until(() => synced.status(rows(synced)[0]!.key) === 'waiting', 'waiting')
+
+      add('Water the plants')
+      await synced.refresh()
+      expect(names(synced)).toEqual(['Call the vet today', 'Water the plants'])
+
+      fake.refuse = undefined
+      synced.retryNow()
+      await synced.flush()
+      await until(() => synced.pending() === 0, 'the change stored')
+      expect(names(synced)).toEqual(['Call the vet today', 'Water the plants'])
+      expect(stored()).toHaveLength(2)
+    })
+
+    it('takes away what another app removed', async () => {
+      const gone = add('Call the vet')
+      const synced = sync()
+      await synced.ready
+      busy()
+      const mine = synced.insert(milk)
+      await until(() => synced.status(mine.key) === 'waiting', 'waiting')
+
+      fake.resources.delete(gone)
+      await synced.refresh()
+      expect(names(synced)).toEqual(['Buy milk'])
+    })
+
+    it('has every row when a first load is ready', async () => {
+      for (let i = 0; i < 5; i++) add(`Number ${i}`)
+      busy()
+      let read: () => void = () => undefined
+      const waited = new Promise<void>(resolve => { read = resolve })
+      client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+        if ((init?.method ?? 'GET') === 'GET') await waited
+        return fake.fetch(input, init)
+      } })
+      const synced = sync()
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const mine = synced.insert(milk)
+      read()
+      await synced.ready
+      await until(() => synced.status(mine.key) === 'waiting', 'waiting')
+      expect(synced.status(mine.key)).toBe('waiting')
+      expect(names(synced)).toEqual(['Buy milk', 'Number 0', 'Number 1', 'Number 2', 'Number 3', 'Number 4'])
+    })
+
+    it('shows the rows and the change of an earlier visit when the page opens offline', async () => {
+      add('Call the vet')
+      const first = sync()
+      await first.ready
+      busy()
+      const mine = first.insert(milk)
+      await until(() => first.status(mine.key) === 'waiting', 'waiting')
+      await new Promise(resolve => setTimeout(resolve, 250))
+      first.close()
+
+      fake.offline = true
+      const second = sync()
+      await second.ready
+      expect(names(second)).toEqual(['Buy milk', 'Call the vet'])
+    })
+
+    it('shows a new row once when it was stored and the answer was lost', async () => {
+      const synced = sync()
+      await synced.ready
+      fake.loseAnswers = true
+      const mine = synced.insert(milk)
+      await until(() => synced.status(mine.key) === 'waiting', 'waiting')
+      fake.loseAnswers = false
+      busy()
+
+      await synced.refresh()
+      expect(names(synced)).toEqual(['Buy milk'])
+
+      fake.refuse = undefined
+      synced.retryNow()
+      await until(() => synced.status(mine.key) === 'synced', 'synced')
+      await until(() => synced.currentKey(mine.key) !== mine.key, 'the new key')
+      expect(names(synced)).toEqual(['Buy milk'])
+      expect(stored()).toHaveLength(1)
+    })
+
+    it('shows a like row of another app once the write is stored', async () => {
+      const synced = sync()
+      await synced.ready
+      busy()
+      const mine = synced.insert(milk)
+      await until(() => synced.status(mine.key) === 'waiting', 'waiting')
+      add('Buy milk')
+      await synced.refresh()
+
+      fake.refuse = undefined
+      synced.retryNow()
+      await until(() => rows(synced).length === 2, 'both rows')
+      expect(names(synced)).toEqual(['Buy milk', 'Buy milk'])
+      expect(stored()).toHaveLength(2)
+    })
+
+    const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+    it('keeps a row in the other tab when this one leaves it out', async () => {
+      const here = sync({ broadcast: true, outbox: new MemoryStore() })
+      const other = sync({ broadcast: true, outbox: new MemoryStore() })
+      await Promise.all([here.ready, other.ready])
+      await wait(300)
+      busy()
+      const mine = here.insert(milk)
+      await until(() => here.status(mine.key) === 'waiting', 'waiting')
+      add('Buy milk')
+      await Promise.all([other.refresh(), here.refresh()])
+      expect(names(other)).toEqual(['Buy milk'])
+      await wait(700)
+      expect(names(here)).toEqual(['Buy milk'])
+      expect(names(other)).toEqual(['Buy milk'])
+    })
+
+    it('shows a like row of another app when the waiting one is refused for good', async () => {
+      const synced = sync()
+      await synced.ready
+      busy()
+      const mine = synced.insert(milk)
+      await until(() => synced.status(mine.key) === 'waiting', 'waiting')
+      add('Buy milk')
+      await synced.refresh()
+      fake.refuse = request => request.method === 'POST' && !request.url.includes('search') ? { status: 403, detail: 'No' } : undefined
+      synced.retryNow()
+      await until(() => synced.status(mine.key) === 'failed', 'failed')
+      await wait(500)
+      expect(names(synced)).toEqual(['Buy milk'])
+    })
+
+    it('lets a row be changed after the person changed both it and its stored copy', async () => {
+      const synced = sync()
+      await synced.ready
+      fake.loseAnswers = true
+      const mine = synced.insert(milk)
+      await until(() => synced.status(mine.key) === 'waiting', 'waiting')
+      fake.loseAnswers = false
+      busy()
+      synced.update(mine.key, { name: 'Buy oat milk' })
+      await synced.refresh()
+      const copy = rows(synced).find(row => row.data.name === 'Buy milk')!
+      synced.update(copy.key, { actionStatus: 'CompletedActionStatus' })
+      await wait(50)
+      fake.refuse = undefined
+      synced.retryNow()
+      await until(() => synced.pending() === 0, 'all stored')
+      await wait(500)
+      expect(names(synced)).toEqual(['Buy oat milk'])
+      expect(synced.currentKey(copy.key)).toBe(rows(synced)[0]!.key)
+      synced.update(rows(synced)[0]!.key, { name: 'Buy oat milk today' })
+      await synced.flush()
+      expect(names(synced)).toEqual(['Buy oat milk today'])
+    })
+  })
+
   // THU-481: a to-do another app stored with a property this shape does not name keeps it when it is ticked, renamed
   // or moved, also when the other app changes it again while this device's change is on its way.
   // A kind of thousands of documents is read one request each, so the rows show while the rest comes in (THU-1209).
@@ -1804,6 +1976,37 @@ describe('offline-first sync (fixture server)', () => {
     const again = [...fake.resources.entries()].find(([, r]) => r.kind === 'container' && r.parent === fake.root)
     expect(again?.[0]).toBeDefined()
     expect(again?.[0]).not.toBe(home)
+  })
+
+  // The outbox lets a write go a moment after it was stored, so the last notice still counted it (THU-1212).
+  it('tells listeners when the last waiting change is gone, also one of an earlier visit', async () => {
+    const first = sync()
+    await first.ready
+    fake.refuse = request => request.method === 'POST' && !request.url.includes('search') ? { status: 503, detail: 'Busy' } : undefined
+    const row = first.insert(milk)
+    await until(() => first.status(row.key) === 'waiting', 'waiting')
+    first.close()
+
+    // IndexedDB takes a moment too.
+    const remove = outbox.delete.bind(outbox)
+    outbox.delete = async (key) => {
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return remove(key)
+    }
+    const second = sync()
+    const heard: number[] = []
+    second.onStatus(() => heard.push(second.pending()))
+    await second.ready
+    await until(() => second.pending() === 1, 'the change of the earlier visit')
+    fake.refuse = undefined
+    second.retryNow()
+    await until(() => stored().length === 1 && second.pending() === 0, 'the change stored')
+    await until(() => heard.at(-1) === 0, 'the notice')
+    expect(Math.max(...heard)).toBe(1)
+
+    second.insert({ ...milk, name: 'Call the vet' })
+    await until(() => stored().length === 2 && second.pending() === 0, 'the new change stored')
+    await until(() => heard.at(-1) === 0, 'the notice of the new change')
   })
 
   it('counts one waiting write once, also while it is being sent', async () => {
