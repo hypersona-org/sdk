@@ -1940,7 +1940,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
       await executor.clearOutbox().catch(() => undefined)
       await tabOutbox?.clear().catch(() => undefined)
-      channel?.postMessage(DISCONNECTED)
+      // An app that left its page first has closed this sync and its channel: the other tabs hear it over a new one then.
+      if (closed && channel !== undefined) {
+        const again = new BroadcastChannel(id)
+        again.postMessage(DISCONNECTED)
+        again.close()
+      }
+      else channel?.postMessage(DISCONNECTED)
       close()
       const kept = await keptSubscription()
       if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
