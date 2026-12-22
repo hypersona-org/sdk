@@ -53,8 +53,8 @@ let device: MemoryStore
 let outbox: MemoryStore
 const open: Synced<Todo>[] = []
 
-function sync(iri: string, options: SyncOptions<Todo> = {}): Synced<Todo> {
-  const synced = openSync(client, { ...todoShape, iri }, { container: 'Todos', store: device, outbox, onlineDetector: online(), refreshEvery: 0, ...options })
+function sync(iri: string, options: SyncOptions<Todo> = {}, binding = todoShape): Synced<Todo> {
+  const synced = openSync(client, { ...binding, iri }, { container: 'Todos', store: device, outbox, onlineDetector: online(), refreshEvery: 0, ...options })
   open.push(synced)
   // Opened offline, it cannot read the server; a test that needs that waits for it.
   synced.ready.catch(() => undefined)
@@ -210,6 +210,179 @@ describe('an app that moved to another version of its kind', () => {
     const after = sync(NEWER)
     await after.ready
     after.insert({ ...milk, name: 'Bread' })
-    await until(() => stored().join() === 'Bread', 'the new row')
+    await after.flush()
+    await until(() => after.pending() === 0, 'an empty outbox')
+    expect(stored()).toEqual(['Bread'])
+  })
+
+  /** A fetch that reaches the server, whose answers to a create get lost while `lost` says so. */
+  const losing = (lost: () => boolean) => (async (input: string, init?: RequestInit) => {
+    const response = await fake.fetch(input, init)
+    if (init?.method === 'POST' && lost()) throw new TypeError('the answer is lost')
+    return response
+  }) as typeof fetch
+
+  it('finds a row again that the earlier version stored without hearing so, and sends its later changes', async () => {
+    let lost = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: losing(() => lost) })
+    const before = sync(EARLIER)
+    await before.ready
+    lost = true
+    const row = before.insert(milk)
+    await until(() => stored().length === 1, 'the create to land')
+    fake.offline = true
+    before.update(row.key, { name: 'Oat milk' })
+    await saved()
+    before.close()
+    lost = false
+    fake.offline = false
+
+    const after = sync(NEWER)
+    await after.ready
+    await until(() => stored().join() === 'Oat milk', 'the later change')
+    await until(() => after.pending() === 0, 'an empty outbox')
+    expect(after.failure(row.key)).toBeUndefined()
+    expect(names(after)).toEqual(['Oat milk'])
+  })
+
+  it('makes such a row once more when what the server has was changed since', async () => {
+    let lost = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: losing(() => lost) })
+    const before = sync(EARLIER)
+    await before.ready
+    lost = true
+    before.insert(milk)
+    await until(() => stored().length === 1, 'the create to land')
+    fake.offline = true
+    await saved()
+    before.close()
+    lost = false
+    fake.offline = false
+    const there = [...fake.resources.values()].find(resource => resource.kind === 'data')!
+    there.body = there.body.replace('Buy milk', 'Soy milk')
+
+    const after = sync(NEWER)
+    await after.ready
+    await until(() => after.pending() === 0, 'an empty outbox')
+    expect(stored()).toEqual(['Buy milk', 'Soy milk'])
+  })
+
+  it('says so when the newer version refuses a row that waited', async () => {
+    const before = sync(EARLIER)
+    await before.ready
+    fake.offline = true
+    const row = before.insert(milk)
+    await saved()
+    before.close()
+    fake.offline = false
+    fake.refuse = () => ({ violations: [{ path: 'name', message: 'too short' }] })
+
+    const after = sync(NEWER)
+    await after.ready
+    await until(() => after.failure(row.key) !== undefined, 'the failure')
+    expect(stored()).toEqual([])
+  })
+
+  it('reads a property that the earlier binding did not know before it writes it', async () => {
+    const { endTime: _endTime, ...known } = todoShape.properties
+    const before = sync(EARLIER, {}, { ...todoShape, properties: known })
+    await before.ready
+    before.insert(milk)
+    await before.flush()
+    const there = [...fake.resources.values()].find(resource => resource.kind === 'data')!
+    there.body = JSON.stringify({ ...JSON.parse(there.body) as object, endTime: '2026-11-18T10:00:00.000Z' })
+    there.version++
+    there.modified++
+    await before.refresh()
+    await saved()
+    before.close()
+    fake.offline = true
+
+    const after = sync(NEWER)
+    await until(() => names(after).length === 1, 'the row')
+    const [row] = [...after.rows.values()]
+    after.update(row!.key, { endTime: '2026-12-01T10:00:00.000Z' })
+    await saved()
+    fake.offline = false
+    after.retryNow()
+    await until(() => after.pending() === 0, 'an empty outbox')
+    const [now] = [...fake.resources.values()].filter(resource => resource.kind === 'data')
+    expect(now!.body.match(/2026-1[12]-\d\dT10/g)).toEqual(['2026-11-18T10'])
+    // The person had not seen the stored value: it stays, and theirs is offered next to it.
+    expect(after.conflict(row!.key)).toMatchObject({ mine: { endTime: '2026-12-01T10:00:00.000Z' } })
+    after.useMine(row!.key)
+    await after.flush()
+    const [then] = [...fake.resources.values()].filter(resource => resource.kind === 'data')
+    expect(then!.body.match(/2026-1[12]-\d\dT10/g)).toEqual(['2026-12-01T10'])
+  })
+
+  /** The store with each answer a moment late, one after the other, as IndexedDB gives them. */
+  function slowly(store: MemoryStore, delay: () => number): MemoryStore {
+    let last: Promise<unknown> = Promise.resolve()
+    const queued = <R>(work: () => Promise<R>): Promise<R> => {
+      const turn = last.then(() => pause(delay())).then(work)
+      last = turn.catch(() => undefined)
+      return turn
+    }
+    return {
+      values: store.values,
+      get: key => queued(() => store.get(key)),
+      set: (key, value) => queued(() => store.set(key, value)),
+      delete: key => queued(() => store.delete(key)),
+      keys: () => queued(() => store.keys()),
+      clear: () => queued(() => store.clear()),
+    }
+  }
+
+  it.each([0, 10, 20, 30, 40, 50])('sends a row and its later change in order when a second tab opens %i ms after the first', async (after) => {
+    const before = sync(EARLIER)
+    await before.ready
+    fake.offline = true
+    const row = before.insert(milk)
+    // The outbox orders changes by the millisecond they were made in.
+    await pause(5)
+    before.update(row.key, { name: 'Oat milk' })
+    await pause(5)
+    before.insert({ ...milk, name: 'Eggs' })
+    await saved()
+    before.close()
+    // IndexedDB lists its keys in their own order, not in the order they were written.
+    const sorted = [...outbox.values].sort(([one], [two]) => one < two ? -1 : 1)
+    outbox.values.clear()
+    sorted.forEach(([key, value]) => outbox.values.set(key, value))
+    fake.offline = false
+
+    const slow = slowly(outbox, () => 5)
+    const one = sync(NEWER, { outbox: slow })
+    await pause(after)
+    const two = sync(NEWER, { outbox: slow })
+    await Promise.all([one.ready, two.ready])
+    await until(() => {
+      one.retryNow()
+      two.retryNow()
+      return outbox.values.size === 0
+    }, 'an empty outbox')
+    expect(stored()).toEqual(['Eggs', 'Oat milk'])
+  })
+
+  it.each([0, 10, 20, 30])('leaves nothing on the device when a tab opens %i ms before another one disconnects', async (earlier) => {
+    const before = sync(EARLIER)
+    await before.ready
+    before.insert({ ...milk, name: 'Eggs' })
+    await before.flush()
+    await saved()
+    fake.offline = true
+    before.insert(milk)
+    await saved()
+    const places = { store: slowly(device, () => 2), outbox: slowly(outbox, () => 2) }
+    const one = sync(NEWER, places)
+    await pause(60)
+    before.close()
+    await pause(5)
+    sync(NEWER, places)
+    await pause(earlier)
+    await one.disconnect()
+    await saved()
+    expect([...device.values.keys(), ...outbox.values.keys()]).toEqual([])
   })
 })

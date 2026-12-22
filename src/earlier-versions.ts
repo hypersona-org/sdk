@@ -63,11 +63,22 @@ async function whenClosed(queue: string, locks: LockManager | undefined, step: (
   })
 }
 
+/** Runs `step` with the lock of an open tab on the queue, whose name no other tab knows yet. */
+async function holding(queue: string, locks: LockManager | undefined, step: () => Promise<void>): Promise<void> {
+  if (locks === undefined) return step()
+  await locks.request(leaderName(queue), step)
+}
+
 /** Moves the changes to where a closed tab of this version would have left them; from there they are sent as those are. */
 async function takeChanges(other: string, name: string, outbox: StorageAdapter, locks: LockManager | undefined): Promise<void> {
   const queues = new Set((await outbox.keys()).flatMap(key => queueOf(key, other) ?? []))
   await sequentially([...queues], queue => whenClosed(queue, locks, async () => {
     const to = locks === undefined ? name : closedQueue(name)
+    // Another tab that opens now takes over what no tab holds: not before all of it is there.
+    await holding(to, locks, () => move(queue, to))
+  }))
+
+  async function move(queue: string, to: string): Promise<void> {
     const keys = (await outbox.keys()).filter(key => queueOf(key, other) === queue)
     const moved = await Promise.all(keys.map(async key => ({ key, text: await outbox.get(key) })))
     // The addresses first, as another tab may take the changes over while they arrive.
@@ -78,7 +89,7 @@ async function takeChanges(other: string, name: string, outbox: StorageAdapter, 
       if (text !== null) await outbox.set(to + key.slice(queue.length), renamed(text, other, name))
     })
     await sequentially(keys, key => outbox.delete(key))
-  }))
+  }
 }
 
 /** Next to the changes, which are JSON, the outbox holds bare addresses. */
@@ -86,14 +97,15 @@ function isChange(text: string | null): boolean {
   return text?.startsWith('{') ?? false
 }
 
-/** A stored change, naming the collections of this version. An address that is kept next to the changes stays as it is. */
+/** A stored change, naming the collections of this version and marked as another version's. An address that is kept next to the changes stays as it is. */
 function renamed(text: string, other: string, name: string): string {
-  const change = isChange(text) ? parsed<{ keys?: string[], mutations?: { collectionId: string, globalKey: string }[] }>(text) : undefined
+  const change = isChange(text) ? parsed<{ keys?: string[], metadata?: object, mutations?: { collectionId: string, globalKey: string }[] }>(text) : undefined
   if (change === undefined) return text
   // TanStack names a row by a key that holds the collection's name as JSON.
   const inKey = (key: string) => key.replace(JSON.stringify(other).slice(1, -1), () => JSON.stringify(name).slice(1, -1))
   return JSON.stringify({
     ...change,
+    metadata: { ...change.metadata, moved: true },
     ...(change.keys === undefined ? {} : { keys: change.keys.map(inKey) }),
     ...(change.mutations === undefined ? {} : {
       mutations: change.mutations.map(mutation => ({

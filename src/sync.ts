@@ -123,7 +123,11 @@ export interface FailedWrite<T = unknown> {
   wanted?: Row<T>
 }
 
-/** The device copy. `IndexedDBAdapter` and `LocalStorageAdapter` from `@tanstack/offline-transactions` fit. */
+/**
+ * The device copy. `IndexedDBAdapter` and `LocalStorageAdapter` from `@tanstack/offline-transactions` fit. Give a store
+ * of your own `keys` too: without it the SDK sees no copy that another version of the shape left, unless a change of it
+ * still waits, so such a copy is not taken over and stays on the device after a disconnect.
+ */
 export type DeviceStore = Pick<StorageAdapter, 'get' | 'set' | 'delete'> & Partial<Pick<StorageAdapter, 'keys'>>
 
 export interface SyncOptions<T> {
@@ -520,9 +524,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const executor: OfflineExecutor = startOfflineExecutor({
     collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
     mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => {
-      const { addresses } = transaction.metadata as { addresses?: [string, string][] }
+      const { addresses, moved } = transaction.metadata as { addresses?: [string, string][], moved?: true }
       addresses?.forEach(([key, address]) => firstKeys.set(key, address))
-      return persist(transaction.mutations as PendingMutation[], idempotencyKey)
+      return persist(transaction.mutations as PendingMutation[], idempotencyKey, moved)
     } },
     // The outbox is scoped to this sync, so disconnecting one persona or shape leaves the others' writes alone.
     ...withOutbox(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id))),
@@ -898,6 +902,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Another tab disconnected and removed what this sync kept on the device: this one keeps nothing there again. */
   const letGo = async () => {
     left = true
+    // What another version left may be on its way here.
+    await found
     await tabOutbox?.letGo().catch(() => undefined)
     // A copy that was being saved when the other tab removed it.
     await store.delete(id).catch(() => undefined)
@@ -1197,13 +1203,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * one (no Web Locks and another tab leads, or no storage) gets plain transactions, which run at once: an update could
    * then be sent before the insert it changes was stored, find the row unknown and be dropped.
    */
-  const persist = (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
-    const turn = lastWrite.then(() => persistNow(mutations, idempotencyKey))
+  const persist = (mutations: PendingMutation[], idempotencyKey: string, moved?: true): Promise<void> => {
+    const turn = lastWrite.then(() => persistNow(mutations, idempotencyKey, moved))
     lastWrite = turn.catch(() => undefined)
     return turn
   }
 
-  const persistNow = async (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
+  const persistNow = async (mutations: PendingMutation[], idempotencyKey: string, moved?: true): Promise<void> => {
     // Before counting as running: a read that finds a write running sets its result aside, and this waits for a read.
     await known
     running++
@@ -1215,7 +1221,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         const key = `${idempotencyKey}.${index}`
         return (mutation.collection as unknown) === folders
           ? persistFolder(mutation as unknown as PendingMutation<Folder>, key)
-          : persistRow(mutation as unknown as PendingMutation<Row<T>>, key)
+          : persistRow(mutation as unknown as PendingMutation<Row<T>>, key, moved)
       }).catch((error: unknown) => {
         // A write refused for good stops the ones after it, and TanStack DB undoes them on screen: they are as stored.
         if (error instanceof NonRetriableError) setStatus(mutations.slice(reached + 1).map(mutation => String(mutation.key)), 'synced')
@@ -1267,7 +1273,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return key
   }
 
-  const persistRow = async (mutation: PendingMutation<Row<T>>, idempotencyKey: string) => {
+  const persistRow = async (mutation: PendingMutation<Row<T>>, idempotencyKey: string, moved?: true) => {
     // A write the outbox kept from before the row was keyed anew names its old key.
     let key = current(mutation.key as string)
     const again = (type: FailedWrite['kind']) => () => {
@@ -1285,7 +1291,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
           const container = addressOf(current(folder))
           if (container !== undefined) aliases.set(folder, container)
         }
-        return await insertStored(home, key, mutation.modified, idempotencyKey)
+        return await insertStored(home, key, mutation.modified, idempotencyKey, moved)
       }
       key = await keyHere(home, key, mutation.original as Row<T>)
       if (mutation.type === 'delete') return await removeStored(home, key, (mutation.original as Row<T>).data)
@@ -1326,10 +1332,30 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return here
   }
 
+  /**
+   * Creates a row that another version of the binding made. This one writes it a little differently, so when that
+   * version stored it and only the answer was lost, the server refuses the key: it saw another request with it. The row
+   * is there then, and is looked for. One that was changed since is not recognised, and is made once more.
+   */
+  const createMoved = async (into: Collection<T>, row: Row<T>, create: (idempotencyKey: string) => Promise<Entity<T>>, idempotencyKey: string): Promise<Entity<T>> => {
+    try {
+      return await create(idempotencyKey)
+    }
+    catch (error) {
+      // A document the shape refuses is a 422 too, and says what is wrong with it.
+      if (!(error instanceof LwsError) || error.status !== 422 || (error.problem.violations ?? []).length > 0) throw error
+      const mine = new Set([...aliases.values(), ...[...stored.values()].filter(entry => entry.key.startsWith('urn:uuid:')).map(entry => entry.resource)])
+      const there = await into.list()
+      return there.find(entity => !mine.has(entity.resource) && alike(row, entity.data)) ?? create(`${idempotencyKey}.moved`)
+    }
+  }
+
   /** Stores a new row, and keys it anew by its resource once nothing else of it is queued. */
-  const insertStored = async (home: Collection<T>, key: string, row: Row<T>, idempotencyKey: string) => {
-    const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
-      { idempotencyKey, ...(row.rest === undefined ? {} : { rest: row.rest }) })
+  const insertStored = async (home: Collection<T>, key: string, row: Row<T>, idempotencyKey: string, moved?: true) => {
+    const into = home.in(containerOf(home, row.folder))
+    const create = (as: string) => into.create(toAddresses(row.data as Record<string, unknown>) as T,
+      { idempotencyKey: as, ...(row.rest === undefined ? {} : { rest: row.rest }) })
+    const entity = moved ? await createMoved(into, row, create, idempotencyKey) : await create(idempotencyKey)
     const folder = row.folder === undefined ? undefined : current(row.folder)
     // The answer to an earlier try was lost, and a read brought the row meanwhile: it is this one.
     const twin = [...stored.values()].find(entry => entry.resource === entity.resource && entry.key !== key)
@@ -1421,6 +1447,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         }
         throw error
       }
+    }
+    if (base.other) {
+      // Another version of the binding read it, so a property this one names may still be in its rest.
+      const { other: _other, ...row } = base
+      const now = await home.read(base.resource).catch((error: unknown) => {
+        // Gone: the write below says so.
+        if (error instanceof LwsError && error.status === 404) return undefined
+        throw error
+      })
+      const next = now === undefined ? row : { ...row, id: now.id, etag: now.etag, data: now.data, rest: now.rest }
+      if (now !== undefined) keep(next)
+      return attempt(next, 4)
     }
     // Another tab may have made the change on a newer row than this one has: that is no change by someone else.
     const held = toKeys(base.data) as Record<string, unknown>
