@@ -2,6 +2,24 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.14.0](https://github.com/hypersona-org/sdk/compare/v0.13.1...v0.14.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** require @tanstack/db 1.0.0-rc.1.10 as the sync peer ([#47](https://github.com/hypersona-org/sdk/issues/47))
+
+### Features
+
+* **sync:** show rows as they arrive on a first load ([#50](https://github.com/hypersona-org/sdk/issues/50)) ([f388fe6](https://github.com/hypersona-org/sdk/commit/f388fe6d73f181f914ebec46772f5940b1e7ff2e))
+
+
+### Bug Fixes
+
+* **deps:** require @tanstack/db 1.0.0-rc.1.10 as the sync peer ([#47](https://github.com/hypersona-org/sdk/issues/47)) ([c5e0448](https://github.com/hypersona-org/sdk/commit/c5e0448917da5bd0380df52cf5e02d9b4bb2b95d))
+* **sync:** keep a change made offline in every tab ([#53](https://github.com/hypersona-org/sdk/issues/53)) ([03f8b14](https://github.com/hypersona-org/sdk/commit/03f8b14d63c010beeaaec070d7b05c97f48a97aa))
+* **sync:** show what others stored while a write waits, and end the count of waiting changes at 0 ([#56](https://github.com/hypersona-org/sdk/issues/56)) ([ee61610](https://github.com/hypersona-org/sdk/commit/ee61610187a2f9fedb1e7593cdd808090d3f155a))
+
 ## [0.13.1](https://github.com/hypersona-org/sdk/compare/v0.13.0...v0.13.1) (2026-12-22)
 
 
