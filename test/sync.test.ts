@@ -323,6 +323,30 @@ describe('offline-first sync (fixture server)', () => {
       expect(rows(again).map(row => row.folder)).toEqual([container])
     })
 
+    // THU-1233: what this tab wrote is put into the copy of another tab, which names the new key of the same row already.
+    it('can be changed by the key it shows under, when a copy names a newer one', async () => {
+      const synced = sync()
+      await synced.ready
+      release()
+      const first = synced.insert({ ...milk, name: 'First' })
+      await until(() => synced.currentKey(first.key) !== first.key, 'the new key')
+      const resource = synced.currentKey(first.key)
+      await until(() => [...device.values.values()].some(text => text.includes('"aliases":[[')), 'the copy saved')
+      synced.close()
+      const id = [...device.values.keys()].find(key => device.values.get(key)!.includes('First'))!
+      const copy = JSON.parse(device.values.get(id)!) as { rows: { key: string }[] }
+      expect(copy.rows.map(row => row.key)).toEqual([resource])
+      copy.rows[0]!.key = first.key
+      device.values.set(id, JSON.stringify(copy))
+
+      fake.offline = true
+      const again = sync({ outbox: new MemoryStore() })
+      await again.ready
+      expect(again.currentKey(first.key)).toBe(first.key)
+      again.update(first.key, { name: 'First, changed' })
+      expect(names(again)).toEqual(['First, changed'])
+    })
+
     it('can be changed while the other write waits for a new try, after another tab saved the copy again', async () => {
       let busy = true
       client = createClient({

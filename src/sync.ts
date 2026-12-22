@@ -376,7 +376,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * naming the row.
    */
   const aliases = new Map<string, string>()
-  const current = (key: string): string => aliases.get(key) ?? key
+  /** A key that is still in use here is the current one: another tab's copy can name the new key first (THU-1233). */
+  const current = (key: string): string => (stored.has(key) || folderRows.has(key) ? key : aliases.get(key) ?? key)
   /** The addresses that changes in the outbox carry for the first keys they name, when another tab made the row. */
   const firstKeys = new Map<string, string>()
   const addressOf = (key: string): string | undefined => firstKeys.get(key) ?? tabOutbox?.addressOf(key)
