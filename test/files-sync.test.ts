@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { Parser } from 'n3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import { createClient } from '../src/index.js'
@@ -568,6 +569,111 @@ describe('the files of a kind as a collection (fixture server)', () => {
     const nodeKind: FileKind<{ nested: string }> = { iri: typedKind.iri, name: typedKind.name, mediaType: typedKind.mediaType, details: { nested: { iri: 'https://schema.org/x', kind: 'node', required: false } } }
     await expect(fileCollection(client, nodeKind))
       .rejects.toThrow(RangeError)
+  })
+
+  // THU-1210: the binding typegen makes of Hypersona's Memory (notes 1.1.0) has a choice list in its details.
+  const NOTES = 'https://hypersona.org/ns/notes#'
+  interface MemoryDetails {
+    kind?: 'Preference' | 'Fact' | 'Project' | 'Person'
+    about?: string
+  }
+  const memoryKind: FileKind<MemoryDetails> = {
+    iri: DOCUMENT,
+    name: 'Memory',
+    mediaType: 'text/markdown',
+    details: {
+      kind: { iri: `${NOTES}memoryKind`, kind: 'enum', required: false, values: { Preference: `${NOTES}Preference`, Fact: `${NOTES}Fact`, Project: `${NOTES}Project`, Person: `${NOTES}Person` } },
+      about: { iri: 'https://schema.org/about', kind: 'string', required: false, minLength: 1 },
+    },
+  }
+
+  it('writes a choice of the details as its address and reads it back by its short name (THU-1210)', async () => {
+    const memories = await fileCollection(client, memoryKind)
+    const made = await memories.create({ body: 'Likes tea without sugar.', kind: 'Preference', about: 'you' })
+    expect(metadataOf(made.resource)).toContain(`<${made.resource}> <${NOTES}memoryKind> <${NOTES}Preference>`)
+    expect(made.data).toEqual({ body: 'Likes tea without sugar.', kind: 'Preference', about: 'you' })
+    const updated = await memories.update(made, { ...made.data, kind: 'Fact' })
+    expect(metadataOf(made.resource)).toContain(`<${NOTES}Fact>`)
+    expect(metadataOf(made.resource)).not.toContain(`<${NOTES}Preference>`)
+    expect((await memories.read(updated.resource)).data.kind).toBe('Fact')
+  })
+
+  it('keeps a choice the binding does not know, as an address or as text, when it writes the details', async () => {
+    const memories = await fileCollection(client, memoryKind)
+    const made = await memories.create({ body: 'Plays the cello.', about: 'you' })
+    const meta = fake.resources.get(`${made.resource}/meta`)!
+    meta.body += `<${made.resource}> <${NOTES}memoryKind> <${NOTES}Habit> .\n`
+    const read = await memories.read(made.resource)
+    expect(read.data.kind).toBe(`${NOTES}Habit`)
+    await memories.update(read, { ...read.data, about: 'Anna' })
+    expect(metadataOf(made.resource)).toContain(`<${made.resource}> <${NOTES}memoryKind> <${NOTES}Habit>`)
+    // A choice stored as text by an app of before reads as it was, and stays text.
+    const other = await memories.create({ body: 'Lives in Ghent.' })
+    fake.resources.get(`${other.resource}/meta`)!.body += `<${other.resource}> <${NOTES}memoryKind> "somewhere" .\n`
+    const text = await memories.read(other.resource)
+    expect(text.data.kind).toBe('somewhere')
+    await memories.update(text, { ...text.data, about: 'you' })
+    expect(metadataOf(other.resource)).toContain(`<${other.resource}> <${NOTES}memoryKind> "somewhere"`)
+  })
+
+  it('syncs memories with their kind, and refuses a nested node in the details when the sync is opened', async () => {
+    const synced = openFileSync(client, memoryKind, { ...settings(), container: 'Memories' })
+    open.push(synced as Synced<unknown>)
+    await synced.ready
+    const row = synced.insert({ body: 'Runs on Sundays.', kind: 'Fact', about: 'you' })
+    await synced.flush()
+    expect(synced.status(row.key)).toBe('synced')
+    const resource = synced.rows.get(synced.currentKey(row.key))?.resource ?? ''
+    expect(metadataOf(resource)).toContain(`<${resource}> <${NOTES}memoryKind> <${NOTES}Fact>`)
+    const nodeKind: FileKind<{ nested: string }> = { iri: DOCUMENT, name: 'Memory', mediaType: 'text/markdown', details: { nested: { iri: 'https://schema.org/x', kind: 'node', required: false } } }
+    expect(() => openFileSync(client, nodeKind, settings())).toThrow(/nested node, which metadata does not carry/)
+    const bare: FileKind<{ kind: string }> = { iri: DOCUMENT, name: 'Memory', mediaType: 'text/markdown', details: { kind: { iri: `${NOTES}memoryKind`, kind: 'enum', required: false } } }
+    expect(() => openFileSync(client, bare, settings())).toThrow(/enumeration without its values/)
+  })
+
+  /** The subjects and objects of the statements in a file's metadata, as a Turtle reader reads them. */
+  const statementsOf = (resource: string) => new Parser({ baseIRI: `${resource}/meta` }).parse(metadataOf(resource))
+  const SNEAKY = 'x:a>.<https://victim.example/s><https://schema.org/about><https://victim.example/o>.<x:b><x:c><x:d'
+
+  it('writes back a choice the app left alone as it was read, also text that only looks like an address', async () => {
+    const memories = await fileCollection(client, memoryKind)
+    for (const text of [SNEAKY, 'work:project', 'constructor']) {
+      const made = await memories.create({ body: 'One.' })
+      fake.resources.get(`${made.resource}/meta`)!.body += `<${made.resource}> <${NOTES}memoryKind> ${JSON.stringify(text)} .\n`
+      const read = await memories.read(made.resource)
+      expect(read.data.kind).toBe(text)
+      await memories.update(read, { ...read.data, about: 'you' })
+      const statements = statementsOf(made.resource)
+      expect(statements.every(q => q.subject.value === made.resource)).toBe(true)
+      expect(statements.filter(q => q.predicate.value === `${NOTES}memoryKind`).map(q => [q.object.termType, q.object.value])).toEqual([['Literal', text]])
+      expect((await memories.read(made.resource)).data).toMatchObject({ kind: text, about: 'you' })
+    }
+  })
+
+  it('refuses a choice or an address the app sets that metadata cannot carry, before it writes anything', async () => {
+    const memories = await fileCollection(client, memoryKind)
+    const before = fake.resources.size
+    for (const kind of [SNEAKY, 'Preference ', 'two words', 'constructor', '']) {
+      await expect(memories.create({ body: 'One.', kind: kind as MemoryDetails['kind'] })).rejects.toThrow(/Memory detail kind must be an absolute address/)
+    }
+    expect(fake.resources.size).toBe(before)
+    const made = await memories.create({ body: 'One.', kind: 'Fact' })
+    await expect(memories.update(made, { ...made.data, body: 'Two.', kind: SNEAKY as MemoryDetails['kind'] })).rejects.toThrow(RangeError)
+    expect((await memories.read(made.resource)).data).toEqual({ body: 'One.', kind: 'Fact' })
+    // An address the binding does not know yet, such as a newer choice, is written as an address.
+    const newer = await memories.update(made, { ...made.data, kind: `${NOTES}Habit` as MemoryDetails['kind'] })
+    expect(statementsOf(made.resource).find(q => q.predicate.value === `${NOTES}memoryKind`)?.object).toMatchObject({ termType: 'NamedNode', value: `${NOTES}Habit` })
+    expect(newer.data.kind).toBe(`${NOTES}Habit`)
+    // The same for a detail that holds an address.
+    const documents = await fileCollection(client, documentKind)
+    const count = fake.resources.size
+    await expect(documents.create({ body: '# One', title: 'One', mentions: ['https://example.org/anna', SNEAKY] })).rejects.toThrow(/Document detail mentions must be an absolute address/)
+    await expect(documents.create({ body: '# One', title: 'One', mentions: ['anna'] })).rejects.toThrow(RangeError)
+    await expect(documents.create({ body: '# One', title: 'One', mentions: ['https://example.org/\u0001'] })).rejects.toThrow(RangeError)
+    expect(fake.resources.size).toBe(count)
+    const doc = await documents.create({ body: '# One', title: 'One', mentions: ['https://example.org/anna'] })
+    await expect(documents.update(doc, { ...doc.data, mentions: ['https://example.org/a b'] })).rejects.toThrow(RangeError)
+    expect(statementsOf(doc.resource).every(q => q.subject.value === doc.resource)).toBe(true)
   })
 
   it('keeps a kind with no details of its own', async () => {

@@ -30,7 +30,8 @@ export interface FileKind<D> {
   readonly mediaType: string
   /**
    * The metadata properties, by the name the app uses: IRI, kind (`string`, `iri`, `date`, `dateTime`, `boolean`, `integer`,
-   * `number`) and `many`. Other statements in the metadata are kept as they are.
+   * `number`, `decimal`, or `enum` with its `values`, read and written by the short name) and `many`. A nested node is
+   * refused. Other statements in the metadata are kept as they are.
    */
   readonly details?: Readonly<Record<keyof D & string, PropertyBinding>>
   /** Phantom member that carries the TypeScript type. Never set at runtime. */
@@ -83,13 +84,23 @@ interface Place {
   notifications?: string
 }
 
+/**
+ * Refuses a kind whose details metadata cannot carry: a nested node. An enumeration is carried by the address of its
+ * value, and read and written by its short name (THU-1210). Called where a collection or a sync is opened, so the app
+ * learns it there and not from a write that never ends.
+ */
+export function checkDetails(kind: Pick<FileKind<unknown>, 'name' | 'details'>): void {
+  for (const [name, property] of Object.entries<PropertyBinding>(kind.details ?? {})) {
+    if (property.kind === 'node') throw new RangeError(`${kind.name} detail ${name} is a nested node, which metadata does not carry`)
+    if (property.kind === 'enum' && property.values === undefined) throw new RangeError(`${kind.name} detail ${name} is an enumeration without its values`)
+  }
+}
+
 function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<FileData<D>> {
   const { lws } = client
   const adopted = adopting(lws, kind.iri, place.container, place.adopt)
+  checkDetails(kind)
   const details = Object.entries<PropertyBinding>(kind.details ?? {})
-  for (const [name, property] of details) {
-    if (property.kind === 'node' || property.kind === 'enum') throw new RangeError(`${kind.name} detail ${name} is a ${property.kind}, which metadata does not carry here`)
-  }
 
   const metadataOf = async (resource: string, body?: Fetched): Promise<{ iri: string, fetched: Fetched }> => {
     const iri = body?.describedBy ?? await lws.describedBy(resource)
@@ -118,17 +129,29 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
     return entityOf(resource, body, await metadataOf(resource, body))
   }
 
-  /** Writes the metadata properties in `data` about the file, and keeps every other statement as it is. */
-  const writeDetails = async (resource: string, data: Record<string, unknown>, metadata: { iri: string, fetched: Fetched }): Promise<string> => {
-    const kept = parseTurtle(metadata.fetched, metadata.iri)
-      .filter(q => !(q.subject.value === resource && details.some(([, property]) => property.iri === q.predicate.value)))
+  /**
+   * The statements of the metadata properties in `data` about the file, but those named in `same`. Throws a RangeError
+   * for a value metadata cannot carry as it is, so a caller checks before it writes anything.
+   */
+  const detailQuads = (resource: string, data: Record<string, unknown>, same: ReadonlySet<string> = new Set()): Quad[] => {
     const subject = namedNode(resource)
-    const added = details.flatMap(([name, property]) => {
+    return details.filter(([name]) => !same.has(name)).flatMap(([name, property]) => {
       const value = data[name]
       if (value === undefined) return []
       const values = property.many && Array.isArray(value) ? value : [value]
-      return values.map(item => quad(subject, namedNode(property.iri), encode(property, item)))
+      return values.map(item => quad(subject, namedNode(property.iri), encode(kind.name, name, property, item)))
     })
+  }
+
+  /**
+   * Writes the metadata properties in `data` about the file, and keeps every other statement as it is. The statements
+   * of the properties named in `same` stay as they were read, so what the app did not change is written back unchanged.
+   */
+  const writeDetails = async (resource: string, data: Record<string, unknown>, metadata: { iri: string, fetched: Fetched }, same: ReadonlySet<string> = new Set()): Promise<string> => {
+    const kept = parseTurtle(metadata.fetched, metadata.iri)
+      .filter(q => !(q.subject.value === resource && details.some(([name, property]) => !same.has(name) && property.iri === q.predicate.value)))
+    const subject = namedNode(resource)
+    const added = detailQuads(resource, data, same)
     // The file keeps its kind even when the stored metadata did not say it. A kind it states keeps its version, also one
     // other than the binding's within the major (THU-803); the binding's own version is written as the binding writes
     // it, and any other in the @ form, so an update moves a kind stated in the older slash form to the @ form (THU-782).
@@ -185,6 +208,8 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
     async create(data, createOptions: { id?: string } & CreateOptions = {}) {
       if (place.anywhere) throw new RangeError(`${kind.name} files are read wherever they are, so they are not created here`)
       const fields = data as Record<string, unknown>
+      // Every value is checked before the file is made, so a refused one leaves nothing behind.
+      detailQuads(CHECKED, fields)
       const created = await lws.create(await adopted(), bodyOf(fields), kind.mediaType, [kind.iri],
         createOptions.idempotencyKey === undefined ? {} : { idempotencyKey: createOptions.idempotencyKey })
       if (details.some(([name]) => fields[name] !== undefined)) {
@@ -197,6 +222,9 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
       const versions = parseVersions(entity.etag)
       const before = entity.data as Record<string, unknown>
       const after = data as Record<string, unknown>
+      const same = new Set(details.filter(([name]) => JSON.stringify(before[name]) === JSON.stringify(after[name])).map(([name]) => name))
+      // Checked before the body is written, so a refused value changes nothing.
+      detailQuads(CHECKED, after, same)
       if (before.body !== after.body) {
         await lws.replace(entity.resource, bodyOf(after), kind.mediaType, versions.body)
       }
@@ -209,7 +237,7 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
           // Changed since this device read it: the caller reads both again and merges.
           throw new LwsError({ status: 412, detail: `The metadata of ${entity.resource} changed` })
         }
-        await writeDetails(entity.resource, after, metadata)
+        await writeDetails(entity.resource, after, metadata, same)
       }
       return read(entity.resource)
     },
@@ -268,10 +296,33 @@ function writeTurtle(quads: Quad[]): string {
   return out
 }
 
-function encode(property: PropertyBinding, value: unknown): Quad_Object {
+/** The subject values are checked with before the file's own address is known. */
+const CHECKED = 'urn:hypersona:checked'
+
+/**
+ * An absolute IRI that Turtle can carry between `<` and `>`: no space, control character or `<>"{}|^`\` in it. Turtle
+ * escapes none of them in an IRI, so one would end the IRI early and the rest would read as more statements.
+ */
+const ABSOLUTE = /^[A-Za-z][A-Za-z0-9+.-]*:[^\s<>"{}|^`\\]+$/
+
+/** The address an app gives as it is, when it is one; otherwise a RangeError that names the detail. */
+function address(kindName: string, name: string, value: unknown): string {
+  const text = String(value)
+  if (!ABSOLUTE.test(text) || [...text].some(letter => letter.charCodeAt(0) <= 0x20)) throw new RangeError(`${kindName} detail ${name} must be an absolute address without spaces or <>"{}|^\`\\, not ${JSON.stringify(text.slice(0, 80))}`)
+  return text
+}
+
+function encode(kindName: string, name: string, property: PropertyBinding, value: unknown): Quad_Object {
   switch (property.kind) {
     case 'iri':
-      return namedNode(String(value))
+      return namedNode(address(kindName, name, value))
+    case 'enum': {
+      // A short name is written as the address it stands for, and an address as it is, such as a value newer than the
+      // binding. A value read from the metadata that the app leaves alone is written back as it was read (see update).
+      const text = String(value)
+      const values = property.values ?? {}
+      return namedNode(address(kindName, name, Object.hasOwn(values, text) ? values[text] : text))
+    }
     case 'date':
       return literal(String(value), namedNode(`${XSD}date`))
     case 'dateTime':
@@ -291,6 +342,12 @@ function encode(property: PropertyBinding, value: unknown): Quad_Object {
 
 function decode(property: PropertyBinding, object: Quad_Object): unknown {
   switch (property.kind) {
+    case 'enum': {
+      // The short name of the address. Anything else, such as an address the binding does not know (a newer value
+      // of the enumeration) or a literal, reads as it is, and an update writes it back.
+      const values = property.values ?? {}
+      return Object.keys(values).find(name => Object.hasOwn(values, name) && values[name] === object.value) ?? object.value
+    }
     case 'boolean':
       return object.value === 'true' || object.value === '1'
     case 'integer':
