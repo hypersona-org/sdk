@@ -2025,6 +2025,33 @@ describe('offline-first sync (fixture server)', () => {
     fake.stall = undefined
   })
 
+  it('removes the copy and the waiting writes, and tells the other tabs, on a disconnect after close', async () => {
+    const synced = sync({ broadcast: true })
+    await synced.ready
+    synced.insert(milk)
+    await synced.flush()
+    fake.offline = true
+    synced.insert({ ...milk, name: 'Call the vet' })
+    await until(() => synced.pending() > 0, 'a waiting write')
+    await new Promise(resolve => setTimeout(resolve, 250))
+    expect(device.values.size).toBe(1)
+    const [id] = [...device.values.keys()]
+    const heard: unknown[] = []
+    const otherTab = new BroadcastChannel(id!)
+    otherTab.onmessage = event => heard.push(event.data)
+
+    // Folio and Chronicle leave their page first, then forget what is kept.
+    synced.close()
+    await synced.disconnect()
+
+    expect(device.values.size).toBe(0)
+    expect(await outbox.keys()).toEqual([])
+    await until(() => heard.length > 0, 'the other tab')
+    otherTab.close()
+    // Once more changes nothing and is not an error.
+    await synced.disconnect()
+  })
+
   it('removes the device copy, a pending write and the remembered address on disconnect, and only its own', async () => {
     const kept = new Map<string, string>()
     const remember = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) }
