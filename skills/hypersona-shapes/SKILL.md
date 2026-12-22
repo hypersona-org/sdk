@@ -28,7 +28,7 @@ List what ShapeHub holds with `GET {base}/shapes`, or the `shapes` tool over MCP
 Do this before you write any shape. The app gets typed code for its own kinds only from a draft on ShapeHub, and saving a draft needs the person's publish key. Without one the work stops at step 8. Ask for both at once, then carry on with the steps below while they do it:
 
 1. **A developer name.** The person opens `{base}/admin/developer` and signs in. The first visit asks for the name. It is part of every address they publish and cannot change. They tell you the name.
-2. **A publish key.** The person opens `{base}/admin/developer/publish-keys`, chooses **Make a publish key** and how long it works, and copies it. It is shown once. They set it as `HYPERSONA_PUBLISH_TOKEN` in the shell you run commands in, never in the chat or in a file under source control. It can check and publish packages under their name, and cannot read anyone's data.
+2. **A publish key.** The person opens `{base}/admin/developer/publish-keys`, chooses **Make a publish key** and how long it works, and copies it. It is shown once. They set it as `HYPERSONA_PUBLISH_TOKEN` in the shell you run commands in, never in the chat or in a file under source control. A variable set after you started may not reach you: then they start you again from a shell that has it. It can check and publish packages under their name, and cannot read anyone's data.
 
 `check`, `publish`, `release` and `status` send the key to `https://app.hypersona.org`. For another Hypersona, name it with `--base` or `HYPERSONA_BASE_URL`: a `service` in `hypersona.json` never decides where the key goes.
 
