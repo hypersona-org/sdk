@@ -20,6 +20,8 @@ import { ShapeMismatchError } from './shape.js'
 import type { FileData, FileKind } from './files.js'
 import { checkDetails, fileCollection } from './files.js'
 import { kindOf, slashForm } from './shape-iri.js'
+import { forgetOtherVersions, liveName, syncName, takeOverOtherVersions } from './earlier-versions.js'
+import type { SyncParts } from './earlier-versions.js'
 import { StoredRows } from './stored-rows.js'
 import { TabOutbox, leaderName, scoped, sequentially } from './tab-outbox.js'
 
@@ -122,7 +124,7 @@ export interface FailedWrite<T = unknown> {
 }
 
 /** The device copy. `IndexedDBAdapter` and `LocalStorageAdapter` from `@tanstack/offline-transactions` fit. */
-export type DeviceStore = Pick<StorageAdapter, 'get' | 'set' | 'delete'>
+export type DeviceStore = Pick<StorageAdapter, 'get' | 'set' | 'delete'> & Partial<Pick<StorageAdapter, 'keys'>>
 
 export interface SyncOptions<T> {
   /** Title of the home container, as for `client.shape()`. */
@@ -254,6 +256,8 @@ interface Stored<T> {
   modified: string
   folder?: string
   elsewhere?: true
+  /** Read by another version of the binding, which may know fewer properties: read again, also when it is unchanged. */
+  other?: true
   data: T
   rest?: Rest
 }
@@ -345,7 +349,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   // The device copy's key keeps the SDK 0.1.0 title, so an upgrade finds the copy and the writes it still holds.
   const title = options.container ?? binding.name + 's'
   // The slash form of the shape IRI too (THU-782): an upgrade to the @ form still finds the copy.
-  const id = `hypersona ${JSON.stringify([client.base, client.persona, slashForm(binding.iri), title])}`
+  const parts: SyncParts = [client.base, client.persona, slashForm(binding.iri), title]
+  const id = syncName(parts)
   const store = options.store ?? defaultStore()
   const references = new Set<string>(options.references ?? [])
   // The whole kind, every version with the same major, as a grant covers it (THU-782): todo@1.4.0 searches todo@1.
@@ -508,7 +513,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const adapter = options.outbox ?? defaultOutbox()
   // With Web Locks every tab keeps an outbox of its own. Without them one tab leads and has the outbox, and a change
   // another tab cannot send is reported as failed.
-  const tabOutbox = locks === undefined || adapter === undefined ? undefined : new TabOutbox(adapter, id, locks, () => loadSnapshot())
+  const places = { store, outbox: adapter, locks }
+  // What an earlier page left under another version of the shape, before the copy and the outbox are read.
+  const found = takeOverOtherVersions(parts, places).catch(() => undefined)
+  const tabOutbox = locks === undefined || adapter === undefined ? undefined : new TabOutbox(adapter, id, locks, () => loadSnapshot(), found)
   const executor: OfflineExecutor = startOfflineExecutor({
     collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
     mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => {
@@ -520,7 +528,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ...withOutbox(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id))),
     // One leader per sync, not one per page: TanStack's default lock name is shared by every executor of the origin, so
     // a second sync in the same page never led, and its writes ran beside each other with no outbox (THU-547).
-    ...withLeader(tabOutbox ?? options.leaderElection ?? defaultLeader(id)),
+    ...withLeader(tabOutbox ?? leadsAfter(found, options.leaderElection ?? defaultLeader(id))),
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
     onLeadershipChange: (leader) => {
@@ -1074,7 +1082,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     /** The member read again, or what stopped it: `gone` when it left or is not of this shape, `unreadable` for now. */
     const readMember = async (resource: string, known: Stored<T> | undefined): Promise<Entity<T> | 'unchanged' | 'gone' | 'unreadable'> => {
       try {
-        return known === undefined ? await home.read(resource) : await home.readIfChanged(resource, known.etag)
+        return known === undefined || known.other ? await home.read(resource) : await home.readIfChanged(resource, known.etag)
       }
       catch (error) {
         if (error instanceof ShapeMismatchError && error.code === 'unreadable') return 'unreadable'
@@ -1630,7 +1638,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   // ---- Live updates -----------------------------------------------------------------------------------------------
 
-  const liveKey = `${id} live`
+  const liveKey = liveName(id)
   const stopLive = new AbortController()
   let liveTimer: ReturnType<typeof setTimeout> | undefined
   let soon: ReturnType<typeof setTimeout> | undefined
@@ -1837,6 +1845,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const ready = (async () => {
     await executor.waitForInit().catch(() => undefined)
+    await found
     const fromDevice = await loadSnapshot(true)
     markRowsReady()
     markFoldersReady()
@@ -1867,6 +1876,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let gone: Promise<void> | undefined
   const disconnect = async (): Promise<void> => {
     disconnecting = true
+    await found
     // Where the shape lives is remembered per persona; a disconnect forgets it with the copy.
     await home?.then(found => found.forget()).catch(() => undefined)
     // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
@@ -1874,15 +1884,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     await tabOutbox?.clear().catch(() => undefined)
     // An app that left its page first has closed this sync and its channel: the other tabs hear it over a new one then.
     if (closed && channel !== undefined) {
-      const again = new BroadcastChannel(id)
-      again.postMessage(DISCONNECTED)
-      again.close()
+      sayDisconnected(id)
     }
     else channel?.postMessage(DISCONNECTED)
     close()
     const kept = await keptSubscription()
     if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
     await Promise.all([store.delete(id), store.delete(liveKey)]).catch(() => undefined)
+    const others = await forgetOtherVersions(parts, places).catch(() => [])
+    // A tab that still runs an earlier version of the app keeps its copy under that version, and hears it there.
+    if (channel !== undefined) others.forEach(sayDisconnected)
     stored.clear()
   }
 
@@ -1961,6 +1972,23 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // A second call answers with the first: by then a tab opened since may keep a copy of its own.
     disconnect: () => gone ??= disconnect(),
     close,
+  }
+}
+
+/** Tells the open tabs of a sync that it is disconnected, over a channel of its own. */
+function sayDisconnected(name: string): void {
+  const channel = new BroadcastChannel(name)
+  channel.postMessage(DISCONNECTED)
+  channel.close()
+}
+
+/** The same election, held once `found` settles: the leader reads the outbox at once. */
+function leadsAfter(found: Promise<unknown>, election: LeaderElection | undefined): LeaderElection | undefined {
+  return election && {
+    requestLeadership: () => found.then(() => election.requestLeadership()),
+    releaseLeadership: () => election.releaseLeadership(),
+    isLeader: () => election.isLeader(),
+    onLeadershipChange: callback => election.onLeadershipChange(callback),
   }
 }
 
