@@ -323,6 +323,8 @@ describe('offline-first sync (fixture server)', () => {
   // THU-1222: a tab that is busy misses the copy another tab saves, and then saves an older one over it.
   describe('an older copy that another tab saved', () => {
     const settle = () => new Promise(resolve => setTimeout(resolve, 400))
+    /** How often the server was read. */
+    const gets = () => fake.requests.filter(request => request.method === 'GET').length
     /** Every copy the device holds. */
     const copies = () => [...device.values.values()].join('')
 
@@ -509,7 +511,8 @@ describe('offline-first sync (fixture server)', () => {
       await settle()
       // A row of its own that no copy of the other tab names yet, as when that tab is busy.
       const key = [...device.values.keys()].find(one => device.values.get(one)!.includes('"writes"'))!
-      const before = JSON.parse(device.values.get(key)!) as { writes: [string, number][] }
+      const before = JSON.parse(device.values.get(key)!.replace('Shared', 'Changed there')) as { writes: [string, number][] }
+      const gone = JSON.stringify({ ...before, writes: [['a tab that is gone', 1]] })
       reader.insert({ ...milk, name: 'Read here' })
       await reader.flush()
       await settle()
@@ -521,7 +524,7 @@ describe('offline-first sync (fixture server)', () => {
       // The tab that is gone stored a row and saved its copy last, without the row of this tab.
       const [resource, first] = stored()[0]!
       fake.update(resource, first.body.replace('Shared', 'Changed there'))
-      device.values.set(key, JSON.stringify({ ...before, writes: [['a tab that is gone', 1]] }))
+      device.values.set(key, gone)
       const channel = new BroadcastChannel(key)
       channel.postMessage('changed')
       await settle()
@@ -531,6 +534,16 @@ describe('offline-first sync (fixture server)', () => {
       await read
       await settle()
       expect(names(reader)).toEqual(['Changed there', 'Read here'])
+
+      // That read included the other tab's write, so the same copy asks for no other one.
+      device.values.set(key, gone)
+      const reads = gets()
+      const again = new BroadcastChannel(key)
+      again.postMessage('changed')
+      await settle()
+      again.close()
+      expect(gets()).toBe(reads)
+      expect(names(reader)).toEqual(['Changed there', 'Read here'])
     })
 
     it('still lets a row go that the other tab removed after it took it over', async () => {
@@ -538,12 +551,15 @@ describe('offline-first sync (fixture server)', () => {
       here.insert({ ...milk, name: 'New here' })
       await here.flush()
       await until(() => names(other).includes('New here'), 'the row in the other tab')
+      const reads = gets()
       other.remove(rows(other).find(row => row.data.name === 'New here')!.key)
       await other.flush()
       await until(() => !names(here).includes('New here'), 'the row to go here')
       await settle()
       expect(names(here)).toEqual(['Shared'])
       expect(names(other)).toEqual(['Shared'])
+      // The copy names the write of this tab, so it is the newer one and the server is not asked.
+      expect(gets()).toBe(reads)
     })
   })
 
