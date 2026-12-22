@@ -621,6 +621,17 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     setTimeout(showHeld, 0)
   }
 
+  /**
+   * Stored rows that look like one made here that still waits: the server may have that one already, when only its
+   * answer was lost. They do not show here until the write is over, and the copy has them, since other tabs show them.
+   */
+  let twins: Stored<T>[] = []
+
+  /** Reads again once the write that kept rows out is over: they are shown, or are the row itself. */
+  const showTwins = () => {
+    if (twins.length > 0) setTimeout(() => void refresh().catch(() => undefined), 0)
+  }
+
   /** Names this tab in the copies it saves, and counts its writes. */
   const tab = crypto.randomUUID()
   let wrote = 0
@@ -677,6 +688,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const moved: Stored<T> = { ...entry, key: to }
     stored.delete(from)
     stored.set(to, moved)
+    // The row may have been here under its resource before, when only the answer to its insert was lost.
+    aliases.delete(to)
     aliases.set(from, to)
     // A read under way keyed what it found by the old key: it is set aside, as after a write.
     writesDone++
@@ -728,8 +741,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     for (const [key, entry] of stored) if (awaitsKey(key) && !stored.has(entry.resource)) renamed.set(key, entry.resource)
     for (const [key, folder] of folderRows) if (folder.container !== undefined && awaitsKey(key) && !folderRows.has(folder.container)) renamed.set(key, folder.container)
     const now = (key: string) => renamed.get(key) ?? key
+    const here = new Set([...stored.values()].map(entry => entry.resource))
     return {
-      rows: [...stored.values()].map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
+      rows: [...stored.values(), ...twins.filter(twin => !here.has(twin.resource))].map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
       folders: [...folderRows.values()].filter(folder => folder.container !== undefined).map(folder => ({ ...folder, key: now(folder.key) })),
       aliases: [...aliases, ...renamed],
       writes: [...theirs, [tab, wrote]],
@@ -788,7 +802,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ])
     for (const folder of folderRows.values()) if (folder.container !== undefined && !nextFolders.has(folder.key)) folderRows.delete(folder.key)
     nextFolders.forEach((folder, key) => folderRows.set(key, folder))
-    const next = new Map(snapshot.rows.map(entry => [entry.key, entry]))
+    const waiting = notStored()
+    const here = new Set([...stored.values()].map(entry => entry.resource))
+    const isTwin = (entry: Stored<T>) => !here.has(entry.resource) && waiting.some(row => alike(row, entry.data))
+    twins = snapshot.rows.filter(isTwin)
+    const next = new Map(snapshot.rows.filter(entry => !isTwin(entry)).map(entry => [entry.key, entry]))
     const gone = [...stored.values()].filter(entry => !next.has(entry.key))
     const changed = [...next.values()].filter(entry => JSON.stringify(stored.get(entry.key)) !== JSON.stringify(entry))
     const types = new Map(changed.map(entry => [entry.key, stored.has(entry.key) ? 'update' as const : 'insert' as const]))
@@ -1003,9 +1021,6 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       .map(entry => ({ type: 'update', row: rowOf(entry) }))
   }
 
-  /** Whether a read left out a row that looks like one made here that still waits. */
-  let twins = false
-
   /** The rows made here that wait for a new try. The server may have one already, when only its answer was lost. */
   const notStored = (): Row<T>[] =>
     [...statuses].flatMap(([key, status]) => status === 'waiting' && key.startsWith('urn:uuid:') && !stored.has(key) ? rows.get(key) ?? [] : [])
@@ -1079,12 +1094,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (entity === 'unreadable') return known === undefined ? undefined : asItWas(known)
       if (entity === 'gone') return undefined
       if (entity === 'unchanged') return { ...known!, modified: stamp, folder, ...elsewhere }
-      if (known === undefined && unsent.some(row => alike(row, entity.data))) {
-        twins = true
-        return undefined
-      }
       const entry: Stored<T> = { key: known?.key ?? entity.id, resource, id: entity.id, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data, rest: entity.rest }
-      if (known === undefined) arriving?.add(entry)
+      if (known === undefined && !unsent.some(row => alike(row, entity.data))) arriving?.add(entry)
       return entry
     }).catch((error: unknown) => {
       arriving?.end()
@@ -1197,7 +1208,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }).catch((error: unknown) => {
         // A write refused for good stops the ones after it, and TanStack DB undoes them on screen: they are as stored.
         if (error instanceof NonRetriableError) setStatus(mutations.slice(reached + 1).map(mutation => String(mutation.key)), 'synced')
-        if (!(error instanceof RetryableError)) tellOnceGone()
+        if (!(error instanceof RetryableError)) {
+          tellOnceGone()
+          showTwins()
+        }
         throw error
       })
       tellOnceGone()
@@ -1315,10 +1329,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     keep({ key, resource: entity.resource, id: entity.id, etag: entity.etag, modified: '', folder, data: entity.data, rest: entity.rest })
     toRekey.add(key)
     setStatus([key], 'synced')
-    if (twins) {
-      twins = false
-      setTimeout(() => void refresh().catch(() => undefined), 0)
-    }
+    showTwins()
     if (queued.size > 1 || (queued.get(key) ?? 0) > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(key, entity.resource)
   }
 
@@ -1679,7 +1690,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (next === 'gone') return []
       return [next ?? entry]
     })
-    adopt({ version: SNAPSHOT_VERSION, rows: rowsNow, folders: [...folderRows.values()].filter(folder => folder.container !== undefined) })
+    adopt({ version: SNAPSHOT_VERSION, rows: [...rowsNow, ...twins], folders: [...folderRows.values()].filter(folder => folder.container !== undefined) })
     saveSoon()
   }
 

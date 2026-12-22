@@ -1111,6 +1111,63 @@ describe('offline-first sync (fixture server)', () => {
       expect(names(synced)).toEqual(['Buy milk', 'Buy milk'])
       expect(stored()).toHaveLength(2)
     })
+
+    const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+
+    it('keeps a row in the other tab when this one leaves it out', async () => {
+      const here = sync({ broadcast: true, outbox: new MemoryStore() })
+      const other = sync({ broadcast: true, outbox: new MemoryStore() })
+      await Promise.all([here.ready, other.ready])
+      await wait(300)
+      busy()
+      const mine = here.insert(milk)
+      await until(() => here.status(mine.key) === 'waiting', 'waiting')
+      add('Buy milk')
+      await Promise.all([other.refresh(), here.refresh()])
+      expect(names(other)).toEqual(['Buy milk'])
+      await wait(700)
+      expect(names(here)).toEqual(['Buy milk'])
+      expect(names(other)).toEqual(['Buy milk'])
+    })
+
+    it('shows a like row of another app when the waiting one is refused for good', async () => {
+      const synced = sync()
+      await synced.ready
+      busy()
+      const mine = synced.insert(milk)
+      await until(() => synced.status(mine.key) === 'waiting', 'waiting')
+      add('Buy milk')
+      await synced.refresh()
+      fake.refuse = request => request.method === 'POST' && !request.url.includes('search') ? { status: 403, detail: 'No' } : undefined
+      synced.retryNow()
+      await until(() => synced.status(mine.key) === 'failed', 'failed')
+      await wait(500)
+      expect(names(synced)).toEqual(['Buy milk'])
+    })
+
+    it('lets a row be changed after the person changed both it and its stored copy', async () => {
+      const synced = sync()
+      await synced.ready
+      fake.loseAnswers = true
+      const mine = synced.insert(milk)
+      await until(() => synced.status(mine.key) === 'waiting', 'waiting')
+      fake.loseAnswers = false
+      busy()
+      synced.update(mine.key, { name: 'Buy oat milk' })
+      await synced.refresh()
+      const copy = rows(synced).find(row => row.data.name === 'Buy milk')!
+      synced.update(copy.key, { actionStatus: 'CompletedActionStatus' })
+      await wait(50)
+      fake.refuse = undefined
+      synced.retryNow()
+      await until(() => synced.pending() === 0, 'all stored')
+      await wait(500)
+      expect(names(synced)).toEqual(['Buy oat milk'])
+      expect(synced.currentKey(copy.key)).toBe(rows(synced)[0]!.key)
+      synced.update(rows(synced)[0]!.key, { name: 'Buy oat milk today' })
+      await synced.flush()
+      expect(names(synced)).toEqual(['Buy oat milk today'])
+    })
   })
 
   // THU-481: a to-do another app stored with a property this shape does not name keeps it when it is ticked, renamed
