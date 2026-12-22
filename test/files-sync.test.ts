@@ -1,5 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
+import { Parser } from 'n3'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
 import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import { createClient } from '../src/index.js'
@@ -628,6 +629,51 @@ describe('the files of a kind as a collection (fixture server)', () => {
     expect(() => openFileSync(client, nodeKind, settings())).toThrow(/nested node, which metadata does not carry/)
     const bare: FileKind<{ kind: string }> = { iri: DOCUMENT, name: 'Memory', mediaType: 'text/markdown', details: { kind: { iri: `${NOTES}memoryKind`, kind: 'enum', required: false } } }
     expect(() => openFileSync(client, bare, settings())).toThrow(/enumeration without its values/)
+  })
+
+  /** The subjects and objects of the statements in a file's metadata, as a Turtle reader reads them. */
+  const statementsOf = (resource: string) => new Parser({ baseIRI: `${resource}/meta` }).parse(metadataOf(resource))
+  const SNEAKY = 'x:a>.<https://victim.example/s><https://schema.org/about><https://victim.example/o>.<x:b><x:c><x:d'
+
+  it('writes back a choice the app left alone as it was read, also text that only looks like an address', async () => {
+    const memories = await fileCollection(client, memoryKind)
+    for (const text of [SNEAKY, 'work:project', 'constructor']) {
+      const made = await memories.create({ body: 'One.' })
+      fake.resources.get(`${made.resource}/meta`)!.body += `<${made.resource}> <${NOTES}memoryKind> ${JSON.stringify(text)} .\n`
+      const read = await memories.read(made.resource)
+      expect(read.data.kind).toBe(text)
+      await memories.update(read, { ...read.data, about: 'you' })
+      const statements = statementsOf(made.resource)
+      expect(statements.every(q => q.subject.value === made.resource)).toBe(true)
+      expect(statements.filter(q => q.predicate.value === `${NOTES}memoryKind`).map(q => [q.object.termType, q.object.value])).toEqual([['Literal', text]])
+      expect((await memories.read(made.resource)).data).toMatchObject({ kind: text, about: 'you' })
+    }
+  })
+
+  it('refuses a choice or an address the app sets that metadata cannot carry, before it writes anything', async () => {
+    const memories = await fileCollection(client, memoryKind)
+    const before = fake.resources.size
+    for (const kind of [SNEAKY, 'Preference ', 'two words', 'constructor', '']) {
+      await expect(memories.create({ body: 'One.', kind: kind as MemoryDetails['kind'] })).rejects.toThrow(/Memory detail kind must be an absolute address/)
+    }
+    expect(fake.resources.size).toBe(before)
+    const made = await memories.create({ body: 'One.', kind: 'Fact' })
+    await expect(memories.update(made, { ...made.data, body: 'Two.', kind: SNEAKY as MemoryDetails['kind'] })).rejects.toThrow(RangeError)
+    expect((await memories.read(made.resource)).data).toEqual({ body: 'One.', kind: 'Fact' })
+    // An address the binding does not know yet, such as a newer choice, is written as an address.
+    const newer = await memories.update(made, { ...made.data, kind: `${NOTES}Habit` as MemoryDetails['kind'] })
+    expect(statementsOf(made.resource).find(q => q.predicate.value === `${NOTES}memoryKind`)?.object).toMatchObject({ termType: 'NamedNode', value: `${NOTES}Habit` })
+    expect(newer.data.kind).toBe(`${NOTES}Habit`)
+    // The same for a detail that holds an address.
+    const documents = await fileCollection(client, documentKind)
+    const count = fake.resources.size
+    await expect(documents.create({ body: '# One', title: 'One', mentions: ['https://example.org/anna', SNEAKY] })).rejects.toThrow(/Document detail mentions must be an absolute address/)
+    await expect(documents.create({ body: '# One', title: 'One', mentions: ['anna'] })).rejects.toThrow(RangeError)
+    await expect(documents.create({ body: '# One', title: 'One', mentions: ['https://example.org/\u0001'] })).rejects.toThrow(RangeError)
+    expect(fake.resources.size).toBe(count)
+    const doc = await documents.create({ body: '# One', title: 'One', mentions: ['https://example.org/anna'] })
+    await expect(documents.update(doc, { ...doc.data, mentions: ['https://example.org/a b'] })).rejects.toThrow(RangeError)
+    expect(statementsOf(doc.resource).every(q => q.subject.value === doc.resource)).toBe(true)
   })
 
   it('keeps a kind with no details of its own', async () => {
