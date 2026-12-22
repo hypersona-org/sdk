@@ -4,7 +4,7 @@
  * names the kind and the metadata properties; `fileCollection` reads and writes both as one entity, so `openFileSync`
  * can keep them offline like any other shape.
  */
-import { atForm, compatibleWith, kindOf, sameVersion } from './shape-iri.js'
+import { atForm, choiceNamed, compatibleWith, kindOf, sameVersion } from './shape-iri.js'
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad, Quad_Object } from 'n3'
 import { adopting, homeContainer, inParallel, type Client, type Collection, type Entity, type HomeFolder, type ListOptions } from './client.js'
@@ -345,8 +345,7 @@ function decode(property: PropertyBinding, object: Quad_Object): unknown {
     case 'enum': {
       // The short name of the address. Anything else, such as an address the binding does not know (a newer value
       // of the enumeration) or a literal, reads as it is, and an update writes it back.
-      const values = property.values ?? {}
-      return Object.keys(values).find(name => Object.hasOwn(values, name) && values[name] === object.value) ?? object.value
+      return choiceNamed(property.values ?? {}, object.value) ?? object.value
     }
     case 'boolean':
       return object.value === 'true' || object.value === '1'

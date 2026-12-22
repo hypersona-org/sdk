@@ -160,6 +160,28 @@ describe('offline-first sync (fixture server)', () => {
     expect(synced.rows.get(synced.currentKey(row.key))?.resource).toBe(stored()[0]![0])
   })
 
+  // A package made with the skill, the web editor or Hypersona Build names its choices under the version's address.
+  it('keeps showing an item whose choice was saved with an earlier version of the kind, and saves it with the new one', async () => {
+    const GARDEN = 'https://shapehub.org/noor/garden'
+    const statuses = { ...todoShape.properties.actionStatus, values: { PotentialActionStatus: `${GARDEN}/1.1.0#Sun-sun`, CompletedActionStatus: `${GARDEN}/1.1.0#Sun-shade` } }
+    const first = sync()
+    await first.ready
+    first.insert(milk)
+    await first.flush()
+    const [resource, saved] = stored()[0]!
+    fake.update(resource, JSON.stringify({ ...JSON.parse(saved.body), actionStatus: `${GARDEN}/1.0.0#Sun-shade` }))
+
+    const next = openSync(client, { ...todoShape, properties: { ...todoShape.properties, actionStatus: statuses } } as typeof todoShape, { container: 'Todos', store: new MemoryStore(), outbox: new MemoryStore(), leaderElection: leader, onlineDetector: new Online(), refreshEvery: 0, broadcast: false })
+    open.push(next)
+    await next.ready
+    await next.refresh()
+    expect(rows(next).map(row => row.data)).toEqual([{ ...milk, actionStatus: 'CompletedActionStatus' }])
+
+    next.update(rows(next)[0]!.key, { name: 'Buy oat milk' })
+    await next.flush()
+    expect(JSON.parse(fake.resources.get(resource)!.body)).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
+  })
+
   it('keeps its device copy in memory when the page has no IndexedDB or localStorage', async () => {
     const synced = sync({ store: undefined })
     await synced.ready

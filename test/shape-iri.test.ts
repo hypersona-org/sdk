@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { atForm, atHubFile, atShapeHub, compatibleWith, kindOf, registered, samePackage, sameVersion, servedBy, shapeHubOf, slashForm, splitVersion } from '../src/shape-iri.js'
+import { atForm, atHubFile, atShapeHub, choiceNamed, compatibleWith, kindOf, registered, samePackage, sameVersion, servedBy, shapeHubOf, slashForm, splitVersion } from '../src/shape-iri.js'
 
 const HUB = 'https://hypersona.org/shapehub'
 
@@ -146,5 +146,33 @@ describe('the two addresses of a package (THU-860)', () => {
     expect(compatibleWith('https://shapehub.org/hypersona/todo@1.5.0#Todo', `${HUB}/todo@1.2.0#Todo`)).toBe(true)
     expect(compatibleWith('https://shapehub.org/hypersona/todo@2.0.0#Todo', `${HUB}/todo@1.2.0#Todo`)).toBe(false)
     expect(compatibleWith('https://shapehub.org/sam/todo@1.5.0#Todo', `${HUB}/todo@1.5.0#Todo`)).toBe(false)
+  })
+})
+
+describe('a choice whose address moved with the version of its package', () => {
+  const GARDEN = 'https://shapehub.org/noor/garden'
+  const values = { shade: `${GARDEN}/1.1.0#Sun-shade`, sun: `${GARDEN}/1.1.0#Sun-sun` }
+
+  it('is the same choice in another version of the same major, in either spelling and at either address', () => {
+    expect(choiceNamed(values, `${GARDEN}/1.1.0#Sun-shade`)).toBe('shade')
+    expect(choiceNamed(values, `${GARDEN}/1.0.0#Sun-shade`)).toBe('shade')
+    expect(choiceNamed(values, `${GARDEN}@1.2.0#Sun-shade`)).toBe('shade')
+    expect(choiceNamed(values, 'https://app.hypersona.org/shapes/noor/garden/1.0.0#Sun-shade')).toBe('shade')
+  })
+
+  it('is the same choice under the package without a version, whichever side holds that', () => {
+    expect(choiceNamed(values, `${GARDEN}#Sun-shade`)).toBe('shade')
+    expect(choiceNamed({ shade: `${GARDEN}#Sun-shade` }, `${GARDEN}/1.0.0#Sun-shade`)).toBe('shade')
+  })
+
+  it('is not the choice of another major, package, name or range, nor a plain address that only looks alike', () => {
+    for (const other of [`${GARDEN}/2.0.0#Sun-shade`, 'https://shapehub.org/sam/garden/1.0.0#Sun-shade', `${GARDEN}/1.0.0#Sun-rain`, `${GARDEN}@1#Sun-shade`, `${GARDEN}/1.0.0`, `${GARDEN}/1.0.0#`, 'shade', '']) {
+      expect(choiceNamed(values, other), other).toBeUndefined()
+    }
+    expect(choiceNamed({ Done: 'https://example.org/one#Done' }, 'https://example.org/two#Done')).toBeUndefined()
+  })
+
+  it('takes the exact address first', () => {
+    expect(choiceNamed({ old: `${GARDEN}/1.0.0#Sun-shade`, now: `${GARDEN}/1.1.0#Sun-shade` }, `${GARDEN}/1.1.0#Sun-shade`)).toBe('now')
   })
 })
