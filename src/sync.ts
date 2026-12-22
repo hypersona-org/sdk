@@ -1,7 +1,7 @@
 /**
  * Offline-first sync for one shape: the app reads and writes a copy kept on the device, and the SDK stores the writes
- * in the background. Built on TanStack DB (the collections the app reads) and its offline transactions (the outbox,
- * the leading tab and retries). The SDK adds what is Hypersona's: LWS requests with `If-Match`, safe retries with
+ * in the background. Built on TanStack DB (the collections the app reads) and its offline transactions (the outbox
+ * and retries). The SDK adds what is Hypersona's: LWS requests with `If-Match`, safe retries with
  * `Idempotency-Key`, a merge per property on a conflict, and the device copy.
  *
  * The device copy is the person's own data in their browser. It is kept per server, persona and shape, and
@@ -21,11 +21,14 @@ import type { FileData, FileKind } from './files.js'
 import { fileCollection } from './files.js'
 import { kindOf, slashForm } from './shape-iri.js'
 import { StoredRows } from './stored-rows.js'
+import { TabOutbox, leaderName, scoped, sequentially } from './tab-outbox.js'
 
 export type { FileData, FileKind } from './files.js'
 
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 const MUTATION = 'hypersona'
+/** Tells the other tabs that one of them disconnected; any other message says that the device copy changed. */
+const DISCONNECTED = 'disconnected'
 const SNAPSHOT_VERSION = 1
 /** How many other tabs a copy names, the latest: closed ones need no place. */
 const TABS_NAMED = 50
@@ -217,7 +220,7 @@ export interface Synced<T> {
   dismiss(key: string): void
   /** Called whenever a status, conflict or failure changes. Returns a function that stops it. */
   onStatus(listener: () => void): () => void
-  /** Writes not yet stored, each counted once: the one being sent counts too. */
+  /** Writes of this tab not yet stored, each counted once: the one being sent counts too. */
   pending(): number
   /** Reads what changed on the server now. */
   refresh(): Promise<void>
@@ -225,7 +228,10 @@ export interface Synced<T> {
   retryNow(): void
   /** Waits until every write so far is stored, failed or in conflict. */
   flush(): Promise<void>
-  /** Removes the device copy, the outbox and the remembered addresses of this persona, and stops. */
+  /**
+   * Removes the device copy, the outbox and the remembered addresses of this persona, and stops. Other open tabs go on
+   * with what they show and still have to send, but keep none of it on the device until they are loaded again.
+   */
   disconnect(): Promise<void>
   /** Stops timers and listeners. The device copy stays. */
   close(): void
@@ -361,6 +367,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    */
   const aliases = new Map<string, string>()
   const current = (key: string): string => aliases.get(key) ?? key
+  /** The addresses that changes in the outbox carry for the first keys they name, when another tab made the row. */
+  const firstKeys = new Map<string, string>()
+  const addressOf = (key: string): string | undefined => firstKeys.get(key) ?? tabOutbox?.addressOf(key)
   /** Rows and folders the server stored since they were made here, keyed anew once no write of theirs is left. */
   const toRekey = new Set<string>()
 
@@ -459,15 +468,24 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   // every tab: each stream keeps a connection open, and a browser opens six to one host, so a stream per sync left the
   // page's other requests waiting for good. The others check every `refreshEvery`, as before, until the stream is
   // theirs. The lock is taken below, once the live updates are wired.
-  const ownStream = options.leaderElection === undefined && webLocks() !== undefined
+  const locks = options.leaderElection === undefined ? webLocks() : undefined
+  const ownStream = locks !== undefined
+  const adapter = options.outbox ?? defaultOutbox()
+  // With Web Locks every tab keeps an outbox of its own. Without them one tab leads and has the outbox, and a change
+  // another tab cannot send is reported as failed.
+  const tabOutbox = locks === undefined || adapter === undefined ? undefined : new TabOutbox(adapter, id, locks, () => loadSnapshot())
   const executor: OfflineExecutor = startOfflineExecutor({
     collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
-    mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => persist(transaction.mutations as PendingMutation[], idempotencyKey) },
+    mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => {
+      const { addresses } = transaction.metadata as { addresses?: [string, string][] }
+      addresses?.forEach(([key, address]) => firstKeys.set(key, address))
+      return persist(transaction.mutations as PendingMutation[], idempotencyKey)
+    } },
     // The outbox is scoped to this sync, so disconnecting one persona or shape leaves the others' writes alone.
-    ...withOutbox(options.outbox ?? defaultOutbox(), id),
+    ...withOutbox(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id))),
     // One leader per sync, not one per page: TanStack's default lock name is shared by every executor of the origin, so
     // a second sync in the same page never led, and its writes ran beside each other with no outbox (THU-547).
-    ...withLeader(options.leaderElection ?? defaultLeader(id)),
+    ...withLeader(tabOutbox ?? options.leaderElection ?? defaultLeader(id)),
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
     onLeadershipChange: (leader) => {
@@ -516,7 +534,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const out = { ...data }
     for (const name of references) {
       const value = out[name]
-      if (typeof value === 'string' && stored.has(current(value))) out[name] = stored.get(current(value))!.resource
+      if (typeof value === 'string') out[name] = stored.get(current(value))?.resource ?? addressOf(current(value)) ?? value
     }
     return out
   }
@@ -649,9 +667,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
+  /** Another tab disconnected: this one keeps no copy on the device any more. */
+  let left = false
+
   const save = async () => {
     saving = undefined
-    if (closed) return
+    if (closed || left) return
     const snapshot: Snapshot<T> = {
       version: SNAPSHOT_VERSION,
       ...copied(),
@@ -759,6 +780,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     try {
       const snapshot = JSON.parse(text) as Snapshot<T>
       if (snapshot.version !== SNAPSHOT_VERSION || !Array.isArray(snapshot.rows) || !Array.isArray(snapshot.folders)) return false
+      // The new keys hold also when the copy itself is not taken: a change taken over may name a row by its first key.
+      if (Array.isArray(snapshot.aliases)) for (const [from, to] of snapshot.aliases) if (!stored.has(from)) aliases.set(from, to)
       const taken = withOwnWrites(snapshot)
       if (taken !== undefined) adopt(taken)
       return true
@@ -768,7 +791,19 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
-  channel?.addEventListener('message', () => {
+  /** Another tab disconnected and removed what this sync kept on the device: this one keeps nothing there again. */
+  const letGo = async () => {
+    left = true
+    await tabOutbox?.letGo().catch(() => undefined)
+    // A copy that was being saved when the other tab removed it.
+    await store.delete(id).catch(() => undefined)
+  }
+
+  channel?.addEventListener('message', (event: MessageEvent<unknown>) => {
+    if (event.data === DISCONNECTED) {
+      void letGo()
+      return
+    }
     // Another tab wrote or read: take its copy instead of asking the server again.
     if (running === 0) void loadSnapshot()
   })
@@ -953,9 +988,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let lastWrite: Promise<void> = Promise.resolve()
 
   /**
-   * Stores one transaction, after every transaction before it. The outbox runs one at a time, but a tab that does not
-   * lead (or a sync whose outbox could not start) gets plain transactions, which run at once: an update could then be
-   * sent before the insert it changes was stored, find the row unknown and be dropped.
+   * Stores one transaction, after every transaction before it. The outbox runs one at a time, but a sync without
+   * one (no Web Locks and another tab leads, or no storage) gets plain transactions, which run at once: an update could
+   * then be sent before the insert it changes was stored, find the row unknown and be dropped.
    */
   const persist = (mutations: PendingMutation[], idempotencyKey: string): Promise<void> => {
     const turn = lastWrite.then(() => persistNow(mutations, idempotencyKey))
@@ -1006,22 +1041,24 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     toRekey.add(folder.key)
     setStatus([folder.key], 'synced')
     saveSoon()
+    if (queued.size > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(folder.key, made.container)
   }
 
   const containerOf = (home: Collection<T>, folder: string | undefined): string => {
     if (folder === undefined) return home.container
-    const known = folderRows.get(current(folder))
+    const key = current(folder)
+    const known = folderRows.get(key)
     if (known?.container !== undefined) return known.container
-    if (folder.startsWith('urn:uuid:')) {
+    if (key.startsWith('urn:uuid:')) {
       // The folder's own write runs first; if it failed, this one cannot go anywhere.
       throw new ClientViolationError([{ path: 'folder', message: 'is a folder that was not stored' }])
     }
-    return folder
+    return key
   }
 
   const persistRow = async (mutation: PendingMutation<Row<T>>, idempotencyKey: string) => {
     // A write the outbox kept from before the row was keyed anew names its old key.
-    const key = current(mutation.key as string)
+    let key = current(mutation.key as string)
     const again = (type: FailedWrite['kind']) => () => {
       if (type === 'insert') insertAgain(mutation.modified)
       else if (type === 'update') updateAgain(key, changesOf(mutation))
@@ -1031,8 +1068,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const wanted = kind === 'delete' ? undefined : mutation.modified
     const home = await collection().catch(error => classify(error, [key], kind, again(kind), wanted))
     try {
-      if (mutation.type === 'insert') return await insertStored(home, key, mutation.modified, idempotencyKey)
-      if (mutation.type === 'delete') return await removeStored(home, key)
+      if (mutation.type === 'insert') {
+        const { folder } = mutation.modified
+        if (folder !== undefined && !folderRows.has(current(folder))) {
+          const container = addressOf(current(folder))
+          if (container !== undefined) aliases.set(folder, container)
+        }
+        return await insertStored(home, key, mutation.modified, idempotencyKey)
+      }
+      key = await keyHere(home, key, mutation.original as Row<T>)
+      if (mutation.type === 'delete') return await removeStored(home, key, (mutation.original as Row<T>).data)
       if (rebase.delete(key) && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
         return await updateStored(home, key, changedFrom(now, (mutation.modified.data ?? {})), now)
@@ -1045,6 +1090,31 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
+  /**
+   * The key this tab has the changed row under. A row it does not have is read first: another tab may have stored it and
+   * closed before this one heard of it, and a change of an unknown row would be dropped (THU-1217).
+   */
+  const keyHere = async (home: Collection<T>, key: string, row: Row<T>): Promise<string> => {
+    if (stored.has(key)) return key
+    // A change made before the row had its new key knows only its first one; the outbox has the address it got.
+    const resource = row.resource ?? addressOf(key)
+    if (resource === undefined) return key
+    let here = [...stored.values()].find(entry => entry.resource === resource)?.key
+    if (here === undefined) {
+      try {
+        const now = await home.read(resource)
+        here = now.id
+        keep({ key: here, resource, id: now.id, etag: now.etag, modified: '', ...(row.folder === undefined ? {} : { folder: current(row.folder) }), data: now.data, rest: now.rest })
+      }
+      catch (error) {
+        if (error instanceof LwsError && error.status === 404) return key
+        throw error
+      }
+    }
+    if (here !== key) aliases.set(key, here)
+    return here
+  }
+
   /** Stores a new row, and keys it anew by its resource once nothing else of it is queued. */
   const insertStored = async (home: Collection<T>, key: string, row: Row<T>, idempotencyKey: string) => {
     const entity = await home.in(containerOf(home, row.folder)).create(toAddresses(row.data as Record<string, unknown>) as T,
@@ -1053,6 +1123,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     keep({ key, resource: entity.resource, id: entity.id, etag: entity.etag, modified: '', folder, data: entity.data, rest: entity.rest })
     toRekey.add(key)
     setStatus([key], 'synced')
+    if (queued.size > 1 || (queued.get(key) ?? 0) > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(key, entity.resource)
   }
 
   /** The properties that differ from `before` to `after`. `undefined` removes one. */
@@ -1133,10 +1204,23 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         throw error
       }
     }
-    return attempt(base, 4)
+    // Another tab may have made the change on a newer row than this one has: that is no change by someone else.
+    const held = toKeys(base.data) as Record<string, unknown>
+    const differs = Object.entries(mine).some(([name, value]) => !same(original[name], held[name]) && !same(value, held[name]))
+    if (!differs) return attempt(base, 4)
+    const now = await home.readIfChanged(base.resource, base.etag).catch((error: unknown) => {
+      // Gone: the write below says so.
+      if (error instanceof LwsError && error.status === 404) return 'unchanged' as const
+      throw error
+    })
+    if (now === 'unchanged') return attempt(base, 4)
+    const next = { ...base, id: now.id, etag: now.etag, modified: '', data: now.data, rest: now.rest }
+    keep(next)
+    return attempt(next, 4)
   }
 
-  const removeStored = async (home: Collection<T>, key: string) => {
+  /** Removes the row, `seen` being what the person saw when removing it. */
+  const removeStored = async (home: Collection<T>, key: string, seen: T | undefined, tries = 3): Promise<void> => {
     const latest = stored.get(key)
     if (latest === undefined) {
       setStatus([key], 'synced')
@@ -1157,6 +1241,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         // Changed elsewhere after this device saw it: the stored version stays and the person decides.
         const now = await home.read(latest.resource)
         keep({ ...latest, id: now.id, etag: now.etag, modified: '', data: now.data, rest: now.rest })
+        // What the person removed, only newer than what this tab had: another tab made the change and the removal.
+        if (tries > 0 && same(toKeys(now.data), seen)) return removeStored(home, key, seen, tries - 1)
         conflicts.set(key, { key, kind: 'delete', mine: {} })
         setStatus([key], 'conflict')
         return
@@ -1181,20 +1267,38 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     raw: { text: '', mediaType: '' },
   })
 
+  /**
+   * The addresses of the stored rows and folders these changes name by the key they had before. Another tab may send
+   * the changes, after this one closed, and does not know those keys.
+   */
+  const addressesIn = (mutations: PendingMutation[]): [string, string][] => {
+    const values = mutations.flatMap((mutation) => {
+      const { folder, data } = mutation.modified as { folder?: string, data?: Record<string, unknown> }
+      return [mutation.key as string, folder, ...[...references].map(name => data?.[name])]
+    })
+    return [...new Set(values)].flatMap((key) => {
+      if (typeof key !== 'string' || !key.startsWith('urn:uuid:')) return []
+      const address = stored.get(current(key))?.resource ?? folderRows.get(current(key))?.container ?? addressOf(key)
+      return address === undefined ? [] : [[key, address]]
+    })
+  }
+
   /** The keys of a `batch` under way: its writes join its one transaction. */
   let batched: string[] | undefined
 
-  const transact = (keys: string[], change: () => void, retries = 1) => {
+  const transact = (keys: string[], change: (keys: string[]) => void, retries = 1) => {
     if (closed) throw new Error('This sync is closed')
     if (batched !== undefined) {
       batched.push(...keys)
-      change()
+      change(batched)
       return
     }
     // A batch fills `keys` while it runs; a put-back starts it from an empty list again.
     const given = keys.length
-    const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false })
-    transaction.mutate(change)
+    const addresses: [string, string][] = []
+    const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false, metadata: { addresses } })
+    const { mutations } = transaction.mutate(() => change(keys))
+    addresses.push(...addressesIn(mutations))
     const mine = new Map(keys.map(key => [key, (made.get(key) ?? 0) + 1]))
     mine.forEach((count, key) => made.set(key, count))
     countQueued(keys, 1)
@@ -1202,8 +1306,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     keys.forEach(key => failures.delete(key))
     void transaction.commit().then(() => {
       countQueued(keys, -1)
-      // An earlier write of the row ended while this one waited: it left the row 'saving'.
-      setStatus(keys.filter(key => !queued.has(key) && statuses.get(key) === 'saving'), 'synced')
+      // An earlier write of the row ended while this one waited: it left the row 'saving'. Or the row got its new key in
+      // between, and an earlier attempt left 'waiting' there.
+      const now = [...new Set(keys.flatMap(key => [key, current(key)]))]
+      setStatus(now.filter(key => !queued.has(key) && ['saving', 'waiting'].includes(statuses.get(key) ?? '')), 'synced')
       keys.forEach(rekeySoon)
     }, (error: unknown) => {
       countQueued(keys, -1)
@@ -1212,7 +1318,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // and TanStack DB took the change off the screen: put it back once, and otherwise say it was not saved.
       // Not a row written to since: its later change decides how the row ends, and putting this one back would store
       // the older value after the newer.
-      const stuck = keys.filter(key => statuses.get(key) === 'saving' && made.get(key) === mine.get(key))
+      // Without an outbox (a tab that does not lead, or no storage) a write that could not be sent now is not kept
+      // either: the row must not go on saying it waits, or that it is saved (THU-1217).
+      const unkept = error instanceof RetryableError
+      const lost = (status: SyncStatus | undefined) => status === 'saving' || (unkept && status === 'waiting')
+      const stuck = keys.filter(key => lost(statuses.get(key)) && made.get(key) === mine.get(key))
       if (closed) return
       // The later change was made on top of this one, which will never be stored: it is stored on top of the row as it is.
       keys.filter(key => made.get(key) !== mine.get(key) && queued.has(key)).forEach(key => rebase.add(key))
@@ -1223,11 +1333,19 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         record(stuck, { kind: 'update', detail: `${errorText(error)}. Make the change again.` }, () => undefined)
         return
       }
+      const again = (left?: number) => {
+        // A batch runs anew and makes its new rows under new keys: the earlier keys name nothing any more.
+        if (given === 0) {
+          stuck.forEach(key => failures.delete(key))
+          setStatus(stuck, undefined)
+        }
+        transact(given === 0 ? [] : [...stuck], change, left)
+      }
       if (retries > 0) {
         setTimeout(() => {
           if (closed) return
           try {
-            transact(given === 0 ? [] : [...stuck], change, retries - 1)
+            again(retries - 1)
           }
           catch {
             record(stuck, { kind: 'update', detail: errorText(error) }, () => undefined)
@@ -1235,7 +1353,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         }, 250)
         return
       }
-      record(stuck, { kind: 'update', detail: errorText(error) }, () => transact(given === 0 ? [] : [...stuck], change))
+      record(stuck, { kind: 'update', detail: errorText(error) }, () => again())
     })
   }
 
@@ -1244,8 +1362,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       change()
       return
     }
-    const keys: string[] = []
-    transact(keys, () => {
+    transact([], (keys) => {
       batched = keys
       try {
         change()
@@ -1494,7 +1611,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   if (live) liveTimer = setTimeout(() => void listen(0), 0)
   const streams = ownStream ? streamLock(leader => leadershipChanged(leader)) : undefined
   const onVisible = () => {
-    if (visible()) void refresh().catch(() => undefined)
+    if (!visible()) return
+    void tabOutbox?.look()
+    void refresh().catch(() => undefined)
   }
   if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible)
   if (typeof window !== 'undefined') window.addEventListener('online', onVisible)
@@ -1587,6 +1706,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     pending: () => executor.getPendingCount(),
     refresh,
     retryNow() {
+      void tabOutbox?.look()
       executor.getOnlineDetector().notifyOnline()
     },
     async flush() {
@@ -1606,6 +1726,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       await home?.then(found => found.forget()).catch(() => undefined)
       // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
       await executor.clearOutbox().catch(() => undefined)
+      await tabOutbox?.clear().catch(() => undefined)
+      channel?.postMessage(DISCONNECTED)
       close()
       const kept = await keptSubscription()
       if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
@@ -1661,41 +1783,21 @@ function streamLock(changed: (leader: boolean) => void): { release: () => void }
 
 /** Elects a leading tab for this sync alone, under a lock or channel named after it. */
 function defaultLeader(scope: string): LeaderElection | undefined {
-  const name = `hypersona-leader ${scope}`
+  const name = leaderName(scope)
   if (webLocks() !== undefined && WebLocksLeader.isSupported()) return new WebLocksLeader(name)
   if (BroadcastChannelLeader.isSupported()) return new BroadcastChannelLeader(name)
   return undefined
 }
 
-/** The outbox to use, or none (TanStack's own pick), with its keys kept apart under this sync's id. */
-function withOutbox(adapter: StorageAdapter | undefined, scope: string): { storage?: StorageAdapter } {
-  return adapter === undefined ? {} : { storage: scoped(adapter, scope) }
+/** The outbox to use, or none (TanStack's own pick). */
+function withOutbox(storage: StorageAdapter | undefined): { storage?: StorageAdapter } {
+  return storage === undefined ? {} : { storage }
 }
 
 function defaultOutbox(): StorageAdapter | undefined {
   if (typeof indexedDB !== 'undefined') return new IndexedDBAdapter('hypersona-outbox', 'transactions')
   if (typeof localStorage !== 'undefined') return new LocalStorageAdapter('hypersona-outbox:')
   return undefined
-}
-
-/** A view of `adapter` that only sees, and only clears, the keys under `scope`. */
-function scoped(adapter: StorageAdapter, scope: string): StorageAdapter {
-  const prefix = `${scope}|`
-  const keys = async () => (await adapter.keys()).filter(key => key.startsWith(prefix)).map(key => key.slice(prefix.length))
-  return {
-    get: key => adapter.get(prefix + key),
-    set: (key, value) => adapter.set(prefix + key, value),
-    delete: key => adapter.delete(prefix + key),
-    keys,
-    clear: async () => {
-      await sequentially(await keys(), key => adapter.delete(prefix + key))
-    },
-  }
-}
-
-/** Runs `step` for each item in turn, each after the one before has finished. */
-function sequentially<I>(items: I[], step: (item: I, index: number) => Promise<void>): Promise<void> {
-  return items.reduce<Promise<void>>((before, item, index) => before.then(() => step(item, index)), Promise.resolve())
 }
 
 function errorText(error: unknown): string {
