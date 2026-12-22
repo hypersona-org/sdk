@@ -30,6 +30,11 @@ const SNAPSHOT_VERSION = 1
 /** Waits before opening a stream again: the first, and the longest after failures in a row. */
 const LIVE_RETRY = 1_000
 const LIVE_RETRY_MAX = 60_000
+/** On a first load, how long after its start the first rows show, and at most how long between later groups of them. */
+const SHOW_FIRST = 200
+const SHOW_NEXT = 2_000
+/** On a first load, how often the rows so far are saved, so that a page closed halfway goes on from there. */
+const SAVE_PARTIAL = 5_000
 /** A subscription this close to its end is made anew rather than opened. */
 const LIVE_RENEW = 5 * 60_000
 /** The scope of the election of the one sync in a page that holds the event stream. */
@@ -170,11 +175,14 @@ export interface SyncOptions<T> {
 }
 
 export interface Synced<T> {
-  /** The rows, for `useLiveQuery` and other TanStack DB queries. */
+  /**
+   * The rows, for `useLiveQuery` and other TanStack DB queries. On a device with no copy yet they come in as they are
+   * read, the last changed first, before `ready` resolves.
+   */
   readonly rows: DbCollection<Row<T>, string>
   /** The folders, when `folders` is set. */
   readonly folders: DbCollection<Folder, string>
-  /** Resolves when something can be shown: the device copy, or else the first read. */
+  /** Resolves when all rows are there: those of the device copy, or else of the first read. */
   readonly ready: Promise<void>
   /** True once the first read from the server finished in this tab. */
   readonly fresh: boolean
@@ -252,6 +260,8 @@ interface Snapshot<T> {
   folders: Folder[]
   /** The `urn:uuid:` keys of rows and folders made on this device, and the keys they have now. */
   aliases?: [string, string][]
+  /** Saved before a first read was done: rows are missing. It saves reading these again, and is not a copy to go by. */
+  partial?: true
 }
 
 type Handles = {
@@ -381,6 +391,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     markKnown = resolve
   })
   let fresh = false
+  /** Whether `stored` holds the whole kind, as last read here or by an earlier page. */
+  let haveAll = false
   let reading: Promise<void> | undefined
 
   const notify = () => listeners.forEach(listener => {
@@ -618,6 +630,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       rows: [...stored.values()],
       folders: [...folderRows.values()].filter(folder => folder.container !== undefined),
       aliases: [...aliases],
+      ...(haveAll ? {} : { partial: true as const }),
     }
     try {
       await store.set(id, JSON.stringify(snapshot))
@@ -654,7 +667,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ])
   }
 
-  const loadSnapshot = async (): Promise<boolean> => {
+  /** Shows the device copy and answers whether it is a whole one. A partial one is taken only when `orPartial`. */
+  const loadSnapshot = async (orPartial = false): Promise<boolean> => {
     let text: string | null
     try {
       text = await store.get(id)
@@ -666,8 +680,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     try {
       const snapshot = JSON.parse(text) as Snapshot<T>
       if (snapshot.version !== SNAPSHOT_VERSION || !Array.isArray(snapshot.rows) || !Array.isArray(snapshot.folders)) return false
+      if (snapshot.partial && !orPartial) return false
       adopt(snapshot)
-      return true
+      haveAll ||= !snapshot.partial
+      return !snapshot.partial
     }
     catch {
       return false
@@ -722,6 +738,74 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return { containers: all.flatMap(one => one.containers), members: all.flatMap(one => one.members) }
   }
 
+  /**
+   * Shows the rows of a first load while the rest is still read: a kind of thousands of documents takes a minute, one
+   * request each (THU-1209). The first after a moment, then in ever larger groups, since an app draws again for each.
+   * It only adds rows, and waits while a write runs: a row that write makes is not shown twice.
+   */
+  const arrivals = (titled: TitledContainer[]) => {
+    let held: Stored<T>[] = []
+    let wait = SHOW_FIRST
+    let shown = Date.now()
+    let savedAt = shown
+    let ended = false
+    let timer: ReturnType<typeof setTimeout> | undefined
+    const showSoon = () => {
+      timer ??= setTimeout(() => {
+        timer = undefined
+        show()
+        if (held.length > 0 && !ended) showSoon()
+      }, Math.max(shown + wait - Date.now(), 50))
+    }
+    const show = () => {
+      if (closed || disconnecting) held = []
+      if (running > 0 || held.length === 0) return
+      const known = new Set([...folderRows.values()].map(folder => folder.container))
+      const newFolders = titled.filter(folder => !known.has(folder.container))
+        .map((folder): Folder => ({ key: folder.container, container: folder.container, title: folder.title! }))
+      newFolders.forEach(folder => folderRows.set(folder.key, folder))
+      applyFolders(newFolders.map(folder => ({ type: 'insert', folder })))
+      const added: Stored<T>[] = []
+      for (const entry of held) {
+        if (stored.keyAt(entry.resource) !== undefined) continue
+        // Two resources with one @id keep apart by their address. The read's own entry gets the key too.
+        if (stored.has(entry.key)) entry.key = entry.resource
+        stored.set(entry.key, entry)
+        added.push(entry)
+      }
+      held = []
+      applyRows([...added.map(entry => ({ type: 'insert' as const, row: rowOf(entry) })), ...pointingAt(added)])
+      shown = Date.now()
+      wait = Math.min(wait * 2, SHOW_NEXT)
+      if (shown - savedAt < SAVE_PARTIAL) return
+      savedAt = shown
+      saveSoon()
+    }
+    return {
+      add: (entry: Stored<T>) => {
+        if (ended) return
+        held.push(entry)
+        showSoon()
+      },
+      /** The read is over, done or failed: shows what is left, and nothing after, since a later read knows better. */
+      end: () => {
+        ended = true
+        clearTimeout(timer)
+        show()
+      },
+    }
+  }
+
+  /** Rows shown before `added` whose references name one of them, to show its key where they had its address. */
+  const pointingAt = (added: Stored<T>[]): { type: 'update', row: Row<T> }[] => {
+    const rekeyed = new Set(added.filter(entry => entry.key !== entry.resource).map(entry => entry.resource))
+    if (references.size === 0 || rekeyed.size === 0) return []
+    const own = new Set(added)
+    return [...stored.values()]
+      .filter(entry => !own.has(entry) && [...references].some(name => rekeyed.has((entry.data as Record<string, unknown>)[name] as string)))
+      .map(entry => ({ type: 'update', row: rowOf(entry) }))
+  }
+
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
     const home = await collection()
@@ -771,7 +855,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         throw error
       }
     }
-    const fetched = await inParallel([...modified], async ([resource, stamp]): Promise<Stored<T> | undefined> => {
+    const arriving = haveAll ? undefined : arrivals(titled)
+    // On a first load the newest come first: they are shown as they arrive, and are what a person looks for.
+    const order = arriving === undefined ? [...modified] : [...modified].sort(([, a], [, b]) => (Date.parse(b) || 0) - (Date.parse(a) || 0))
+    const fetched = await inParallel(order, async ([resource, stamp]): Promise<Stored<T> | undefined> => {
       const known = byResource.get(resource)
       const folder = folderKey(place.get(resource))
       const elsewhere = !options.anywhere && !place.has(resource) ? { elsewhere: true as const } : { elsewhere: undefined }
@@ -782,13 +869,22 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (entity === 'unreadable') return known === undefined ? undefined : asItWas(known)
       if (entity === 'gone') return undefined
       if (entity === 'unchanged') return { ...known!, modified: stamp, folder, ...elsewhere }
-      return { key: known?.key ?? entity.id, resource, id: entity.id, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data, rest: entity.rest }
+      const entry: Stored<T> = { key: known?.key ?? entity.id, resource, id: entity.id, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data, rest: entity.rest }
+      if (known === undefined) arriving?.add(entry)
+      return entry
+    }).catch((error: unknown) => {
+      arriving?.end()
+      throw error
     })
     if (writes !== writesDone || running > 0) {
-      // A write landed while this read ran, so the read may predate it. The next read shows what is stored.
+      // A write landed while this read ran, so the read may predate it. The next read shows what is stored. Rows of a
+      // first load that no write can have touched yet stay, so the next read does not start over.
+      arriving?.end()
       setTimeout(() => void refresh().catch(() => undefined), 0)
       return
     }
+    // What is left goes in the same way, so that every row keeps the key it was first shown with.
+    arriving?.end()
     // Two resources with one @id keep apart by their address.
     const seen = new Set<string>()
     const next: Stored<T>[] = []
@@ -803,6 +899,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return { key: known?.key ?? folder.container, container: folder.container, title: folder.title! }
     })
     adopt({ version: SNAPSHOT_VERSION, rows: next, folders: nextFolders })
+    haveAll = true
     fresh = true
     saveSoon()
   }
@@ -1403,7 +1500,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const ready = (async () => {
     await executor.waitForInit().catch(() => undefined)
-    const fromDevice = await loadSnapshot()
+    const fromDevice = await loadSnapshot(true)
     markRowsReady()
     markFoldersReady()
     // Without a device copy there is nothing to wait for: the rows come from the server, as before.

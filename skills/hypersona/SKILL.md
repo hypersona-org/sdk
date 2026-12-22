@@ -250,12 +250,13 @@ Typegen refuses shape features it cannot map (an array of arrays, a `oneOf` that
 import { openSync } from '@hypersona-org/sdk/sync'
 
 const todos = openSync(client, todoShape, { container: 'To-dos' })
-await todos.ready                                // the device copy, or else the first read
+await todos.ready                                // all rows: the device copy, or else the first read
 const row = todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 todos.update(row.key, { starred: true })         // shown at once, stored in the background
 ```
 
 - `todos.rows` is a TanStack DB collection: render it with `useLiveQuery` or any other query. A row's `key` is its resource, the same on every device. A row added here is keyed by a `urn:uuid:` until it is stored; that key keeps working in every method, and `currentKey(key)` gives the new one: look rows up with `rows.get(todos.currentKey(key))`.
+- On a device with no copy yet, rows come in as they are read, the last changed first, before `ready` resolves. Draw `todos.rows` from the start, so a person with thousands of rows sees the first ones within moments; wait for `ready` only for what needs them all, such as an "it is empty" text or adding first rows.
 - Writes wait in an outbox while the device is offline and are retried; a create never stores twice. Show `status(key)` (`synced`, `saving`, `waiting`, `failed`, `conflict`) where it helps the person.
 - When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail` and `code` (such as `quota_exceeded` when the storage is full): show it, then `retry(key)` or `dismiss(key)`.
 - Changes made elsewhere arrive on their own. When the token is no longer accepted, `onAuthRequired` is called and the writes wait: connect again, then call `retryNow()`.

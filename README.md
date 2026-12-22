@@ -66,7 +66,7 @@ For a complete app, [Build a to-do app with no backend](https://developer.hypers
 
 ## Keep a copy on the device
 
-Most apps want their data to show at once and to work offline. `openSync` keeps one kind on the device: changes show immediately, are stored in the background, wait while the device is offline, and changes other apps and agents make arrive as they happen. It is built on TanStack DB, so install `@tanstack/db` and `@tanstack/offline-transactions` next to the SDK.
+Most apps want their data to show at once and to work offline. `openSync` keeps one kind on the device: changes show immediately, are stored in the background, wait while the device is offline, and changes other apps and agents make arrive as they happen. On a device with no copy yet, rows show as they are read, the last changed first, and `ready` resolves once all are there. It is built on TanStack DB, so install `@tanstack/db` and `@tanstack/offline-transactions` next to the SDK.
 
 ```js
 import { openSync } from '@hypersona-org/sdk/sync'
