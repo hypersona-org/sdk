@@ -697,3 +697,52 @@ describe('the files of a kind as a collection (fixture server)', () => {
     await expect(notes.create({ body: { not: 'text' } as unknown as string })).rejects.toThrow(TypeError)
   })
 })
+
+describe('a file whose choices were saved with an earlier version of its kind (THU-1241)', () => {
+  const GARDEN = 'https://shapehub.org/noor/garden'
+
+  interface Plant {
+    spots: string[]
+    about: string
+  }
+
+  /** The kind as a version of its package describes it, with the choices named under that version's address. */
+  const plantOf = (version: string): FileKind<Plant> => ({
+    iri: DOCUMENT,
+    name: 'Plant',
+    mediaType: 'text/markdown',
+    details: {
+      spots: { iri: `${GARDEN}#spots`, kind: 'enum', required: false, many: true, values: { shade: `${GARDEN}/${version}#Sun-shade`, sun: `${GARDEN}/${version}#Sun-sun`, half: `${GARDEN}/${version}#Sun-half` } },
+      about: { iri: 'https://schema.org/about', kind: 'string', required: false },
+    },
+  })
+  const spotsOf = (resource: string) => new Parser({ baseIRI: resource }).parse(metadataOf(resource))
+    .filter(q => q.predicate.value === `${GARDEN}#spots`).map(q => q.object.value.slice(GARDEN.length + 1)).sort((one, other) => one.localeCompare(other))
+
+  const saved = async () => (await fileCollection(client, plantOf('1.0.0'))).create({ body: 'fern', spots: ['shade', 'sun'] })
+
+  it('keeps the address of every choice that stays, and writes a new one as the app names it', async () => {
+    const { resource } = await saved()
+    const plants = await fileCollection(client, plantOf('1.1.0'))
+    const read = await plants.read(resource)
+    expect(read.data.spots).toEqual(['shade', 'sun'])
+
+    const fewer = await plants.update(read, { ...read.data, spots: ['shade'] })
+    expect(spotsOf(resource)).toEqual(['1.0.0#Sun-shade'])
+    const more = await plants.update(fewer, { ...fewer.data, spots: ['half', 'shade'] })
+    expect(spotsOf(resource)).toEqual(['1.0.0#Sun-shade', '1.1.0#Sun-half'])
+    await plants.update(more, { ...more.data, about: 'by the wall' })
+    expect(spotsOf(resource)).toEqual(['1.0.0#Sun-shade', '1.1.0#Sun-half'])
+  })
+
+  it('does the same in a synced list', async () => {
+    const { resource } = await saved()
+    const plants = openFileSync(client, plantOf('1.1.0'), { ...settings(), container: 'Plants', anywhere: true })
+    open.push(plants as Synced<unknown>)
+    await plants.ready
+    const row = [...plants.rows.values()].find(each => each.resource === resource)!
+    plants.update(row.key, { spots: ['shade'] })
+    await plants.flush()
+    expect(spotsOf(resource)).toEqual(['1.0.0#Sun-shade'])
+  })
+})

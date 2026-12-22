@@ -172,3 +172,33 @@ export function compatibleWith(one: string, other: string): boolean {
   const compared = a.version.length === 3 && b.version.length === 3 ? 1 : Math.min(a.version.length, b.version.length)
   return a.version.slice(0, compared).every((part, index) => b.version[index] === part)
 }
+
+/** A choice's address: its package, its version when the address has one, and its name. */
+function choice(iri: string): { pkg: string, major?: string, fragment: string } | undefined {
+  const parts = named(iri)
+  if (parts) return parts.version.length === 3 && parts.fragment.length > 1 ? { pkg: parts.pkg, major: parts.version[0]!, fragment: parts.fragment } : undefined
+  const hash = iri.indexOf('#')
+  return hash > 0 && hash < iri.length - 1 ? { pkg: iri.slice(0, hash), fragment: iri.slice(hash) } : undefined
+}
+
+/**
+ * The short name of a choice of a list, for the address a document holds, undefined when the list has no such choice.
+ *
+ * A package can name its choices under the address of one version, `.../garden/1.0.0#Sun-shade`, so the next version of
+ * the package gives the same choice another address. An address of the same choice in another version of the same major,
+ * or under the package without a version, `.../garden#Sun-shade`, is therefore the same choice. An exact match comes first.
+ */
+export function choiceNamed(values: Readonly<Record<string, string>>, iri: string): string | undefined {
+  const entries = Object.entries(values)
+  const exact = entries.find(([, value]) => value === iri)
+  if (exact) return exact[0]
+  const held = choice(iri)
+  if (!held) return undefined
+  return entries.find(([, value]) => {
+    const known = choice(value)
+    // Without a version on either side the two are plain addresses, and those differ.
+    if (!known || (held.major === undefined && known.major === undefined)) return false
+    return held.fragment === known.fragment && samePackage(held.pkg, known.pkg)
+      && (held.major === undefined || known.major === undefined || held.major === known.major)
+  })?.[0]
+}

@@ -4,7 +4,7 @@
  * names the kind and the metadata properties; `fileCollection` reads and writes both as one entity, so `openFileSync`
  * can keep them offline like any other shape.
  */
-import { atForm, compatibleWith, kindOf, sameVersion } from './shape-iri.js'
+import { atForm, choiceNamed, compatibleWith, kindOf, sameVersion } from './shape-iri.js'
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad, Quad_Object } from 'n3'
 import { adopting, homeContainer, inParallel, type Client, type Collection, type Entity, type HomeFolder, type ListOptions } from './client.js'
@@ -131,15 +131,20 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
 
   /**
    * The statements of the metadata properties in `data` about the file, but those named in `same`. Throws a RangeError
-   * for a value metadata cannot carry as it is, so a caller checks before it writes anything.
+   * for a value metadata cannot carry as it is, so a caller checks before it writes anything. A choice that is already
+   * in `stored`, the file's metadata, keeps the address it has there: the file states its own version of the kind, and
+   * that version can name the choice by another address than the binding's.
    */
-  const detailQuads = (resource: string, data: Record<string, unknown>, same: ReadonlySet<string> = new Set()): Quad[] => {
+  const detailQuads = (resource: string, data: Record<string, unknown>, same: ReadonlySet<string> = new Set(), stored: readonly Quad[] = []): Quad[] => {
     const subject = namedNode(resource)
+    const held = (property: PropertyBinding, item: unknown): Quad_Object | undefined => property.kind === 'enum'
+      ? stored.find(q => q.subject.value === resource && q.predicate.value === property.iri && decode(property, q.object) === item)?.object
+      : undefined
     return details.filter(([name]) => !same.has(name)).flatMap(([name, property]) => {
       const value = data[name]
       if (value === undefined) return []
       const values = property.many && Array.isArray(value) ? value : [value]
-      return values.map(item => quad(subject, namedNode(property.iri), encode(kind.name, name, property, item)))
+      return values.map(item => quad(subject, namedNode(property.iri), held(property, item) ?? encode(kind.name, name, property, item)))
     })
   }
 
@@ -148,10 +153,11 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
    * of the properties named in `same` stay as they were read, so what the app did not change is written back unchanged.
    */
   const writeDetails = async (resource: string, data: Record<string, unknown>, metadata: { iri: string, fetched: Fetched }, same: ReadonlySet<string> = new Set()): Promise<string> => {
-    const kept = parseTurtle(metadata.fetched, metadata.iri)
+    const stored = parseTurtle(metadata.fetched, metadata.iri)
+    const kept = stored
       .filter(q => !(q.subject.value === resource && details.some(([name, property]) => !same.has(name) && property.iri === q.predicate.value)))
     const subject = namedNode(resource)
-    const added = detailQuads(resource, data, same)
+    const added = detailQuads(resource, data, same, stored)
     // The file keeps its kind even when the stored metadata did not say it. A kind it states keeps its version, also one
     // other than the binding's within the major (THU-803); the binding's own version is written as the binding writes
     // it, and any other in the @ form, so an update moves a kind stated in the older slash form to the @ form (THU-782).
@@ -345,8 +351,7 @@ function decode(property: PropertyBinding, object: Quad_Object): unknown {
     case 'enum': {
       // The short name of the address. Anything else, such as an address the binding does not know (a newer value
       // of the enumeration) or a literal, reads as it is, and an update writes it back.
-      const values = property.values ?? {}
-      return Object.keys(values).find(name => Object.hasOwn(values, name) && values[name] === object.value) ?? object.value
+      return choiceNamed(property.values ?? {}, object.value) ?? object.value
     }
     case 'boolean':
       return object.value === 'true' || object.value === '1'

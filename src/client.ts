@@ -1,4 +1,4 @@
-import { atHubFile, kindOf, registered, sameVersion, servedBy, slashForm } from './shape-iri.js'
+import { atHubFile, choiceNamed, kindOf, registered, sameVersion, servedBy, slashForm } from './shape-iri.js'
 import { folderTitles } from './plural.js'
 import type { Authors, CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
 import type { PropertyBinding, ShapeBinding } from './shape.js'
@@ -925,7 +925,7 @@ function decode(name: string, kind: string, values: Readonly<Record<string, stri
     case 'number':
       return Number(value)
     case 'enum': {
-      const short = Object.entries(values ?? {}).find(([, iri]) => iri === value)?.[0]
+      const short = choiceNamed(values ?? {}, value)
       if (short === undefined) {
         throw new ShapeMismatchError('outside-enumeration', `${resource} holds ${value} for ${name}, which is outside the shape's enumeration`)
       }
