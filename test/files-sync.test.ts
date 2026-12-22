@@ -570,6 +570,66 @@ describe('the files of a kind as a collection (fixture server)', () => {
       .rejects.toThrow(RangeError)
   })
 
+  // THU-1210: the binding typegen makes of Hypersona's Memory (notes 1.1.0) has a choice list in its details.
+  const NOTES = 'https://hypersona.org/ns/notes#'
+  interface MemoryDetails {
+    kind?: 'Preference' | 'Fact' | 'Project' | 'Person'
+    about?: string
+  }
+  const memoryKind: FileKind<MemoryDetails> = {
+    iri: DOCUMENT,
+    name: 'Memory',
+    mediaType: 'text/markdown',
+    details: {
+      kind: { iri: `${NOTES}memoryKind`, kind: 'enum', required: false, values: { Preference: `${NOTES}Preference`, Fact: `${NOTES}Fact`, Project: `${NOTES}Project`, Person: `${NOTES}Person` } },
+      about: { iri: 'https://schema.org/about', kind: 'string', required: false, minLength: 1 },
+    },
+  }
+
+  it('writes a choice of the details as its address and reads it back by its short name (THU-1210)', async () => {
+    const memories = await fileCollection(client, memoryKind)
+    const made = await memories.create({ body: 'Likes tea without sugar.', kind: 'Preference', about: 'you' })
+    expect(metadataOf(made.resource)).toContain(`<${made.resource}> <${NOTES}memoryKind> <${NOTES}Preference>`)
+    expect(made.data).toEqual({ body: 'Likes tea without sugar.', kind: 'Preference', about: 'you' })
+    const updated = await memories.update(made, { ...made.data, kind: 'Fact' })
+    expect(metadataOf(made.resource)).toContain(`<${NOTES}Fact>`)
+    expect(metadataOf(made.resource)).not.toContain(`<${NOTES}Preference>`)
+    expect((await memories.read(updated.resource)).data.kind).toBe('Fact')
+  })
+
+  it('keeps a choice the binding does not know, as an address or as text, when it writes the details', async () => {
+    const memories = await fileCollection(client, memoryKind)
+    const made = await memories.create({ body: 'Plays the cello.', about: 'you' })
+    const meta = fake.resources.get(`${made.resource}/meta`)!
+    meta.body += `<${made.resource}> <${NOTES}memoryKind> <${NOTES}Habit> .\n`
+    const read = await memories.read(made.resource)
+    expect(read.data.kind).toBe(`${NOTES}Habit`)
+    await memories.update(read, { ...read.data, about: 'Anna' })
+    expect(metadataOf(made.resource)).toContain(`<${made.resource}> <${NOTES}memoryKind> <${NOTES}Habit>`)
+    // A choice stored as text by an app of before reads as it was, and stays text.
+    const other = await memories.create({ body: 'Lives in Ghent.' })
+    fake.resources.get(`${other.resource}/meta`)!.body += `<${other.resource}> <${NOTES}memoryKind> "somewhere" .\n`
+    const text = await memories.read(other.resource)
+    expect(text.data.kind).toBe('somewhere')
+    await memories.update(text, { ...text.data, about: 'you' })
+    expect(metadataOf(other.resource)).toContain(`<${other.resource}> <${NOTES}memoryKind> "somewhere"`)
+  })
+
+  it('syncs memories with their kind, and refuses a nested node in the details when the sync is opened', async () => {
+    const synced = openFileSync(client, memoryKind, { ...settings(), container: 'Memories' })
+    open.push(synced as Synced<unknown>)
+    await synced.ready
+    const row = synced.insert({ body: 'Runs on Sundays.', kind: 'Fact', about: 'you' })
+    await synced.flush()
+    expect(synced.status(row.key)).toBe('synced')
+    const resource = synced.rows.get(synced.currentKey(row.key))?.resource ?? ''
+    expect(metadataOf(resource)).toContain(`<${resource}> <${NOTES}memoryKind> <${NOTES}Fact>`)
+    const nodeKind: FileKind<{ nested: string }> = { iri: DOCUMENT, name: 'Memory', mediaType: 'text/markdown', details: { nested: { iri: 'https://schema.org/x', kind: 'node', required: false } } }
+    expect(() => openFileSync(client, nodeKind, settings())).toThrow(/nested node, which metadata does not carry/)
+    const bare: FileKind<{ kind: string }> = { iri: DOCUMENT, name: 'Memory', mediaType: 'text/markdown', details: { kind: { iri: `${NOTES}memoryKind`, kind: 'enum', required: false } } }
+    expect(() => openFileSync(client, bare, settings())).toThrow(/enumeration without its values/)
+  })
+
   it('keeps a kind with no details of its own', async () => {
     const plain: FileKind<{ title: string }> = { iri: typedKind.iri, name: typedKind.name, mediaType: typedKind.mediaType }
     const notes = await fileCollection(client, plain)

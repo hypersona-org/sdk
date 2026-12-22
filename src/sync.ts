@@ -18,7 +18,7 @@ import type { Member, StorageNotification, Subscription } from './lws.js'
 import type { ShapeBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
 import type { FileData, FileKind } from './files.js'
-import { fileCollection } from './files.js'
+import { checkDetails, fileCollection } from './files.js'
 import { kindOf, slashForm } from './shape-iri.js'
 import { StoredRows } from './stored-rows.js'
 import { TabOutbox, leaderName, scoped, sequentially } from './tab-outbox.js'
@@ -321,6 +321,8 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
  * properties in its metadata, and a conflict is merged per property, the body counting as one.
  */
 export function openFileSync<D>(client: Client, kind: FileKind<D>, options: Omit<SyncOptions<FileData<D>>, 'alsoReads' | 'references' | 'remember'> = {}): Synced<FileData<D>> {
+  // A detail metadata cannot carry is refused here, not in the background where reads and writes would only wait.
+  checkDetails(kind)
   return syncWith(client, {
     iri: kind.iri,
     name: kind.name,

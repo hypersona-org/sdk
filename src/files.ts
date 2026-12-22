@@ -30,7 +30,8 @@ export interface FileKind<D> {
   readonly mediaType: string
   /**
    * The metadata properties, by the name the app uses: IRI, kind (`string`, `iri`, `date`, `dateTime`, `boolean`, `integer`,
-   * `number`) and `many`. Other statements in the metadata are kept as they are.
+   * `number`, `decimal`, or `enum` with its `values`, read and written by the short name) and `many`. A nested node is
+   * refused. Other statements in the metadata are kept as they are.
    */
   readonly details?: Readonly<Record<keyof D & string, PropertyBinding>>
   /** Phantom member that carries the TypeScript type. Never set at runtime. */
@@ -83,13 +84,23 @@ interface Place {
   notifications?: string
 }
 
+/**
+ * Refuses a kind whose details metadata cannot carry: a nested node. An enumeration is carried by the address of its
+ * value, and read and written by its short name (THU-1210). Called where a collection or a sync is opened, so the app
+ * learns it there and not from a write that never ends.
+ */
+export function checkDetails(kind: Pick<FileKind<unknown>, 'name' | 'details'>): void {
+  for (const [name, property] of Object.entries<PropertyBinding>(kind.details ?? {})) {
+    if (property.kind === 'node') throw new RangeError(`${kind.name} detail ${name} is a nested node, which metadata does not carry`)
+    if (property.kind === 'enum' && property.values === undefined) throw new RangeError(`${kind.name} detail ${name} is an enumeration without its values`)
+  }
+}
+
 function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<FileData<D>> {
   const { lws } = client
   const adopted = adopting(lws, kind.iri, place.container, place.adopt)
+  checkDetails(kind)
   const details = Object.entries<PropertyBinding>(kind.details ?? {})
-  for (const [name, property] of details) {
-    if (property.kind === 'node' || property.kind === 'enum') throw new RangeError(`${kind.name} detail ${name} is a ${property.kind}, which metadata does not carry here`)
-  }
 
   const metadataOf = async (resource: string, body?: Fetched): Promise<{ iri: string, fetched: Fetched }> => {
     const iri = body?.describedBy ?? await lws.describedBy(resource)
@@ -268,10 +279,20 @@ function writeTurtle(quads: Quad[]): string {
   return out
 }
 
+/** An absolute IRI, such as a value of an enumeration that is newer than the binding. */
+const ABSOLUTE = /^[A-Za-z][A-Za-z0-9+.-]*:\S+$/
+
 function encode(property: PropertyBinding, value: unknown): Quad_Object {
   switch (property.kind) {
     case 'iri':
       return namedNode(String(value))
+    case 'enum': {
+      // A short name is written as the address it stands for. Anything else was read from the metadata as it is (see
+      // decode) and is written back the same way, so an update keeps it: an address as an address, other text as text.
+      const text = String(value)
+      const address = property.values?.[text] ?? (ABSOLUTE.test(text) ? text : undefined)
+      return address === undefined ? literal(text) : namedNode(address)
+    }
     case 'date':
       return literal(String(value), namedNode(`${XSD}date`))
     case 'dateTime':
@@ -291,6 +312,12 @@ function encode(property: PropertyBinding, value: unknown): Quad_Object {
 
 function decode(property: PropertyBinding, object: Quad_Object): unknown {
   switch (property.kind) {
+    case 'enum': {
+      // The short name of the address. Anything else, such as an address the binding does not know (a newer value
+      // of the enumeration) or a literal, reads as it is, and an update writes it back.
+      const values = property.values ?? {}
+      return Object.keys(values).find(name => values[name] === object.value) ?? object.value
+    }
     case 'boolean':
       return object.value === 'true' || object.value === '1'
     case 'integer':
