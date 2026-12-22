@@ -27,6 +27,8 @@ export type { FileData, FileKind } from './files.js'
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 const MUTATION = 'hypersona'
 const SNAPSHOT_VERSION = 1
+/** How many other tabs a copy names, the latest: closed ones need no place. */
+const TABS_NAMED = 50
 /** Waits before opening a stream again: the first, and the longest after failures in a row. */
 const LIVE_RETRY = 1_000
 const LIVE_RETRY_MAX = 60_000
@@ -253,6 +255,8 @@ interface Snapshot<T> {
   folders: Folder[]
   /** The `urn:uuid:` keys of rows and folders made on this device, and the keys they have now. */
   aliases?: [string, string][]
+  /** Per tab, the number of its last write this copy includes: a tab sees by it whether the copy predates its own. */
+  writes?: [string, number][]
 }
 
 type Handles = {
@@ -531,8 +535,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     folderHandles.commit()
   }
 
+  /** Names this tab in the copies it saves, and counts its writes. */
+  const tab = crypto.randomUUID()
+  let wrote = 0
+  /** What this tab wrote or removed: the address of the row or folder, and the number of its latest write. */
+  const own = new Map<string, number>()
+  /** The last write of each other tab that the rows here include. */
+  let theirs: [string, number][] = []
+  const noteWrite = (address: string) => own.set(address, ++wrote)
+
   /** Puts one stored entry in place, in the merge base and in the synced rows. */
   const keep = (entry: Stored<T>) => {
+    noteWrite(entry.resource)
     const had = stored.has(entry.key)
     stored.set(entry.key, entry)
     applyRows([{ type: had ? 'update' : 'insert', row: rowOf(entry) }])
@@ -542,6 +556,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const drop = (key: string) => {
     const entry = stored.get(key)
     if (entry === undefined) return
+    noteWrite(entry.resource)
     stored.delete(key)
     applyRows([{ type: 'delete', row: rowOf(entry) }])
     saveSoon()
@@ -619,7 +634,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const awaitsKey = (key: string) => toRekey.has(key) && !queued.has(key) && !statuses.has(key)
 
   /** The rows, folders and aliases to save: what waits for its new key has it in the copy, for a later page or another tab. */
-  const copied = (): Pick<Snapshot<T>, 'rows' | 'folders' | 'aliases'> => {
+  const copied = (): Pick<Snapshot<T>, 'rows' | 'folders' | 'aliases' | 'writes'> => {
     const renamed = new Map<string, string>()
     for (const [key, entry] of stored) if (awaitsKey(key) && !stored.has(entry.resource)) renamed.set(key, entry.resource)
     for (const [key, folder] of folderRows) if (folder.container !== undefined && awaitsKey(key) && !folderRows.has(folder.container)) renamed.set(key, folder.container)
@@ -628,6 +643,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       rows: [...stored.values()].map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
       folders: [...folderRows.values()].filter(folder => folder.container !== undefined).map(folder => ({ ...folder, key: now(folder.key) })),
       aliases: [...aliases, ...renamed],
+      writes: [...theirs, [tab, wrote]],
     }
   }
 
@@ -691,6 +707,28 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ])
   }
 
+  /**
+   * A copy of another tab with what this tab wrote and the copy does not include yet: it was saved before the other tab
+   * knew. A copy that does include the write is the newer one, so a row it lacks was removed there (THU-1222).
+   */
+  const withOwnWrites = (copy: Snapshot<T>): Snapshot<T> => {
+    const writes = Array.isArray(copy.writes) ? copy.writes : []
+    const included = new Map(writes).get(tab) ?? 0
+    theirs = writes.filter(([name]) => name !== tab).slice(-TABS_NAMED)
+    const missing = new Set([...own].filter(([, number]) => number > included).map(([address]) => address))
+    if (missing.size === 0) return copy
+    // The other tabs, and the next page, get them too.
+    saveSoon()
+    return {
+      ...copy,
+      rows: [...copy.rows.filter(entry => !missing.has(entry.resource)), ...[...stored.values()].filter(entry => missing.has(entry.resource))],
+      folders: [
+        ...copy.folders.filter(folder => !missing.has(folder.container!)),
+        ...[...folderRows.values()].filter(folder => folder.container !== undefined && missing.has(folder.container)),
+      ],
+    }
+  }
+
   const loadSnapshot = async (): Promise<boolean> => {
     let text: string | null
     try {
@@ -703,7 +741,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     try {
       const snapshot = JSON.parse(text) as Snapshot<T>
       if (snapshot.version !== SNAPSHOT_VERSION || !Array.isArray(snapshot.rows) || !Array.isArray(snapshot.folders)) return false
-      adopt(snapshot)
+      adopt(withOwnWrites(snapshot))
       return true
     }
     catch {
@@ -761,6 +799,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
+    const included = theirs
     const home = await collection()
     const { lws } = client
     let contents: Awaited<ReturnType<Client['contents']>>
@@ -840,6 +879,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return { key: known?.key ?? folder.container, container: folder.container, title: folder.title! }
     })
     adopt({ version: SNAPSHOT_VERSION, rows: next, folders: nextFolders })
+    // A copy taken over while it ran may include writes this read came too early for.
+    theirs = included
     fresh = true
     saveSoon()
   }
@@ -940,6 +981,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return classify(error, [folder.key], 'insert', () => addFolderAgain(folder))
     }
     const done: Folder = { key: folder.key, container: made.container, title: folder.title }
+    noteWrite(made.container)
     folderRows.set(folder.key, done)
     applyFolders([{ type: 'insert', folder: done }])
     toRekey.add(folder.key)

@@ -320,6 +320,132 @@ describe('offline-first sync (fixture server)', () => {
     }, 15_000)
   })
 
+  // THU-1222: a tab that is busy misses the copy another tab saves, and then saves an older one over it.
+  describe('an older copy that another tab saved', () => {
+    const settle = () => new Promise(resolve => setTimeout(resolve, 400))
+    /** Every copy the device holds. */
+    const copies = () => [...device.values.values()].join('')
+
+    /** Two tabs with the row 'Shared', and a way to have the first save the copy it had before the second one wrote. */
+    const tabs = async () => {
+      const synced = sync({ broadcast: true })
+      await synced.ready
+      synced.insert({ ...milk, name: 'Shared' })
+      await synced.flush()
+      await settle()
+      const here = sync({ broadcast: true, outbox: new MemoryStore() })
+      await here.ready
+      expect(names(here)).toEqual(['Shared'])
+      const older = new Map(device.values)
+      const olderCopy = async () => {
+        older.forEach((value, key) => device.values.set(key, value))
+        // As the other tab does once it saved.
+        const id = [...older.keys()].find(key => key.startsWith('hypersona ') && older.get(key)!.includes('Shared'))!
+        const channel = new BroadcastChannel(id)
+        channel.postMessage('changed')
+        await settle()
+        channel.close()
+      }
+      return { other: synced, here, olderCopy }
+    }
+
+    it('takes no new row away, which can be changed, and the copy gets it back', async () => {
+      const { other, here, olderCopy } = await tabs()
+      const row = here.insert({ ...milk, name: 'New here' })
+      await here.flush()
+      await settle()
+      await olderCopy()
+      expect(names(here)).toEqual(['New here', 'Shared'])
+      here.update(row.key, { name: 'New here, changed' })
+      await here.flush()
+      await settle()
+      expect(names(other)).toEqual(['New here, changed', 'Shared'])
+      expect(copies()).toContain('New here, changed')
+    })
+
+    it('undoes no change and no removal', async () => {
+      const { other, here, olderCopy } = await tabs()
+      const row = rows(here)[0]!
+      here.update(row.key, { name: 'Changed here' })
+      await here.flush()
+      await olderCopy()
+      expect(names(here)).toEqual(['Changed here'])
+      expect(names(other)).toEqual(['Changed here'])
+
+      here.remove(row.key)
+      await here.flush()
+      await olderCopy()
+      expect(names(here)).toEqual([])
+      expect(names(other)).toEqual([])
+    })
+
+    it('keeps the folder made here', async () => {
+      const here = sync({ broadcast: true, folders: true })
+      await here.ready
+      here.insert({ ...milk, name: 'Shared' })
+      await here.flush()
+      await settle()
+      const [key, before] = [...device.values.entries()].find(([, value]) => value.includes('Shared'))!
+      const folder = here.addFolder('Groceries')
+      here.insert({ ...milk, name: 'In it' }, { folder: folder.key })
+      await here.flush()
+      await settle()
+      device.values.set(key, before)
+      const channel = new BroadcastChannel(key)
+      channel.postMessage('changed')
+      await settle()
+      channel.close()
+      expect([...here.folders.values()].map(one => one.title)).toEqual(['Groceries'])
+      expect(rows(here).find(row => row.data.name === 'In it')?.folder).toBe(here.currentKey(folder.key))
+    })
+
+    it('comes back after a read that began before the row was stored', async () => {
+      const { other } = await tabs()
+      let answer: () => void = () => undefined
+      let hold: Promise<void> | undefined
+      client = createClient({
+        base: BASE,
+        persona: PERSONA,
+        fetch: async (input, init) => {
+          const response = await fake.fetch(input, init)
+          if ((init?.method ?? 'GET') === 'GET') await hold
+          return response
+        },
+      })
+      const third = sync({ broadcast: true, outbox: new MemoryStore() })
+      await third.ready
+      await third.refresh()
+      await settle()
+      hold = new Promise<void>(resolve => { answer = resolve })
+      const read = third.refresh()
+      await new Promise(resolve => setTimeout(resolve, 50))
+
+      other.insert({ ...milk, name: 'Stored meanwhile' })
+      await other.flush()
+      await until(() => names(third).includes('Stored meanwhile'), 'the row in the third tab')
+      hold = undefined
+      answer()
+      await read
+      await settle()
+      await settle()
+      expect(names(other)).toEqual(['Shared', 'Stored meanwhile'])
+      expect(names(third)).toEqual(['Shared', 'Stored meanwhile'])
+    })
+
+    it('still lets a row go that the other tab removed after it took it over', async () => {
+      const { other, here } = await tabs()
+      here.insert({ ...milk, name: 'New here' })
+      await here.flush()
+      await until(() => names(other).includes('New here'), 'the row in the other tab')
+      other.remove(rows(other).find(row => row.data.name === 'New here')!.key)
+      await other.flush()
+      await until(() => !names(here).includes('New here'), 'the row to go here')
+      await settle()
+      expect(names(here)).toEqual(['Shared'])
+      expect(names(other)).toEqual(['Shared'])
+    })
+  })
+
   it('opens from the device copy before the server answers', async () => {
     const first = sync()
     await first.ready
