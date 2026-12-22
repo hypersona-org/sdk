@@ -1,6 +1,6 @@
 {
   "name": "hypersona",
-  "version": "0.13.1",
+  "version": "0.14.0",
   "description": "The hypersona command line, so that `npx hypersona` works before @hypersona-org/sdk is installed. It runs the command from @hypersona-org/sdk, the same version.",
   "license": "Apache-2.0",
   "homepage": "https://developer.hypersona.org/",
@@ -28,7 +28,7 @@
     "node": ">=22"
   },
   "dependencies": {
-    "@hypersona-org/sdk": "0.13.1"
+    "@hypersona-org/sdk": "0.14.0"
   },
   "publishConfig": {
     "access": "public"
