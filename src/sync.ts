@@ -376,7 +376,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * naming the row.
    */
   const aliases = new Map<string, string>()
-  const current = (key: string): string => aliases.get(key) ?? key
+  /** A key that is still in use here is the current one: another tab's copy can name the new key first (THU-1233). */
+  const current = (key: string): string => (stored.has(key) || folderRows.has(key) ? key : aliases.get(key) ?? key)
   /** The addresses that changes in the outbox carry for the first keys they name, when another tab made the row. */
   const firstKeys = new Map<string, string>()
   const addressOf = (key: string): string | undefined => firstKeys.get(key) ?? tabOutbox?.addressOf(key)
@@ -1861,6 +1862,28 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     executor.dispose()
   }
 
+  let gone: Promise<void> | undefined
+  const disconnect = async (): Promise<void> => {
+    disconnecting = true
+    // Where the shape lives is remembered per persona; a disconnect forgets it with the copy.
+    await home?.then(found => found.forget()).catch(() => undefined)
+    // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
+    await executor.clearOutbox().catch(() => undefined)
+    await tabOutbox?.clear().catch(() => undefined)
+    // An app that left its page first has closed this sync and its channel: the other tabs hear it over a new one then.
+    if (closed && channel !== undefined) {
+      const again = new BroadcastChannel(id)
+      again.postMessage(DISCONNECTED)
+      again.close()
+    }
+    else channel?.postMessage(DISCONNECTED)
+    close()
+    const kept = await keptSubscription()
+    if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
+    await Promise.all([store.delete(id), store.delete(liveKey)]).catch(() => undefined)
+    stored.clear()
+  }
+
   return {
     rows,
     folders,
@@ -1933,26 +1956,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }
       await settled()
     },
-    async disconnect() {
-      disconnecting = true
-      // Where the shape lives is remembered per persona; a disconnect forgets it with the copy.
-      await home?.then(found => found.forget()).catch(() => undefined)
-      // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
-      await executor.clearOutbox().catch(() => undefined)
-      await tabOutbox?.clear().catch(() => undefined)
-      // An app that left its page first has closed this sync and its channel: the other tabs hear it over a new one then.
-      if (closed && channel !== undefined) {
-        const again = new BroadcastChannel(id)
-        again.postMessage(DISCONNECTED)
-        again.close()
-      }
-      else channel?.postMessage(DISCONNECTED)
-      close()
-      const kept = await keptSubscription()
-      if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
-      await Promise.all([store.delete(id), store.delete(liveKey)]).catch(() => undefined)
-      stored.clear()
-    },
+    // A second call answers with the first: by then a tab opened since may keep a copy of its own.
+    disconnect: () => gone ??= disconnect(),
     close,
   }
 }
