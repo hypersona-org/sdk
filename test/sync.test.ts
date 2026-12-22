@@ -2176,6 +2176,30 @@ describe('a second tab of the app, offline', () => {
     expect(left.status(key)).toBe('synced')
   })
 
+  it('does not call a removal a conflict because the open tab has an older row', async () => {
+    const left = tab()
+    await left.ready
+    const row = left.insert(milk)
+    await until(() => left.currentKey(row.key) !== row.key, 'the row to be stored')
+    await until(() => device.values.size > 0, 'the device copy')
+    const closing = tab({ broadcast: false })
+    await closing.ready
+    const key = rows(closing)[0]!.key
+    closing.update(key, { name: 'Buy oat milk' })
+    await until(() => saved()[0] === 'Buy oat milk' && closing.pending() === 0, 'the change to be stored')
+    fake.offline = true
+    closing.remove(key)
+    await until(() => outboxed() === 1, 'the removal kept')
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    fake.offline = false
+    left.retryNow()
+    await until(() => outboxed() === 0 && left.pending() === 0, 'the removal to be sent')
+    expect(saved()).toEqual([])
+    expect(left.conflict(key)).toBeUndefined()
+  })
+
   it('sends what it took over also when the storage fails right after', async () => {
     const left = tab()
     await left.ready

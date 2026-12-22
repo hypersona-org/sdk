@@ -1077,7 +1077,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         return await insertStored(home, key, mutation.modified, idempotencyKey)
       }
       key = await keyHere(home, key, mutation.original as Row<T>)
-      if (mutation.type === 'delete') return await removeStored(home, key)
+      if (mutation.type === 'delete') return await removeStored(home, key, (mutation.original as Row<T>).data)
       if (rebase.delete(key) && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
         return await updateStored(home, key, changedFrom(now, (mutation.modified.data ?? {})), now)
@@ -1219,7 +1219,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return attempt(next, 4)
   }
 
-  const removeStored = async (home: Collection<T>, key: string) => {
+  /** Removes the row, `seen` being what the person saw when removing it. */
+  const removeStored = async (home: Collection<T>, key: string, seen: T | undefined, tries = 3): Promise<void> => {
     const latest = stored.get(key)
     if (latest === undefined) {
       setStatus([key], 'synced')
@@ -1240,6 +1241,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         // Changed elsewhere after this device saw it: the stored version stays and the person decides.
         const now = await home.read(latest.resource)
         keep({ ...latest, id: now.id, etag: now.etag, modified: '', data: now.data, rest: now.rest })
+        // What the person removed, only newer than what this tab had: another tab made the change and the removal.
+        if (tries > 0 && same(toKeys(now.data), seen)) return removeStored(home, key, seen, tries - 1)
         conflicts.set(key, { key, kind: 'delete', mine: {} })
         setStatus([key], 'conflict')
         return
