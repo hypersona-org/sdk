@@ -203,6 +203,123 @@ describe('offline-first sync (fixture server)', () => {
     expect(again.rows.get(again.currentKey(row.key))?.data.name).toBe('Buy oat milk')
   })
 
+  // TanStack DB holds synced rows back while any write is sent, so a row's new key is not on screen until then.
+  describe('a row that was just stored, while another write is sent', () => {
+    let release: () => void
+    beforeEach(() => {
+      const held = new Promise<void>(resolve => { release = resolve })
+      const slow: typeof fetch = async (input, init) => {
+        const answer = await fake.fetch(input, init)
+        // The second insert is stored at once, but its answer takes until it is released.
+        if (init?.method === 'POST' && String(init.body).includes('Second')) await held
+        return answer
+      }
+      client = createClient({ base: BASE, persona: PERSONA, fetch: slow })
+    })
+
+    /** Two rows made at once: the first is stored, and the second is being sent. */
+    const two = async (options: SyncOptions<Todo> = {}) => {
+      const synced = sync(options)
+      await synced.ready
+      const first = synced.insert({ ...milk, name: 'First' })
+      const second = synced.insert({ ...milk, name: 'Second' })
+      await until(() => stored().length === 2 && synced.status(first.key) === 'synced', 'the second one at the server')
+      await new Promise(resolve => setTimeout(resolve, 50))
+      return { synced, first, second }
+    }
+
+    it('can be changed, and gets its new key once nothing is sent', async () => {
+      const { synced, first, second } = await two()
+      synced.update(first.key, { name: 'First, changed' })
+      expect(names(synced)).toEqual(['First, changed', 'Second'])
+      expect(synced.rows.get(synced.currentKey(first.key))?.data.name).toBe('First, changed')
+
+      release()
+      await synced.flush()
+      expect(stored().map(([, r]) => (JSON.parse(r.body) as Todo).name).sort()).toEqual(['First, changed', 'Second'])
+      await until(() => rows(synced).every(row => row.key === row.resource), 'the new keys')
+      expect(names(synced)).toEqual(['First, changed', 'Second'])
+      expect(synced.rows.get(synced.currentKey(second.key))?.data.name).toBe('Second')
+    })
+
+    it('can be removed', async () => {
+      const { synced, first } = await two()
+      synced.remove(first.key)
+      expect(names(synced)).toEqual(['Second'])
+      release()
+      await synced.flush()
+      expect(stored()).toHaveLength(1)
+      expect(names(synced)).toEqual(['Second'])
+    })
+
+    it('has its new key in the device copy already, for a page that opens later', async () => {
+      const { synced, first } = await two()
+      const resource = stored().find(([, r]) => r.body.includes('First'))![0]
+      await until(() => [...device.values.values()].some(text => text.includes(resource)), 'the copy saved')
+      synced.close()
+      release()
+
+      fake.offline = true
+      const again = sync({ outbox: new MemoryStore() })
+      await again.ready
+      expect(again.currentKey(first.key)).toBe(resource)
+      expect(again.rows.get(resource)?.data.name).toBe('First')
+    })
+
+    it('keeps its folder in the device copy, by the new key of the folder', async () => {
+      const synced = sync({ folders: true })
+      await synced.ready
+      const folder = synced.addFolder('Groceries')
+      synced.insert({ ...milk, name: 'First' }, { folder: folder.key })
+      synced.insert({ ...milk, name: 'Second' })
+      await until(() => stored().length === 2, 'the second one at the server')
+      const container = [...synced.folders.values()][0]!.container!
+      await until(() => [...device.values.values()].some(text => text.includes('First')), 'the copy saved')
+      synced.close()
+      release()
+
+      fake.offline = true
+      const again = sync({ folders: true, outbox: new MemoryStore() })
+      await again.ready
+      expect(again.currentKey(folder.key)).toBe(container)
+      expect([...again.folders.values()].map(one => one.key)).toEqual([container])
+      expect(rows(again).map(row => row.folder)).toEqual([container])
+    })
+
+    it('can be changed while the other write waits for a new try, after another tab saved the copy again', async () => {
+      let busy = true
+      client = createClient({
+        base: BASE,
+        persona: PERSONA,
+        fetch: async (input, init) => busy && init?.method === 'POST' && String(init.body).includes('Second')
+          ? new Response('{}', { status: 503, headers: { 'Content-Type': 'application/problem+json' } })
+          : fake.fetch(input, init),
+      })
+      const synced = sync({ broadcast: true })
+      await synced.ready
+      const first = synced.insert({ ...milk, name: 'First' })
+      const second = synced.insert({ ...milk, name: 'Second' })
+      await until(() => synced.status(first.key) === 'synced' && synced.status(second.key) === 'waiting', 'the second one waiting')
+
+      const other = sync({ broadcast: true, outbox: new MemoryStore() })
+      await other.ready
+      // The first tab's copy is out and taken over by then.
+      await new Promise(resolve => setTimeout(resolve, 400))
+      other.insert({ ...milk, name: 'From the other tab' })
+      const theirs = () => [...device.values.values()].some(text => text.includes('From the other tab') && text.includes('First'))
+      await until(theirs, 'the copy the other tab saved')
+      await new Promise(resolve => setTimeout(resolve, 50))
+      synced.update(first.key, { name: 'First, changed' })
+      expect(names(synced)).toContain('First, changed')
+
+      busy = false
+      await synced.flush()
+      await until(() => rows(synced).length === 3 && rows(synced).every(row => row.key === row.resource), 'every row by its new key')
+      expect(names(synced)).toEqual(['First, changed', 'From the other tab', 'Second'])
+      expect(stored()).toHaveLength(3)
+    }, 15_000)
+  })
+
   it('opens from the device copy before the server answers', async () => {
     const first = sync()
     await first.ready
