@@ -1350,9 +1350,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     catch (error) {
       // A document the shape refuses is a 422 too, and says what is wrong with it.
       if (!(error instanceof LwsError) || error.status !== 422 || (error.problem.violations ?? []).length > 0) throw error
-      const others = await otherRows(key)
-      const there = await into.list()
-      return there.find(entity => !others.has(entity.resource) && alike(row, entity.data)) ?? create(`${idempotencyKey}.moved`)
+      const waiting = await executor.peekOutbox()
+      const others = otherRows(waiting)
+      const alikes = (await into.list()).filter(entity => !others.has(entity.resource) && alike(row, entity.data))
+      // One that a waiting change names is more likely another row. It can be this one too: another tab may have read
+      // it from the server and changed or removed it there.
+      const named = namedBy(waiting, key)
+      return alikes.find(entity => !named.has(entity.resource)) ?? alikes[0] ?? create(`${idempotencyKey}.moved`)
     }
   }
 
@@ -1362,15 +1366,17 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       throw error
     })
 
-  /** The addresses of rows that are certainly not the one with this key: made here as another, or named by a waiting change. */
-  const otherRows = async (key: string): Promise<Set<string>> => {
-    const made = [...stored.values()].filter(entry => entry.key.startsWith('urn:uuid:')).map(entry => entry.resource)
-    const waiting = (await executor.peekOutbox()).flatMap(change => [
-      ...((change.metadata as { addresses?: [string, string][] } | undefined)?.addresses ?? []).map(([, address]) => address),
-      ...change.mutations.filter(mutation => mutation.key !== key).map(mutation => stored.get(current(String(mutation.key)))?.resource ?? (mutation.original as Partial<Row<T>>).resource),
-    ])
-    return new Set([...aliases.values(), ...made, ...waiting].filter(address => address !== undefined))
-  }
+  /** The addresses of rows made here whose address is known: none of them is a row that is looked for. */
+  const otherRows = (waiting: OfflineTransaction[]): Set<string> => new Set([
+    ...aliases.values(),
+    ...[...stored.values()].filter(entry => entry.key.startsWith('urn:uuid:')).map(entry => entry.resource),
+    ...waiting.flatMap(change => (change.metadata as { addresses?: [string, string][] } | undefined)?.addresses ?? []).map(([, address]) => address),
+  ])
+
+  /** The addresses of the rows that waiting changes are about, other than the row with this key. */
+  const namedBy = (waiting: OfflineTransaction[], key: string): Set<string | undefined> => new Set(waiting
+    .flatMap(change => change.mutations.filter(mutation => mutation.key !== key))
+    .map(mutation => stored.get(current(String(mutation.key)))?.resource ?? (mutation.original as Partial<Row<T>>).resource))
 
   /** Stores a new row, and keys it anew by its resource once nothing else of it is queued. */
   const insertStored = async (home: Collection<T>, key: string, row: Row<T>, idempotencyKey: string, moved?: true) => {

@@ -335,6 +335,34 @@ describe('an app that moved to another version of its kind', () => {
     expect(stored()).toEqual(['Oat milk'])
   })
 
+  it('keeps such a row removed when another tab read it from the server and removed it', async () => {
+    let lost = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: losing(() => lost) })
+    const one = sync(EARLIER)
+    await one.ready
+    lost = true
+    one.insert(milk)
+    await until(() => stored().length === 1, 'the create to land')
+    client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+    const two = sync(EARLIER, { store: new MemoryStore() })
+    await two.ready
+    await until(() => names(two).length === 1, 'the row in the other tab')
+    fake.offline = true
+    await pause(5)
+    two.remove([...two.rows.keys()][0]!)
+    await saved()
+    one.close()
+    two.close()
+    fake.offline = false
+
+    const after = sync(NEWER)
+    await after.ready
+    await until(() => after.pending() === 0, 'an empty outbox')
+    await after.refresh()
+    expect(stored()).toEqual([])
+    expect(names(after)).toEqual([])
+  })
+
   it('says so when the newer version refuses a row that waited', async () => {
     const before = sync(EARLIER)
     await before.ready
