@@ -168,14 +168,12 @@ describe('hypersona shapes (fake service)', () => {
       expect(err.join('\n')).toContain('hypersona help')
       expect(calls).toEqual([])
     }
-    const noBase = io(() => json(200, {}), { HYPERSONA_PUBLISH_TOKEN: TOKEN })
-    expect(await runShapes(['shapes', 'check', packageFile()], noBase.fake)).toBe(2)
     const noToken = io(() => json(200, {}), { HYPERSONA_BASE_URL: BASE })
     expect(await runShapes(['shapes', 'check', packageFile()], noToken.fake)).toBe(2)
-    expect(noToken.err[0]).toContain('HYPERSONA_PUBLISH_TOKEN')
+    expect(noToken.err[0]).toBe(`✗ Set HYPERSONA_PUBLISH_TOKEN to a publish key. You make one, signed in, at ${BASE}/admin/developer/publish-keys`)
     const noFile = io(() => json(200, {}))
     expect(await runShapes(['shapes', 'check', '/nonexistent/recipes.ttl'], noFile.fake)).toBe(2)
-    expect([...noBase.calls, ...noToken.calls, ...noFile.calls]).toEqual([])
+    expect([...noToken.calls, ...noFile.calls]).toEqual([])
   })
 
   it('init writes a starter package for the address and never overwrites', async () => {
@@ -190,7 +188,6 @@ describe('hypersona shapes (fake service)', () => {
     expect(readFileSync(file, 'utf8')).toBe(written)
     expect(await runShapes(['shapes', 'init', file + '2', '--developer', 'Ruben', '--package', 'recipes'], fake)).toBe(2)
     expect(await runShapes(['shapes', 'init', file + '3', '--developer', 'ruben'], fake)).toBe(2)
-    expect(await runShapes(['shapes', 'init', file + '4', '--developer', 'ruben', '--package', 'recipes'], { ...fake, env: {} })).toBe(2)
     expect(calls).toEqual([])
   })
 
@@ -429,7 +426,32 @@ describe('hypersona shapes (fake service)', () => {
     expect(await runShapes(['shapes', 'check', '--manifest', manifest], fake)).toBe(2)
     expect(await runShapes(['shapes', 'publish', '--manifest', manifest], fake)).toBe(2)
     expect(calls).toEqual([])
-    expect(err.join('\n')).toContain('--base or HYPERSONA_BASE_URL')
+    expect(await runShapes(['shapes', 'release', '--manifest', manifest], fake)).toBe(2)
+    expect(await runShapes(['shapes', 'status', '--manifest', manifest], fake)).toBe(2)
+    expect(calls).toEqual([])
+    expect(err[0]).toBe('✗ The manifest names the service https://elsewhere.example. Say where your publish key goes with --base or HYPERSONA_BASE_URL.')
+  })
+
+  it('check, publish, release and status go to the hosted service when no address is given (THU-1235)', async () => {
+    const answer = (call: Call) => (call.method === 'PATCH' ? json(200, {}) : ACCOUNT('ruben')(call))
+    for (const service of [{}, { service: 'https://app.hypersona.org/' }]) {
+      const manifest = project({ ...service, publish: PACKAGE })
+      for (const command of ['check', 'publish', 'release', 'status']) {
+        const { fake, calls } = io(answer, { HYPERSONA_PUBLISH_TOKEN: TOKEN })
+        await runShapes(['shapes', command, '--manifest', manifest], fake)
+        expect(calls.length).toBeGreaterThan(1)
+        expect(calls.every((call) => call.url.startsWith('https://app.hypersona.org/'))).toBe(true)
+      }
+    }
+    const { fake, calls } = io(answer, { HYPERSONA_PUBLISH_TOKEN: TOKEN })
+    await runShapes(['shapes', 'check', packageFile()], fake)
+    expect(calls.map((call) => call.url)).toEqual(['https://app.hypersona.org/shapes/checks'])
+  })
+
+  it('init without an address names the package for the hosted service', async () => {
+    const file = join(mkdtempSync(join(tmpdir(), 'shapes-')), 'recipes.ttl')
+    expect(await runShapes(['shapes', 'init', file, '--developer', 'ruben', '--package', 'recipes'], io(() => json(200, {}), {}).fake)).toBe(0)
+    expect(readFileSync(file, 'utf8')).toBe(starter('https://app.hypersona.org', 'ruben', 'recipes'))
   })
 })
 
@@ -528,6 +550,14 @@ describe('hypersona shapes pull', () => {
     const { fake, err } = served()
     expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(1)
     expect(err.join('\n')).toContain('answered 404')
+    expect(err.join('\n')).toContain('Run hypersona pull again in a moment')
+  })
+
+  it('says to save a package of your own first when it is not on ShapeHub yet (THU-1234)', async () => {
+    const { manifest } = app({ Item: 'pantry/Item' }, { developer: 'noor', publish: { name: 'pantry', version: '1.0.0', files: ['shapes/pantry.ttl'] } })
+    const { fake, err } = served()
+    expect(await runShapes(['shapes', 'pull', '--manifest', manifest], fake)).toBe(1)
+    expect(err.join('\n')).toContain('Save your own package first with hypersona publish --draft')
   })
 
   it('keeps two kinds with the same name apart by their package', async () => {

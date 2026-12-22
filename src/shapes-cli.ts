@@ -115,40 +115,47 @@ export function showHelp(io: ShapesIo, name: string | undefined): number {
   return 0
 }
 
-/** The address to send the publish credential to and the credential, or the exit code after saying what is missing. */
-function destination(base: string, io: ShapesIo): { token: string } | number {
-  if (!base) {
-    refuse(io, 'Give the service address with --base or HYPERSONA_BASE_URL.')
+/**
+ * The address to send the publish credential to and the credential, or the exit code after saying what is missing.
+ * The address is the one given with --base or HYPERSONA_BASE_URL, or the hosted service. A repository's hypersona.json
+ * never decides where the credential goes: one that names another service stops the command until the caller says so.
+ */
+function destination(given: string, manifest: Manifest | undefined, io: ShapesIo): { base: string, token: string } | number {
+  const service = withoutTrailingSlash(manifest?.service ?? '')
+  if (!given && service && service !== DEFAULT_BASE) {
+    refuse(io, `The manifest names the service ${service}. Say where your publish key goes with --base or HYPERSONA_BASE_URL.`)
     return 2
   }
+  const base = given || DEFAULT_BASE
   if (!safeAddress(base)) {
     refuse(io, `The service address must start with https://. Plain http is only for localhost and 127.0.0.1. Got ${base}`)
     return 2
   }
   const token = io.env['HYPERSONA_PUBLISH_TOKEN']
   if (!token) {
-    refuse(io, 'Set HYPERSONA_PUBLISH_TOKEN to a publish credential. Make one in the developer area.')
+    refuse(io, `Set HYPERSONA_PUBLISH_TOKEN to a publish key. You make one, signed in, at ${base}/admin/developer/publish-keys`)
     return 2
   }
-  return { token }
+  return { base, token }
 }
 
 /** A version of the caller's own: where it is and the credential that names its developer. */
-interface Owned { developer: string, slug: string, version: string, address: string, token: string }
+interface Owned { developer: string, slug: string, version: string, base: string, address: string, token: string }
 
 /**
  * The version that release and status act on: the manifest's package and version, or the ones named, at the address
  * under the developer name of the publish credential. Answers the exit code after saying what is missing.
  */
-async function ownVersion(command: string, manifestFile: string, named: string | undefined, version: string | undefined, base: string, io: ShapesIo): Promise<Owned | number> {
+async function ownVersion(command: string, manifestFile: string, named: string | undefined, version: string | undefined, given: string, io: ShapesIo): Promise<Owned | number> {
   if ((named === undefined) !== (version === undefined)) {
     refuse(io, `Give both --package and --version, or neither to ${command} the package under "publish" in the manifest.`)
     return 2
   }
   let slug = named
+  let manifest: Manifest | undefined
   if (slug === undefined) {
     // As for check and publish, the manifest names the package and never the address the credential goes to.
-    const manifest = readManifest(manifestFile, io)
+    manifest = readManifest(manifestFile, io)
     if (!manifest) return 2
     if (!manifest.publish) {
       refuse(io, `Give --package and --version, or describe the package under "publish" in ${manifestFile}.`)
@@ -157,19 +164,21 @@ async function ownVersion(command: string, manifestFile: string, named: string |
     slug = manifest.publish.name
     version = manifest.publish.version
   }
-  const to = destination(base, io)
+  const to = destination(given, manifest, io)
   if (typeof to === 'number') return to
+  const { base } = to
   // The version's address holds the developer name, which the service tells for the publish credential.
   const developer = await developerOf(base, to.token, io)
   if (!developer) return 1
   const address = `${base}/shapes/${encodeURIComponent(developer)}/${encodeURIComponent(slug)}/${encodeURIComponent(version!)}`
-  return { developer, slug, version: version!, address, token: to.token }
+  return { developer, slug, version: version!, base, address, token: to.token }
 }
 
 /** Fixes a draft as the published version: the manifest's package and version, or the ones named. */
-async function release(manifestFile: string, named: string | undefined, version: string | undefined, base: string, io: ShapesIo): Promise<number> {
-  const owned = await ownVersion('release', manifestFile, named, version, base, io)
+async function release(manifestFile: string, named: string | undefined, version: string | undefined, given: string, io: ShapesIo): Promise<number> {
+  const owned = await ownVersion('release', manifestFile, named, version, given, io)
   if (typeof owned === 'number') return owned
+  const { base } = owned
   let response: Response
   try {
     response = await io.fetch(owned.address, {
@@ -199,9 +208,10 @@ async function release(manifestFile: string, named: string | undefined, version:
 }
 
 /** Says whether a version of the caller's is a draft or published, and how to release a draft. */
-async function status(manifestFile: string, named: string | undefined, version: string | undefined, base: string, io: ShapesIo): Promise<number> {
-  const owned = await ownVersion('show', manifestFile, named, version, base, io)
+async function status(manifestFile: string, named: string | undefined, version: string | undefined, given: string, io: ShapesIo): Promise<number> {
+  const owned = await ownVersion('show', manifestFile, named, version, given, io)
   if (typeof owned === 'number') return owned
+  const { base } = owned
   let response: Response
   try {
     // The version's record is read by address like its files: no credential goes with it.
@@ -235,9 +245,7 @@ async function status(manifestFile: string, named: string | undefined, version: 
 }
 
 /** Checks or publishes the package in `file`, or the one the manifest describes when no file is given. */
-async function send(command: 'check' | 'publish', draft: boolean, file: string | undefined, manifestFile: string, base: string, io: ShapesIo): Promise<number> {
-  // The address comes from --base or HYPERSONA_BASE_URL only, never from the manifest: check and publish send the
-  // publish credential, and a repository's hypersona.json must not decide where it goes.
+async function send(command: 'check' | 'publish', draft: boolean, file: string | undefined, manifestFile: string, given: string, io: ShapesIo): Promise<number> {
   let manifest: Manifest | undefined
   if (file === undefined) {
     manifest = readManifest(manifestFile, io)
@@ -247,8 +255,9 @@ async function send(command: 'check' | 'publish', draft: boolean, file: string |
       return 2
     }
   }
-  const to = destination(base, io)
+  const to = destination(given, manifest, io)
   if (typeof to === 'number') return to
+  const { base } = to
   const turtle = manifest ? await manifestTurtle(manifestFile, manifest, base, to.token, io) : fileTurtle(file!, io)
   if (typeof turtle === 'number') return turtle
   return post(command, draft, base, to.token, turtle, io)
@@ -518,15 +527,11 @@ function init(file: string, options: Record<string, string>, base: string, io: S
     refuse(io, 'Give --developer and --package, in lowercase letters, numbers and hyphens.')
     return 2
   }
-  if (!base) {
-    refuse(io, 'Give the service address with --base or HYPERSONA_BASE_URL. Package addresses start with it.')
-    return 2
-  }
   if (existsSync(file)) {
     refuse(io, `${file} exists. Nothing was written.`)
     return 1
   }
-  writeFileSync(file, starter(base, developer, slug))
+  writeFileSync(file, starter(base || DEFAULT_BASE, developer, slug))
   done(io, `Wrote ${file}`)
   next(io, `edit it, then run \`hypersona check ${file}\``, 'shapes/first-package/')
   return 0
@@ -737,10 +742,10 @@ export async function pull(file: string, given: string, developerFlag: string | 
   // Every kind is fetched at once; what each gave is then written, or compared, in the manifest's order.
   const modules = await Promise.all(targets.map((target) => moduleOf(target, io)))
   const outdated: Target[] = []
-  let unread = 0
+  const unread: Target[] = []
   targets.forEach((target, i) => {
     const generated = modules[i]
-    if (generated === undefined) unread++
+    if (generated === undefined) unread.push(target)
     else if (check) {
       if (!same(target, generated)) outdated.push(target)
     }
@@ -750,17 +755,28 @@ export async function pull(file: string, given: string, developerFlag: string | 
     io.record?.({ service: base, pulled: written.map((one) => one.path), outdated: outdated.map((target) => target.out), lock: resolved })
     pulled({ check, targets, written, outdated, unread, lockWritten }, io)
   }
-  return unread + outdated.length === 0 ? 0 : 1
+  return unread.length + outdated.length === 0 ? 0 : 1
 }
 
-interface Target { binding: string, shape: string, out: string, where: NonNullable<ReturnType<typeof shapeAddress>> }
+interface Target {
+  binding: string
+  shape: string
+  out: string
+  where: NonNullable<ReturnType<typeof shapeAddress>>
+  /** True for a kind of the package under "publish", which ShapeHub holds only once it is saved or published. */
+  own: boolean
+}
 
 /** What pull says when run on its own: what it wrote, or what does not match, and the next step. */
 function pulled({ check, targets, written, outdated, unread, lockWritten }: { check: boolean, targets: Target[], written: Pulled[],
-  outdated: Target[], unread: number, lockWritten: string[] }, io: ShapesIo): void {
+  outdated: Target[], unread: Target[], lockWritten: string[] }, io: ShapesIo): void {
   const total = targets.length
-  if (unread) {
-    failed(io, `${unread} of ${count(total, 'binding')} could not be read from ShapeHub`)
+  if (unread.length > 0) {
+    failed(io, `${unread.length} of ${count(total, 'binding')} could not be read from ShapeHub`)
+    if (unread.some((target) => target.own)) {
+      fix(io, 'Save your own package first with `hypersona publish --draft`: its bindings come from the draft. If you just did, run `hypersona pull` again in a moment.', 'shapes/publish/')
+      return
+    }
     fix(io, 'Run `hypersona pull` again in a moment: a version released a moment ago can take a minute to reach every server.', 'apps/read-and-write/')
     return
   }
@@ -832,7 +848,9 @@ function targetOf(name: string, kind: string, { manifest, base, developer, resol
     refuse(io, `${shape}: ShapeHub addresses must start with https://. Plain http is only for localhost and 127.0.0.1.`)
     return undefined
   }
-  return { binding: name, shape, out, where }
+  const [pkg] = kind.split('/')
+  const own = manifest.publish?.name === pkg && !Object.hasOwn(manifest.dependencies ?? {}, pkg!)
+  return { binding: name, shape, out, where, own }
 }
 
 /** The binding module of one kind, from the schema and context ShapeHub serves, or undefined after saying why not. */

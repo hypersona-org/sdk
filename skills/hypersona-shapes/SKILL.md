@@ -23,23 +23,32 @@ A shape is a kind of document a person keeps in Hypersona, such as a to-do or a 
 
 List what ShapeHub holds with `GET {base}/shapes`, or the `shapes` tool over MCP. Read a candidate with `get_shape`: it answers the shape's description, fields and examples. If one fits, depend on it in `hypersona.json` under `dependencies` and stop here.
 
-## 2. Set up the manifest
+## 2. Ask the person for a publish key
 
-The package lives in the app's `hypersona.json` under `publish`, next to the app's other kinds:
+Do this before you write any shape. The app gets typed code for its own kinds only from a draft on ShapeHub, and saving a draft needs the person's publish key. Without one the work stops at step 8. Ask for both at once, then carry on with the steps below while they do it:
+
+1. **A developer name.** The person opens `{base}/admin/developer` and signs in. The first visit asks for the name. It is part of every address they publish and cannot change. They tell you the name.
+2. **A publish key.** The person opens `{base}/admin/developer/publish-keys`, chooses **Make a publish key** and how long it works, and copies it. It is shown once. They set it as `HYPERSONA_PUBLISH_TOKEN` in the shell you run commands in, never in the chat or in a file under source control. It can check and publish packages under their name, and cannot read anyone's data.
+
+`check`, `publish`, `release` and `status` send the key to `https://app.hypersona.org`. For another Hypersona, name it with `--base` or `HYPERSONA_BASE_URL`: a `service` in `hypersona.json` never decides where the key goes.
+
+## 3. Set up the manifest
+
+`npx hypersona init --publish <package> --developer <name>` writes `hypersona.json` with the package in it, and a first shape file. The package lives in the app's `hypersona.json` under `publish`, next to the app's other kinds:
 
 ```json
 {
   "$schema": "https://hypersona.org/schemas/hypersona.json/v1.json",
   "manifestVersion": 1,
   "developer": "noor",
-  "publish": { "name": "pantry", "version": "1.0.0", "files": ["shapes/pantry.ttl"] },
+  "publish": { "name": "pantry", "version": "1.0.0", "address": "shapehub", "files": ["shapes/pantry.ttl"] },
   "generate": { "kinds": { "Item": "pantry/Item" } }
 }
 ```
 
 The files write shapes with relative IRIs, such as `<#Item>`, and leave out the `hsd:Package` node: `hypersona build`, `check` and `publish` add it from the manifest, so the same files publish to staging and production.
 
-## 3. Pick the vocabulary
+## 4. Pick the vocabulary
 
 Every shape names a class with `hsd:targetClass`, and every field the property it writes with `hsd:path`. Take both from a vocabulary other people already use, so other apps, agents and tools understand the data without asking. Make up a term only for what no vocabulary has.
 
@@ -70,7 +79,7 @@ Rules for ohi.dev:
 
 A term you make up gets an address of the package's own, which stays the same from version to version: `https://shapehub.org/{developer}/{name}#{term}`, such as `<https://shapehub.org/noor/pantry#bestBefore>`, or the package's older address `{base}/shapes/{developer}/{name}#{term}` if its terms already use that. Never give it the version's `<#...>` address, or data written with one version stops matching the next.
 
-## 4. Write the shapes
+## 5. Write the shapes
 
 ```turtle
 @prefix hsd:    <https://hypersona.org/sdk/domain#> .
@@ -120,9 +129,9 @@ A term you make up gets an address of the package's own, which stays the same fr
 ```
 
 - **Descriptions** are `rdfs:comment` on a shape, a field or a choice list, at most 500 characters each. On a field, `sh:description` wins over `rdfs:comment` when both are there. Write one or two plain sentences: what it is, and what a value looks like.
-- Take the class and the paths from the vocabulary you picked in [step 3](#3-pick-the-vocabulary).
+- Take the class and the paths from the vocabulary you picked in [step 4](#4-pick-the-vocabulary).
 
-## 5. Add an example
+## 6. Add an example
 
 An example is a node of the shape's class, linked with `skos:example`. Its IRI starts with the version's address, so write it as `<#Item-example>`, and write any nested node inside it as `[ ... ]`. Give it a name with `rdfs:label` (at most 80 characters) and say what it shows with `rdfs:comment`: ShapeHub lists examples by name, and `get_shape` gives each one as a JSON-LD document an agent can copy.
 
@@ -137,7 +146,7 @@ An example is a node of the shape's class, linked with `skos:example`. Its IRI s
 
 A shape has at most 5 examples of at most 200 statements each. The check refuses an example that does not fit the shape (`example_does_not_fit`), with the reason.
 
-## 6. Add skills
+## 7. Add skills
 
 A skill is the rules an agent follows when it works with the shape: naming, units, what never to do. Attach it to a shape with `hsd:skill`, or to the whole package.
 
@@ -157,7 +166,7 @@ Never change the unit of an item that has one: add a new item instead.""" .
 
 For now `get_shape` gives no skills to any agent, the developer's own included. Each skill is served as `https://shapehub.org/{developer}/{name}@{version}/skills/{skill}/SKILL.md`, and at the older address `{base}/shapes/{developer}/{name}/{version}/skills/{skill}/SKILL.md`.
 
-## 7. Check
+## 8. Check
 
 ```shell
 npx hypersona check
@@ -180,7 +189,7 @@ It prints `✓` and the version's address when the package is fine, or `✗` and
 
 `npx hypersona build --base {base}` prints the Turtle that `check` sends, with every IRI resolved. Over MCP, `check_package` takes that Turtle and answers the same codes.
 
-## 8. Try it as a draft
+## 9. Try it as a draft
 
 ```shell
 npx hypersona publish --draft
@@ -189,7 +198,7 @@ npx hypersona pull
 
 A draft sits at the version's final address. Only the developer's own apps and agents can use it, and publishing the draft again replaces it, so try the kind in the app and change the files as often as needed. Data stored against an earlier draft stays readable; a write that no longer fits is refused with the reason.
 
-## 9. Release
+## 10. Release
 
 ```shell
 npx hypersona release
