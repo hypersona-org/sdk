@@ -137,7 +137,7 @@ Read the client ID from configuration, so the same code runs in both places, as 
 }
 ```
 
-Until Hypersona reviews the app, only the account that registered it and the people it invites by email can connect it: on the app's page in the developer area, **My circle** under Who can use it. Other accounts see a Hypersona page that says the app is not reviewed yet, and are not sent back to the app. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
+Until Hypersona reviews the app, only the account that registered it and the people it invites by email can connect it: on the app's page in the developer area, **People you invite** under Who can use it. Other accounts see a Hypersona page that says the app is not reviewed yet, and are not sent back to the app. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
 
 ## 4. Discover the server
 
