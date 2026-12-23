@@ -39,6 +39,9 @@ const LIVE_RETRY = 1_000
 const LIVE_RETRY_MAX = 60_000
 /** How often in a row a page tries again after another took the subscription it made room for. */
 const LIVE_ROOM_TRIES = 5
+/** A page whose own subscription was removed this often within `LIVE_REST` leaves the places to others for a while. */
+const LIVE_PUSHED = 2
+const LIVE_REST = 10 * 60_000
 /** On a first load, how long after its start the first rows show, and at most how long between later groups of them. */
 const SHOW_FIRST = 200
 const SHOW_NEXT = 2_000
@@ -1801,6 +1804,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return kept?.home === container && ends - Date.now() > LIVE_RENEW ? kept : undefined
   }
 
+  /** When this page's own subscription was found removed, the times of the last `LIVE_REST`. */
+  let pushedOut: number[] = []
+  const resting = () => {
+    pushedOut = pushedOut.filter(at => at > Date.now() - LIVE_REST)
+    return pushedOut.length >= LIVE_PUSHED
+  }
+
   /**
    * Subscribes. The server keeps a number of subscriptions per app, and every device that opens the app makes one, so
    * devices that are gone fill them until theirs end. When the server refuses, this removes the app's subscription
@@ -1809,13 +1819,17 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    *
    * Two pages that do this at the same moment can remove the same subscription, and then there is room for one of
    * them. `taken` says that this page was the other: the server holds one that was not there before.
+   *
+   * With more pages open than the server keeps places for, each would push out the next for good. A page that was
+   * pushed out itself a moment ago removes nothing, and `full` says that no place was free.
    */
-  const subscribeMakingRoom = async (endpoint: string, topic: string[], before: KeptSubscription | undefined): Promise<Subscription | 'taken'> => {
+  const subscribeMakingRoom = async (endpoint: string, topic: string[], before: KeptSubscription | undefined): Promise<Subscription | 'taken' | 'full'> => {
     try {
       return await client.lws.subscribe(endpoint, topic)
     }
     catch (error) {
       if (!(error instanceof LwsError) || error.status !== 422) throw error
+      if (resting()) return 'full'
       const held = await client.lws.subscriptions(endpoint).catch(() => [])
       const ends = (subscription: Subscription) => before?.url === subscription.url ? Number.NEGATIVE_INFINITY : Date.parse(subscription.expires ?? '') || Number.POSITIVE_INFINITY
       const first = [...held].sort((a, b) => ends(a) - ends(b))[0]
@@ -1827,9 +1841,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }
       catch (again) {
         if (!(again instanceof LwsError) || again.status !== 422) throw again
-        const now = await client.lws.subscriptions(endpoint).catch(() => [])
+        const now = await client.lws.subscriptionUrls(endpoint).catch(() => [])
         // Nobody took the place, so the refusal is for something else: the caller polls instead.
-        if (now.every(({ url }) => held.some(earlier => earlier.url === url))) throw again
+        if (now.every(url => held.some(earlier => earlier.url === url))) throw again
         return 'taken'
       }
     }
@@ -1839,7 +1853,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * Hears the home container, and the whole storage when the type search also finds rows elsewhere. The server only
    * sends what the grant may read.
    */
-  const subscription = async (found: Collection<T>): Promise<Subscription | 'taken' | undefined> => {
+  const subscription = async (found: Collection<T>): Promise<Subscription | 'taken' | 'full' | undefined> => {
     const kept = await rememberedSubscription(found.container)
     if (kept) return kept
     // A home looked up or remembered with this SDK knows both addresses; one remembered by an earlier one does not.
@@ -1848,7 +1862,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // The one it replaces, about to end or made for another home, would only lapse later.
     const before = await keptSubscription()
     const made = await subscribeMakingRoom(storage.notifications, [found.search === undefined ? found.container : storage.root], before)
-    if (made === 'taken') return made
+    if (typeof made === 'string') return made
     const remembered: KeptSubscription = { ...made, home: found.container }
     await store.set(liveKey, JSON.stringify(remembered)).catch(() => undefined)
     if (before !== undefined && before.url !== made.url) await client.lws.unsubscribe(before.url).catch(() => undefined)
@@ -1867,6 +1881,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const follows = () => channel !== undefined && leading === false
   /** How often in a row another page took the subscription this one made room for. */
   let taken = 0
+  /** Whether this page has had a stream on the subscription it holds, so that its end is news. */
+  let wasLive = false
 
   /** Opens the stream; when it ends, opens it again, after a longer wait each time it failed in a row. */
   const listen = async (waited: number): Promise<void> => {
@@ -1886,6 +1902,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         // Not at the same moment as the other page again.
         next *= 0.5 + crypto.getRandomValues(new Uint8Array(1))[0]! / 510
       }
+      else if (found === 'full') {
+        next = LIVE_RETRY_MAX
+      }
       else {
         const opened = Date.now()
         await client.lws.listen(found.url, heard, {
@@ -1893,6 +1912,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
           onOpen: () => {
             listening = true
             taken = 0
+            wasLive = true
             // Nothing is sent again for the time no stream was open.
             heardOther = true
             readSoon()
@@ -1905,7 +1925,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     catch (error) {
       if (error instanceof LwsError) {
         // Gone, or made for another grant or app: subscribe anew.
-        if (error.status === 404 || error.status === 406) await store.delete(liveKey).catch(() => undefined)
+        if (error.status === 404 || error.status === 406) {
+          if (error.status === 404 && wasLive) pushedOut.push(Date.now())
+          wasLive = false
+          await store.delete(liveKey).catch(() => undefined)
+        }
         else if (error.status === 429) next = Math.max(next, LIVE_RETRY_MAX / 2)
         // The server will not take a subscription (too many, a topic it refuses, another media type): poll instead.
         else if (error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408) return
