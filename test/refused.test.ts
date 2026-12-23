@@ -496,6 +496,7 @@ describe('refused changes and the other tabs', () => {
     const row = synced.insert(milk)
     await failed(synced, row.key)
     await until(() => refusedKeys().length === 1 && synced.pending() === 0, 'the list')
+    expect(device.values.get(`${copy} refused`)).toContain(TOO_LONG)
     release()
   })
 })
