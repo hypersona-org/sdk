@@ -30,8 +30,8 @@ export interface Kept<T> {
   /** What `retry` does. Empty when there is nothing to send again. */
   redo: Redo<T>[]
   conflict?: { key: string, kind: KeptConflict<T>['kind'], mine: Patch }
-  /** The idempotency key of the refused request, which starts with that of its change in the outbox. */
-  request?: string
+  /** The refused change, by its id in the outbox. */
+  change?: string
   /** The addresses of the rows named here by the key they had before they were stored. */
   addresses: [string, string][]
 }
@@ -61,6 +61,8 @@ export class RefusedChanges<T> {
   private readonly name: string
   private readonly locks: LockManager | undefined
   private readonly changed: () => void
+  /** The entries this tab saw on the device or put there: one of these that is gone was decided on in another tab. */
+  private readonly known = new Set<string>()
   private last: Promise<void> = Promise.resolve()
   private stopped = false
 
@@ -72,31 +74,36 @@ export class RefusedChanges<T> {
     this.changed = changed
   }
 
-  /** Every entry on the device, or nothing when it cannot be read. */
-  async load(): Promise<Kept<T>[] | undefined> {
-    await this.last
+  /**
+   * Every entry on the device, and whether another tab decided on a key that this one still has. Nothing when it
+   * cannot be read.
+   */
+  async load(): Promise<{ entries: Kept<T>[], decided: (key: KeptKey) => boolean } | undefined> {
+    const before = this.last
+    await before
     if (this.stopped) return undefined
-    return readList<T>(this.store, this.name).catch(() => undefined)
+    const entries = await readList<T>(this.store, this.name).catch(() => undefined)
+    // This tab changed the list while it was read: what was read is not how it is now.
+    if (this.last !== before) return this.load()
+    if (entries === undefined) return undefined
+    const there = new Set(entries.flatMap(keysOf).map(key => JSON.stringify(key)))
+    entries.forEach(entry => this.known.add(entry.id))
+    return { entries, decided: key => this.known.has(key[0]) && !there.has(JSON.stringify(key)) }
   }
 
-  /** Adds an entry, in the place of the one with its id. */
+  /** Adds an entry, in the place of the one with its id and of what other entries, also of other tabs, say of its rows. */
   put(kept: Kept<T>): void {
     // As it is now: the caller may go on changing its own.
     const entry = JSON.parse(JSON.stringify(kept)) as Kept<T>
-    this.edit(list => [...list.filter(one => one.id !== entry.id), entry])
+    const rows = new Set(keysOf(entry).map(([, key]) => key))
+    this.edit(list => [...without(list.filter(one => one.id !== entry.id), ([, key]) => rows.has(key)), entry], () => this.known.add(entry.id))
   }
 
   /** Takes keys out of their entries, and an entry with none left out of the list. */
   drop(keys: KeptKey[]): void {
     if (keys.length === 0) return
     const out = new Set(keys.map(key => JSON.stringify(key)))
-    const stays = (id: string, key: string) => !out.has(JSON.stringify([id, key]))
-    this.edit(list => list.flatMap((entry) => {
-      const { conflict, ...rest } = entry
-      const failures = entry.failures.filter(failure => stays(entry.id, failure.key))
-      const left = conflict !== undefined && stays(entry.id, conflict.key) ? { conflict } : {}
-      return failures.length === 0 && left.conflict === undefined ? [] : [{ ...rest, ...left, failures }]
-    }))
+    this.edit(list => without(list, key => out.has(JSON.stringify(key))))
   }
 
   /** Settles once every change so far reached the store, or could not. */
@@ -111,20 +118,37 @@ export class RefusedChanges<T> {
     await this.store.delete(this.name)
   }
 
-  private edit(change: (list: Kept<T>[]) => Kept<T>[]): void {
+  /** `done` runs once the list on the device is as `change` made it. */
+  private edit(change: (list: Kept<T>[]) => Kept<T>[], done: () => void = () => undefined): void {
     if (this.stopped) return
     this.last = this.last
       .then(() => alone(this.name, this.locks, async () => {
         if (this.stopped) return
         const list = await readList<T>(this.store, this.name)
         const next = change(list)
-        if (JSON.stringify(next) === JSON.stringify(list)) return
-        await writeList(this.store, this.name, next)
-        this.changed()
+        const same = JSON.stringify(next) === JSON.stringify(list)
+        if (!same) await writeList(this.store, this.name, next)
+        done()
+        if (!same) this.changed()
       }))
       // A full or refused store: this tab still has it in memory.
       .catch(() => undefined)
   }
+}
+
+/** Every key an entry names. */
+function keysOf<T>({ id, failures, conflict }: Kept<T>): KeptKey[] {
+  return [...failures.map(({ key }) => key), ...(conflict === undefined ? [] : [conflict.key])].map(key => [id, key])
+}
+
+/** The list without these keys, and without the entries that have none left. */
+function without<T>(list: Kept<T>[], out: (key: KeptKey) => boolean): Kept<T>[] {
+  return list.flatMap((entry) => {
+    const { conflict, ...rest } = entry
+    const failures = entry.failures.filter(failure => !out([entry.id, failure.key]))
+    const left = conflict !== undefined && !out([entry.id, conflict.key]) ? { conflict } : {}
+    return failures.length === 0 && left.conflict === undefined ? [] : [{ ...rest, ...left, failures }]
+  })
 }
 
 /** Moves what the sync `from` kept to the list of the sync `to`. */

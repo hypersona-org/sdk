@@ -1,5 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { LeaderElection, OnlineDetector } from '@tanstack/offline-transactions'
+import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
 import { openSync } from '../src/sync.js'
@@ -105,7 +105,9 @@ beforeEach(() => {
   fake = new FakeHypersona()
   allow()
   client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
-    if (fake.offline || refusal === undefined || init?.method !== refusal.method) return fake.fetch(input, init)
+    // A search is a POST too, and is let through.
+    const searches = String(input).includes('/types/search')
+    if (fake.offline || refusal === undefined || init?.method !== refusal.method || searches) return fake.fetch(input, init)
     return new Response(JSON.stringify({ status: 422, detail: refusal.detail }), { status: 422, headers: { 'Content-Type': 'application/problem+json' } })
   } })
   device = new MemoryStore()
@@ -140,6 +142,27 @@ describe('a change the server refused, after a reload', () => {
     const later = await reload(after)
     expect(later.failures()).toEqual([])
     expect(saved()).toEqual(['Buy milk'])
+  })
+
+  it('sends it again when the app asks as soon as it hears of the refusal', async () => {
+    const synced = tab()
+    await synced.ready
+    refuse('POST')
+    let asked = 0
+    const stop = synced.onStatus(() => {
+      const [failure] = synced.failures()
+      if (failure === undefined || asked > 0) return
+      asked++
+      allow()
+      synced.retry(failure.key)
+    })
+    synced.insert(milk)
+    await until(() => saved().length === 1 && synced.pending() === 0, 'the write')
+    stop()
+    await pause(50)
+    expect(names(synced)).toEqual(['Buy milk'])
+    expect(synced.failures()).toEqual([])
+    expect(asked).toBe(1)
   })
 
   it('makes a change again on the row as it is now, also one that takes a property out', async () => {
@@ -469,6 +492,130 @@ describe('refused changes and the other tabs', () => {
     await until(() => other.failures().length === 0, 'the other to hear of it')
     await until(() => other.pending() === 0, 'the write')
     expect(saved()).toEqual(['Buy milk'])
+  })
+
+  it('keeps a refused row when a tab opens at the moment it is refused', async () => {
+    // Listing the device and removing a change from the outbox take a moment, as on a phone.
+    const slow = (adapter: MemoryStore, step: 'keys' | 'delete', ms: number): StorageAdapter => ({
+      get: adapter.get, set: adapter.set, clear: adapter.clear,
+      keys: async () => { if (step === 'keys') await pause(ms); return adapter.keys() },
+      delete: async (key: string) => { if (step === 'delete') await pause(ms); await adapter.delete(key) },
+    })
+    const first = tab({ outbox: slow(outbox, 'delete', 15) })
+    await first.ready
+    refuse('POST')
+    const other = tab({ store: slow(device, 'keys', 60), outbox: slow(outbox, 'delete', 15) })
+    first.insert(milk)
+    await first.ready
+    await until(() => first.failures().length === 1, 'the refusal')
+    await other.ready
+    await pause(300)
+    const onDevice = refusedKeys().length
+    const inOutbox = [...outbox.values.keys()].filter(key => key.includes('tx:')).length
+    first.close()
+    other.close()
+    await pause(30)
+    const next = tab()
+    await next.ready
+    await pause(100)
+    expect({ onDevice, inOutbox, afterReload: next.failures().length, saved: saved() }).toEqual({ onDevice: 1, inOutbox: 0, afterReload: 1, saved: [] })
+  })
+
+  it('tells the tab whose change was refused that another tab retried it', async () => {
+    const [first, other] = [tab(), tab()]
+    await Promise.all([first.ready, other.ready])
+    refuse('POST')
+    const row = first.insert(milk)
+    await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+    await pause(100)
+    allow()
+    other.retry(row.key)
+    await until(() => saved().length === 1 && other.pending() === 0, 'the write')
+    await pause(400)
+    const still = first.failures().length
+    const key = first.failures()[0]?.key
+    if (key !== undefined) { first.retry(key); await pause(400) }
+    expect({ still, saved: saved() }).toEqual({ still: 0, saved: ['Buy milk'] })
+  })
+
+  it('tells the tab whose change was refused that another tab dismissed it', async () => {
+    const [first, other] = [tab(), tab()]
+    await Promise.all([first.ready, other.ready])
+    refuse('POST')
+    const row = first.insert(milk)
+    await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+    await pause(100)
+    other.dismiss(row.key)
+    await pause(400)
+    expect(first.failures()).toEqual([])
+  })
+
+  it('stores a new row once when two tabs send it again at the same moment', async () => {
+    const [first, other] = [tab(), tab()]
+    await Promise.all([first.ready, other.ready])
+    refuse('POST')
+    const row = first.insert(milk)
+    await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+    await pause(100)
+    allow()
+    first.retry(row.key)
+    other.retry(row.key)
+    await until(() => first.pending() === 0 && other.pending() === 0, 'the writes')
+    await pause(200)
+    expect(saved()).toEqual(['Buy milk'])
+    expect([first, other].map(one => [names(one), one.failures()])).toEqual([[['Buy milk'], []], [['Buy milk'], []]])
+    expect(refusedKeys()).toEqual([])
+  })
+
+  it('keeps one refusal of a row that two tabs were refused', async () => {
+    const [first, other] = [tab(), tab()]
+    await Promise.all([first.ready, other.ready])
+    refuse('POST')
+    const row = first.insert(milk)
+    await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+    await pause(100)
+    first.retry(row.key)
+    other.retry(row.key)
+    await until(() => first.pending() === 0 && other.pending() === 0, 'the writes')
+    await pause(200)
+    first.dismiss(row.key)
+    await pause(200)
+    expect(other.failures()).toEqual([])
+    expect(refusedKeys()).toEqual([])
+  })
+
+  it('waits with a retry while it sends the one of a page that died', async () => {
+    let dead = false
+    const dying: DeviceStore = {
+      get: device.get, keys: device.keys,
+      set: async (key, value) => { if (!dead) await device.set(key, value) },
+      delete: async (key) => { if (!dead) await device.delete(key) },
+    }
+    const [first, other] = [tab({ store: dying }), tab()]
+    await Promise.all([first.ready, other.ready])
+    refuse('POST')
+    const row = first.insert(milk)
+    await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+    await pause(100)
+    fake.offline = true
+    // It dies with its retry in the outbox, before it took the entry off the device.
+    dead = true
+    first.retry(row.key)
+    await until(() => [...outbox.values.keys()].some(key => key.includes('tx:')), 'the retry to be kept')
+    first.close()
+    await pause(30)
+    other.retryNow()
+    await until(() => names(other).length === 1, 'the change it took over')
+    expect(other.failures()).toHaveLength(1)
+    other.retry(row.key)
+    allow()
+    fake.offline = false
+    other.retryNow()
+    await until(() => saved().length === 1 && other.pending() === 0, 'the write')
+    await pause(200)
+    expect(saved()).toEqual(['Buy milk'])
+    expect(other.failures()).toEqual([])
+    expect(refusedKeys()).toEqual([])
   })
 
   it('leaves none on the device after a disconnect, also not from the other tab', async () => {
