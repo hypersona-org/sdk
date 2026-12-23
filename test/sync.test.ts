@@ -182,6 +182,22 @@ describe('offline-first sync (fixture server)', () => {
     expect(JSON.parse(fake.resources.get(resource)!.body)).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
   })
 
+  it('keeps showing an item with a choice it does not know, and saves that choice back unchanged', async () => {
+    const waiting = 'https://shapehub.org/noor/todo/1.9.0#Waiting'
+    const synced = sync()
+    await synced.ready
+    synced.insert(milk)
+    await synced.flush()
+    const [resource, saved] = stored()[0]!
+    fake.update(resource, JSON.stringify({ ...JSON.parse(saved.body), actionStatus: waiting }))
+    await synced.refresh()
+    expect(rows(synced).map(row => row.data)).toEqual([{ ...milk, actionStatus: waiting }])
+
+    synced.update(rows(synced)[0]!.key, { name: 'Buy oat milk' })
+    await synced.flush()
+    expect(JSON.parse(fake.resources.get(resource)!.body)).toMatchObject({ name: 'Buy oat milk', actionStatus: waiting })
+  })
+
   it('keeps its device copy in memory when the page has no IndexedDB or localStorage', async () => {
     const synced = sync({ store: undefined })
     await synced.ready

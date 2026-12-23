@@ -288,6 +288,8 @@ Other answers:
 
 In the SDK: a non-OK storage answer is `LwsError` (`status`, `code`, and `problem` with `type`, `instance`, `retryAfter` and `detail`); a failed pre-check before sending is `ClientViolationError`; a stored document that does not fit the binding is `ShapeMismatchError`; an OAuth failure is `OAuthError` (`code`). None of their messages contain a token, code or verifier.
 
+A choice your generated type does not know, such as a status a newer version of the kind added, is no error. The item is read with the full address of that choice as its value, although the TypeScript type lists the short names only, and an update writes it back unchanged. So never index a table of labels with a choice without a fallback: show the item with the last part of the address (after `#` or `/`), and offer the choices you know. Run `npx hypersona pull` after moving to the newer version to get its choices.
+
 ## 8. Connect an agent over MCP
 
 The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Hypersona accepts these agents today, each by the client metadata document it publishes: Claude, Claude Code, ChatGPT, Codex, VS Code, Zed, goose, opencode and Cursor (in `mcp.json`, set `"auth": {"CLIENT_ID": "https://cursor.com/oauth/mcp-client.json"}`). Any other agent gets `invalid_client`; Gemini CLI cannot connect yet. The person connects, signs in, picks a persona and approves on the consent screen.
