@@ -12,7 +12,7 @@ A shape is a kind of document a person keeps in Hypersona, such as a to-do or a 
 ## Rules
 
 - Reuse before you write. A listed shape that fits loosely is better than a new one that fits exactly.
-- A published version never changes. Change something by publishing a new version. A new class or a new parent is a new major version.
+- A published version never changes. Change something by publishing a new version. A new class or a new parent is a new major version, and so is a required field that goes, is new, or was optional before. An optional field may come or go in a minor version.
 - Describe every shape and every field. People read the descriptions on ShapeHub, and agents read them in `get_shape`.
 - Give every shape an example. The check validates it against the shape, and agents copy it.
 - Put rules an agent must follow in a skill, not in a description. A description says what something is; a skill says what to do.
