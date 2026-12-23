@@ -164,10 +164,14 @@ export interface Collection<T> {
   /**
    * Reads every member. Members that hold no node of this shape's class are skipped, as are members that are not RDF
    * or cannot be parsed; `options.skipped` hears of each. A member that is of this class but invalid (missing required
-   * value, status outside the enumeration) makes the call reject with a ShapeMismatchError, so stored data is never
-   * silently dropped.
+   * value, text where a choice belongs) makes the call reject with a ShapeMismatchError, so stored data is never
+   * silently dropped. A choice the binding does not know reads as its address (see `read`).
    */
   list(options?: ListOptions): Promise<Entity<T>[]>
+  /**
+   * Reads one document. A choice the binding has no short name for, such as one a newer version of the shape added, reads
+   * as its full address although the generated type lists the short names only. `update` writes it back unchanged.
+   */
   read(resource: string): Promise<Entity<T>>
   /** Reads the resource again only when it changed since `etag`. */
   readIfChanged(resource: string, etag: string): Promise<Entity<T> | 'unchanged'>
@@ -448,9 +452,12 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     return body
   }
 
-  const write = (data: T, id: string, rest?: Rest): { text: string } => {
+  /** `before` is the data the document held: a choice it holds that the binding does not know is not refused when it is written back. */
+  const write = (data: T, id: string, rest?: Rest, before?: T): { text: string } => {
     const body = document(data, id, rest)
-    const violations = [...tooShort(binding, body), ...notDecimal(binding, body), ...(wiring.validate?.(body) ?? [])]
+    const unknown = unknownChoices(binding.properties, before)
+    const violations = [...tooShort(binding, body), ...notDecimal(binding, body),
+      ...(wiring.validate?.(body) ?? []).filter(violation => !unknown.has(valueAt(body, violation.path)))]
     if (violations.length > 0) {
       throw new ClientViolationError(violations)
     }
@@ -560,7 +567,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     },
     async update(entity, data) {
       // Nodes of this document are written as `#fragments` of it, as they would be in a new one.
-      const { text } = write(data, entity.id === entity.resource ? '' : entity.id, entity.rest === undefined ? undefined : restFor(entity.rest, entity.resource))
+      const { text } = write(data, entity.id === entity.resource ? '' : entity.id, entity.rest === undefined ? undefined : restFor(entity.rest, entity.resource), entity.data)
       const etag = await lws.replace(entity.resource, text, JSON_LD, entity.etag, [binding.iri])
       return { resource: entity.resource, id: entity.id, etag, data, ...kept(await written(entity.resource, text, entity.rest)), raw: { text, mediaType: JSON_LD } }
     },
@@ -710,7 +717,7 @@ function readNode(triples: Triple[], node: Term, properties: Readonly<Record<str
     }
     const decoded = found.map(object => property.kind === 'node'
       ? readNode(triples, object, property.properties ?? {}, resource)
-      : decode(name, property.kind, property.values, object.value, resource))
+      : decode(name, property, object, resource))
     data[name] = property.many ? decoded : decoded[0]
   }
   return data
@@ -911,8 +918,9 @@ function trimTrailingSlashes(value: string): string {
   return value.slice(0, end)
 }
 
-function decode(name: string, kind: string, values: Readonly<Record<string, string>> | undefined, value: string, resource: string): unknown {
-  switch (kind) {
+function decode(name: string, property: PropertyBinding, object: Term, resource: string): unknown {
+  const { value } = object
+  switch (property.kind) {
     case 'string':
     case 'date':
     case 'dateTime':
@@ -925,15 +933,32 @@ function decode(name: string, kind: string, values: Readonly<Record<string, stri
     case 'number':
       return Number(value)
     case 'enum': {
-      const short = choiceNamed(values ?? {}, value)
-      if (short === undefined) {
-        throw new ShapeMismatchError('outside-enumeration', `${resource} holds ${value} for ${name}, which is outside the shape's enumeration`)
+      const short = choiceNamed(property.values ?? {}, value)
+      if (short !== undefined) return short
+      // An address the binding does not know may be a choice of a newer version: the item stays, with the address as its value.
+      if (object.kind !== 'iri') {
+        throw new ShapeMismatchError('outside-enumeration', `${resource} holds ${value} for ${name}, which is no choice of the shape's enumeration`)
       }
-      return short
+      return value
     }
     default:
-      throw new Error(`${name} has unknown kind ${kind}`)
+      throw new Error(`${name} has unknown kind ${property.kind}`)
   }
+}
+
+/** The choices in `data` that the binding has no short name for, so `decode` gave their address. */
+function unknownChoices(properties: Readonly<Record<string, PropertyBinding>>, data: unknown): Set<unknown> {
+  const fields = (data ?? {}) as Record<string, unknown>
+  return new Set(Object.entries(properties).flatMap(([name, property]) => {
+    const values = [fields[name]].flat().filter(value => value !== undefined)
+    if (property.kind === 'node') return values.flatMap(value => [...unknownChoices(property.properties ?? {}, value)])
+    return property.kind === 'enum' ? values.filter(value => !Object.hasOwn(property.values ?? {}, value as string)) : []
+  }))
+}
+
+/** The value a violation's `path` points at, such as `actionStatus` or `steps/0/unit`. */
+function valueAt(body: Record<string, unknown>, path: string): unknown {
+  return path.split('/').reduce<unknown>((at, key) => (at as Record<string, unknown> | undefined)?.[key], body)
 }
 
 /** The folder an app keeps a shape in, and what it still owes the server before it writes there. */
