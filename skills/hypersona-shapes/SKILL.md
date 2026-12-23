@@ -187,7 +187,7 @@ It prints `✓` and the version's address when the package is fine, or `✗` and
 | `no_description` (hint) | Shapes without a description. |
 | `no_example` (hint) | Shapes without an example. |
 
-`npx hypersona build --base {base}` prints the Turtle that `check` sends, with every IRI resolved. Over MCP, `check_package` takes that Turtle and answers the same codes.
+`npx hypersona build --base {base}` prints the Turtle that `check` sends, with every IRI resolved. That Turtle writes a version with a slash, `/{version}#{Name}`, the form a package is registered in; write `@{version}#{Name}` everywhere else. Over MCP, `check_package` takes that Turtle and answers the same codes.
 
 ## 9. Try it as a draft
 

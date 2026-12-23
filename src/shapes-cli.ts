@@ -1,4 +1,4 @@
-import { registered, shapeHubOf, slashForm } from './shape-iri.js'
+import { atForm, registered, shapeHubOf, slashForm } from './shape-iri.js'
 import { existsSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
 import { assemblePackage, packageAddress, parseManifest, resolveKind, withoutTrailingSlash, type Manifest } from './manifest.js'
@@ -203,7 +203,7 @@ async function release(manifestFile: string, named: string | undefined, version:
   const address = body.address ?? owned.address
   io.record?.({ package: owned.slug, version: owned.version, address, status: 'published', reviewed: body.review === 'reviewed' })
   done(io, `Released ${owned.slug} ${owned.version}`)
-  detail(io, address)
+  detail(io, atForm(address))
   detail(io, body.review === 'reviewed'
     ? 'It never changes from here. Hypersona reviewed it, so it is listed for everyone.'
     : 'It never changes from here. Anyone with its address can use it now. It is listed for everyone after Hypersona reviews it.')
@@ -234,13 +234,13 @@ async function status(manifestFile: string, named: string | undefined, version: 
   io.record?.({ package: owned.slug, version: owned.version, address, status: body.status ?? null, reviewed: body.reviewed === true })
   if (body.status === 'draft') {
     done(io, `${name} is a draft`)
-    detail(io, address)
+    detail(io, atForm(address))
     detail(io, 'Only your own account can use it, and publishing it with --draft again replaces it.')
     next(io, `\`hypersona release --package ${owned.slug} --version ${owned.version}\` fixes it for good`, 'shapes/versions/')
     return 0
   }
   done(io, `${name} is published`)
-  detail(io, address)
+  detail(io, atForm(address))
   detail(io, body.reviewed === true
     ? 'It never changes. Hypersona reviewed it, so it is listed for everyone.'
     : 'It never changes. Anyone with its address can use it. It is listed for everyone after Hypersona reviews it.')
@@ -498,7 +498,8 @@ function changes(result: Report, io: ShapesIo): void {
 
 /** What a check would do, or what a publish did: the first line, then the lines under it. */
 function outcome(result: Report, published: boolean, name: string): string[] {
-  const { address, draft, replacesDraft } = result
+  const { draft, replacesDraft } = result
+  const address = atForm(result.address ?? '')
   if (!published) {
     if (draft) return [`${name} is fine`, `It would ${replacesDraft ? 'replace your draft' : 'be saved as a draft'} at ${address}`]
     return [`${name} is fine`, `It would be published at ${address}${replacesDraft ? ', in place of your draft there' : ''}`]
@@ -678,7 +679,7 @@ function build(manifestFile: string, given: string, developerFlag: string | unde
     mkdirSync(dirname(out), { recursive: true })
     writeFileSync(out, turtle)
     done(io, `Wrote ${out}`)
-    detail(io, `for ${packageAddress(base, developer, manifest.publish).address}`)
+    detail(io, `for ${atForm(packageAddress(base, developer, manifest.publish).address)}`)
   }
   else {
     io.out(turtle)

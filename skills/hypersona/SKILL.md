@@ -335,9 +335,9 @@ A worked example, a reading log for developer name `noor`:
 @prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
 @prefix schema: <https://schema.org/> .
-@prefix log:    <{base}/shapes/noor/reading-log/1.0.0#> .
+@prefix log:    <https://shapehub.org/noor/reading-log/1.0.0#> .
 
-<{base}/shapes/noor/reading-log> a hsd:Package ;
+<https://shapehub.org/noor/reading-log> a hsd:Package ;
     hsd:slug "reading-log" ;
     hsd:packageVersion "1.0.0" ;
     rdfs:label "Reading log" ;
@@ -362,7 +362,7 @@ log:Reading-finished a hsd:Property ;
     hsd:maxCount 1 .
 ```
 
-Then `create_resource` with `shape` `{base}/shapes/noor/reading-log@1.0.0#Reading`, `mediaType` `text/turtle` and content `<> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .` (`<>` is the new resource itself)
+Then `create_resource` with `shape` `https://shapehub.org/noor/reading-log@1.0.0#Reading`, `mediaType` `text/turtle` and content `<> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .` (`<>` is the new resource itself)
 
 ## Check your work
 
