@@ -618,6 +618,95 @@ describe('refused changes and the other tabs', () => {
     expect(refusedKeys()).toEqual([])
   })
 
+  it('keeps a refusal when the page dies between marking the change as refused and taking it out of the outbox', async () => {
+    let dead = false
+    const gone = <R>(step: () => R): R => {
+      if (dead) throw new Error('the page is gone')
+      return step()
+    }
+    const dying: StorageAdapter = {
+      get: async key => gone(() => outbox.values.get(key) ?? null),
+      keys: async () => gone(() => [...outbox.values.keys()]),
+      clear: async () => gone(() => outbox.values.clear()),
+      set: async (key, value) => {
+        gone(() => outbox.values.set(key, value))
+        if (value.includes('rejection-pending')) dead = true
+      },
+      delete: async (key) => { gone(() => outbox.values.delete(key)) },
+    }
+    const first = tab({ outbox: dying })
+    await first.ready
+    refuse('POST')
+    first.insert(milk)
+    await until(() => dead, 'the mark')
+    first.close()
+    await pause(30)
+    expect(refusedKeys()).toHaveLength(1)
+    // A real device takes a few milliseconds for each step.
+    const slow: StorageAdapter = {
+      get: key => pause(3).then(() => outbox.get(key)),
+      set: (key, value) => pause(3).then(() => outbox.set(key, value)),
+      delete: key => pause(20).then(() => outbox.delete(key)),
+      keys: outbox.keys,
+      clear: outbox.clear,
+    }
+    const next = tab({ outbox: slow })
+    await next.ready
+    await pause(300)
+    expect({ shown: next.failures().map(failure => failure.wanted?.data.name), onDevice: refusedKeys().length }).toEqual({ shown: ['Buy milk'], onDevice: 1 })
+    allow()
+    next.retry(next.failures()[0]!.key)
+    await until(() => saved().length === 1 && next.pending() === 0, 'the write')
+    expect(saved()).toEqual(['Buy milk'])
+  })
+
+  it('asks again with one timer for two rows of a page that died, while offline', async () => {
+    let dead = false
+    const dying: DeviceStore = {
+      get: device.get, keys: device.keys,
+      set: async (key, value) => { if (!dead) await device.set(key, value) },
+      delete: async (key) => { if (!dead) await device.delete(key) },
+    }
+    const [first, other] = [tab({ store: dying }), tab()]
+    await Promise.all([first.ready, other.ready])
+    refuse('POST')
+    const rows = [first.insert(milk), first.insert({ ...milk, name: 'Buy bread' })]
+    await until(() => first.failures().length === 2 && other.failures().length === 2, 'both')
+    await pause(100)
+    fake.offline = true
+    dead = true
+    rows.forEach(row => first.retry(row.key))
+    await until(() => [...outbox.values.keys()].filter(key => key.includes('tx:')).length === 2, 'the retries to be kept')
+    first.close()
+    await pause(30)
+    other.retryNow()
+    await until(() => names(other).length === 2, 'the changes it took over')
+    const real = globalThis.setTimeout
+    let started = 0
+    const perRound: number[] = []
+    globalThis.setTimeout = ((run: () => void, ms?: number, ...rest: unknown[]) => {
+      if (ms === 100) started++
+      return real(run, ms, ...rest)
+    }) as never
+    try {
+      other.failures().forEach(failure => other.retry(failure.key))
+      for (let i = 0; i < 12; i++) {
+        await new Promise(resolve => real(resolve, 105))
+        perRound.push(started)
+        started = 0
+      }
+    }
+    finally {
+      globalThis.setTimeout = real
+    }
+    expect(Math.max(...perRound.slice(1)), perRound.join(' ')).toBeLessThanOrEqual(2)
+    allow()
+    fake.offline = false
+    other.retryNow()
+    await until(() => saved().length === 2 && other.pending() === 0, 'the writes')
+    expect(saved()).toEqual(['Buy bread', 'Buy milk'])
+  })
+
   it('leaves none on the device after a disconnect, also not from the other tab', async () => {
     const [first, other] = [tab(), tab()]
     await Promise.all([first.ready, other.ready])

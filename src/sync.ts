@@ -1319,8 +1319,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return here
   }
 
-  /** Whether the outbox still has the refused change, or already the one that takes its place: what it sends decides. */
+  /**
+   * Whether the outbox still has the refused change, or already the one that takes its place: what it sends decides.
+   * One marked as refused is only taken out, not sent: a page can close between the mark and that.
+   */
   const inOutbox = (waiting: OfflineTransaction[], entry: Kept<T>, key: string): boolean => waiting.some((change) => {
+    if (change.outboxPhase === 'rejection-pending') return false
     const { replaces } = change.metadata as { replaces?: KeptKey[] }
     return entry.change === change.id || replaces?.some(([id, name]) => id === entry.id && name === key)
   })
@@ -1394,6 +1398,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** Rows to retry once nothing of them is being sent. */
   const again = new Set<string>()
+  /** One timer for all of them: a timer for each would start as many again for every row that waits. */
+  let asking: ReturnType<typeof setTimeout> | undefined
   const retryAgain = () => {
     const keys = [...again]
     again.clear()
@@ -1425,7 +1431,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // Likewise one of an earlier page, which is not counted as queued here.
     if (kept.redo.some(isBeingSent)) {
       again.add(given)
-      setTimeout(retryAgain, 100)
+      asking ??= setTimeout(() => {
+        asking = undefined
+        retryAgain()
+      }, 100)
       return
     }
     const isGone = (redo: Redo<T>) => (redo.type === 'update' || redo.type === 'delete') && !rows.has(current(redo.key))
