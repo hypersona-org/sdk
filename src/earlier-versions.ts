@@ -6,6 +6,7 @@
  * another version, and a disconnect removes that too.
  */
 import type { StorageAdapter } from '@tanstack/offline-transactions'
+import { moveRefused, refusedName } from './refused.js'
 import { compatibleWith } from './shape-iri.js'
 import { closedQueue, leaderName, queueOf, scoped, sequentially } from './tab-outbox.js'
 
@@ -51,7 +52,7 @@ export async function takeOverOtherVersions(parts: SyncParts, places: Places): P
   await sequentially(await otherVersions(parts, places), async (other) => {
     // The changes first: a page that closes in between leaves the copy for the next one.
     if (places.outbox !== undefined) await takeChanges(other, name, places.outbox, places.locks)
-    await whenClosed(other, places.locks, () => takeCopy(other, name, places.store))
+    await whenClosed(other, places.locks, () => takeCopy(other, name, places))
   })
 }
 
@@ -118,7 +119,7 @@ function renamed(text: string, other: string, name: string): string {
 }
 
 /** The copy, unless this version has one. Its rows were read by another binding, so each is marked to be read again. */
-async function takeCopy(other: string, name: string, store: Places['store']): Promise<void> {
+async function takeCopy(other: string, name: string, { store, locks }: Places): Promise<void> {
   const text = await store.get(other)
   if (text !== null && await store.get(name) === null) {
     const copy = parsed<{ rows?: object[] }>(text)
@@ -126,6 +127,7 @@ async function takeCopy(other: string, name: string, store: Places['store']): Pr
   }
   const live = await store.get(liveName(other))
   if (live !== null && await store.get(liveName(name)) === null) await store.set(liveName(name), live)
+  await moveRefused(store, other, name, locks)
   await store.delete(other)
   await store.delete(liveName(other))
 }
@@ -137,6 +139,7 @@ export async function forgetOtherVersions(parts: SyncParts, places: Places): Pro
     if (places.outbox !== undefined) await scoped(places.outbox, other).clear()
     await places.store.delete(other)
     await places.store.delete(liveName(other))
+    await places.store.delete(refusedName(other))
   })
   return others
 }

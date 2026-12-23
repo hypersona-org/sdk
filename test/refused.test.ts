@@ -1,0 +1,543 @@
+import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import type { LeaderElection, OnlineDetector } from '@tanstack/offline-transactions'
+import { createClient } from '../src/index.js'
+import type { Client } from '../src/client.js'
+import { openSync } from '../src/sync.js'
+import type { DeviceStore, Synced, SyncOptions } from '../src/sync.js'
+import type { Todo } from '../src/generated/todo.js'
+import { todoShape } from '../src/generated/todo.js'
+import { BASE, FakeHypersona, PERSONA } from './fake-hypersona.js'
+import { webLocks } from './web-locks.js'
+
+// What the server refused, and what lost to a change made elsewhere, is still there after a reload (THU-848, SDK-13).
+// Against test/fake-hypersona.ts, a fixture: nothing here is evidence about real authorization.
+
+const milk: Todo = { name: 'Buy milk', actionStatus: 'PotentialActionStatus', dateCreated: '2026-11-17T16:00:00.000Z' }
+const TOO_LONG = 'The name is too long for this shape'
+
+class MemoryStore {
+  readonly values = new Map<string, string>()
+  get = async (key: string) => this.values.get(key) ?? null
+  set = async (key: string, value: string) => void this.values.set(key, value)
+  delete = async (key: string) => void this.values.delete(key)
+  keys = async () => [...this.values.keys()]
+  clear = async () => this.values.clear()
+}
+
+function online(): OnlineDetector {
+  const listeners = new Set<() => void>()
+  return {
+    subscribe: (listener) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    },
+    notifyOnline: () => listeners.forEach(listener => listener()),
+    isOnline: () => true,
+    dispose: () => listeners.clear(),
+  }
+}
+
+/** A tab that keeps no outbox. */
+const follower: LeaderElection = {
+  requestLeadership: async () => false,
+  releaseLeadership: () => undefined,
+  isLeader: () => false,
+  onLeadershipChange: () => () => undefined,
+}
+
+let fake: FakeHypersona
+let client: Client
+let device: MemoryStore
+let outbox: MemoryStore
+const open: Synced<Todo>[] = []
+
+function tab(options: SyncOptions<Todo> = {}, iri = todoShape.iri): Synced<Todo> {
+  const synced = openSync(client, { ...todoShape, iri }, { container: 'Todos', store: device, outbox, onlineDetector: online(), refreshEvery: 0, live: false, ...options })
+  open.push(synced)
+  synced.ready.catch(() => undefined)
+  return synced
+}
+const pause = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
+async function until(check: () => boolean, what: string) {
+  for (let i = 0; i < 400; i++) {
+    if (check()) return
+    await pause(10)
+  }
+  throw new Error(`Timed out waiting for ${what}`)
+}
+const documents = () => [...fake.resources].filter(([, resource]) => resource.kind === 'data')
+const saved = () => documents().map(([, resource]) => (JSON.parse(resource.body) as Todo).name).sort()
+const names = (synced: Synced<Todo>) => [...synced.rows.values()].map(row => row.data.name).sort()
+const refusedKeys = () => [...device.values.keys()].filter(key => key.endsWith(' refused'))
+/** Refuses every request of this method, until `allow()`. */
+let refusal: { method: string, detail: string } | undefined
+const refuse = (method: string, detail = TOO_LONG) => {
+  refusal = { method, detail }
+}
+const allow = () => {
+  refusal = undefined
+}
+const failed = (synced: Synced<Todo>, key: string) => until(() => synced.status(key) === 'failed', 'the refusal')
+const isSynced = (synced: Synced<Todo>, key: string) => until(() => synced.status(key) === 'synced' && synced.pending() === 0, 'the write to be stored')
+
+/** A tab with one stored row, whose device copy is saved. */
+async function withRow(options: SyncOptions<Todo> = {}) {
+  const synced = tab(options)
+  await synced.ready
+  const first = synced.insert(milk)
+  await until(() => synced.currentKey(first.key) !== first.key, 'the new key')
+  await pause(250)
+  return { synced, key: synced.currentKey(first.key) }
+}
+
+/** The page is closed once its device copy is saved, and opened again. */
+async function reload(synced: Synced<Todo>, options: SyncOptions<Todo> = {}) {
+  await pause(250)
+  synced.close()
+  await pause(30)
+  const next = tab(options)
+  await next.ready
+  return next
+}
+
+beforeEach(() => {
+  webLocks()
+  fake = new FakeHypersona()
+  allow()
+  client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+    if (fake.offline || refusal === undefined || init?.method !== refusal.method) return fake.fetch(input, init)
+    return new Response(JSON.stringify({ status: 422, detail: refusal.detail }), { status: 422, headers: { 'Content-Type': 'application/problem+json' } })
+  } })
+  device = new MemoryStore()
+  outbox = new MemoryStore()
+})
+afterEach(async () => {
+  open.splice(0).forEach(synced => synced.close())
+  await pause(20)
+  Reflect.deleteProperty(navigator, 'locks')
+})
+
+describe('a change the server refused, after a reload', () => {
+  it('lists a new row that is in no row, and retry stores it once', async () => {
+    const before = tab()
+    await before.ready
+    refuse('POST')
+    const row = before.insert(milk)
+    await failed(before, row.key)
+
+    const after = await reload(before)
+    expect(names(after)).toEqual([])
+    expect(after.failures()).toMatchObject([{ key: row.key, kind: 'insert', status: 422, detail: TOO_LONG, wanted: { data: milk } }])
+    expect(after.status(row.key)).toBe('failed')
+    expect(after.failure(row.key)).toEqual(after.failures()[0])
+
+    allow()
+    after.retry(row.key)
+    await isSynced(after, row.key)
+    expect(saved()).toEqual(['Buy milk'])
+    expect(after.failures()).toEqual([])
+    await until(() => refusedKeys().length === 0, 'the list to go')
+    const later = await reload(after)
+    expect(later.failures()).toEqual([])
+    expect(saved()).toEqual(['Buy milk'])
+  })
+
+  it('makes a change again on the row as it is now, also one that takes a property out', async () => {
+    const { synced, key } = await withRow()
+    synced.update(key, { endTime: '2026-11-18T16:00:00.000Z' })
+    await isSynced(synced, key)
+    refuse('PUT')
+    synced.update(key, { name: 'Buy oat milk', endTime: undefined })
+    await failed(synced, key)
+
+    const after = await reload(synced)
+    expect(names(after)).toEqual(['Buy milk'])
+    expect(after.status(key)).toBe('failed')
+    expect(after.failure(key)?.wanted?.data).toEqual({ ...milk, name: 'Buy oat milk' })
+    allow()
+    after.retry(key)
+    await isSynced(after, key)
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(JSON.parse(documents()[0]![1].body)).not.toHaveProperty('endTime')
+  })
+
+  it('removes a row again', async () => {
+    const { synced, key } = await withRow()
+    refuse('DELETE', 'Not allowed')
+    synced.remove(key)
+    await failed(synced, key)
+
+    const after = await reload(synced)
+    expect(after.failure(key)).toMatchObject({ kind: 'delete', detail: 'Not allowed' })
+    expect(names(after)).toEqual(['Buy milk'])
+    allow()
+    after.retry(key)
+    await until(() => saved().length === 0, 'the row to go')
+    await until(() => after.failures().length === 0, 'nothing left')
+  })
+
+  it('makes a folder again', async () => {
+    const before = tab({ folders: true })
+    await before.ready
+    refuse('POST')
+    const folder = before.addFolder('Groceries')
+    await failed(before, folder.key)
+
+    const after = await reload(before, { folders: true })
+    expect(after.failures()).toMatchObject([{ key: folder.key, kind: 'insert', wantedFolder: { title: 'Groceries' } }])
+    allow()
+    after.retry(folder.key)
+    await isSynced(after, folder.key)
+    expect([...after.folders.values()].map(one => one.title)).toEqual(['Groceries'])
+  })
+
+  it('forgets it for good once the person dismisses it, or changes the row', async () => {
+    const { synced, key } = await withRow()
+    refuse('PUT')
+    synced.update(key, { name: 'Buy oat milk' })
+    await failed(synced, key)
+    const second = await reload(synced)
+    second.dismiss(key)
+    expect(second.status(key)).toBe('synced')
+    const third = await reload(second)
+    expect(third.failures()).toEqual([])
+
+    third.update(key, { name: 'Buy soy milk' })
+    await failed(third, key)
+    const fourth = await reload(third)
+    allow()
+    fourth.update(key, { name: 'Buy rice milk' })
+    await isSynced(fourth, key)
+    const fifth = await reload(fourth)
+    expect(fifth.failures()).toEqual([])
+    expect(saved()).toEqual(['Buy rice milk'])
+  })
+
+  it('keeps a retry that waits for the network in the outbox alone', async () => {
+    const before = tab()
+    await before.ready
+    refuse('POST')
+    const row = before.insert(milk)
+    await failed(before, row.key)
+    allow()
+    fake.offline = true
+    before.retry(row.key)
+    await until(() => refusedKeys().length === 0, 'the outbox to have it')
+    expect(before.failures()).toEqual([])
+
+    const after = await reload(before)
+    expect(after.failures()).toEqual([])
+    fake.offline = false
+    after.retryNow()
+    await until(() => after.pending() === 0, 'the write')
+    expect(saved()).toEqual(['Buy milk'])
+  })
+
+  it('says that a row was deleted elsewhere when it is changed again, and keeps what was wanted', async () => {
+    const { synced, key } = await withRow()
+    refuse('PUT')
+    synced.update(key, { name: 'Buy oat milk' })
+    await failed(synced, key)
+    const after = await reload(synced)
+    allow()
+    fake.resources.delete(key)
+    await after.refresh()
+
+    after.retry(key)
+    expect(after.failure(key)).toMatchObject({ status: 404, detail: 'This was deleted elsewhere.', wanted: { data: { name: 'Buy oat milk' } } })
+    // There is nothing to send any more.
+    after.retry(key)
+    expect(after.failures()).toHaveLength(1)
+    after.dismiss(key)
+    expect(after.failures()).toEqual([])
+  })
+
+  it('takes a row that is gone for removed', async () => {
+    const { synced, key } = await withRow()
+    refuse('DELETE')
+    synced.remove(key)
+    await failed(synced, key)
+    const after = await reload(synced)
+    fake.resources.delete(key)
+    await after.refresh()
+    after.retry(key)
+    expect(after.failures()).toEqual([])
+    expect(after.status(key)).toBe('synced')
+  })
+
+  it('keeps the changes made to a new row before its insert was refused', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    const row = before.insert(milk)
+    before.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outbox.values.size === 2, 'both kept')
+    refuse('POST')
+    fake.offline = false
+    before.retryNow()
+    await until(() => before.pending() === 0, 'both refused')
+    expect(before.failures()).toMatchObject([{ kind: 'insert', detail: TOO_LONG, wanted: { data: { name: 'Buy oat milk' } } }])
+
+    const after = await reload(before)
+    allow()
+    after.retry(row.key)
+    await isSynced(after, row.key)
+    expect(saved()).toEqual(['Buy oat milk'])
+  })
+
+  it.each([
+    ['another property', { endTime: '2026-11-18T16:00:00.000Z' }, 1],
+    ['the same property', { name: 'Buy rice milk' }, 0],
+  ])('and a later change of %s that still waited is sent', async (_, change, left) => {
+    const { synced, key } = await withRow()
+    refuse('PUT')
+    synced.update(key, { name: 'Buy oat milk' })
+    await failed(synced, key)
+    await pause(30)
+    const [name, list] = [refusedKeys()[0]!, device.values.get(refusedKeys()[0]!)!]
+    allow()
+    fake.offline = true
+    synced.update(key, change)
+    await until(() => outbox.values.size === 1, 'the change kept')
+    await pause(30)
+    synced.close()
+    // As when it was made before the refusal: it does not take its place.
+    outbox.values.forEach((text, at) => {
+      const { metadata, ...kept } = JSON.parse(text) as { metadata: object }
+      outbox.values.set(at, JSON.stringify({ ...kept, metadata: { ...metadata, replaces: [] } }))
+    })
+    device.values.set(name, list)
+    await pause(30)
+
+    fake.offline = false
+    const after = tab()
+    await after.ready
+    await until(() => after.pending() === 0, 'the change')
+    expect(JSON.parse(documents()[0]![1].body)).toMatchObject(change)
+    expect(after.failures()).toHaveLength(left)
+    expect(after.status(key)).toBe(left === 1 ? 'failed' : 'synced')
+  })
+
+  it('sends a change that is both refused and still in the outbox, as after a page that closed in between', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    const row = before.insert(milk)
+    await until(() => outbox.values.size === 1, 'the write kept')
+    const kept = [...outbox.values]
+    refuse('POST')
+    fake.offline = false
+    before.retryNow()
+    await failed(before, row.key)
+    await until(() => outbox.values.size === 0, 'the outbox to let go')
+    await pause(30)
+    before.close()
+    kept.forEach(([key, text]) => outbox.values.set(key, text))
+    allow()
+
+    await pause(30)
+    const after = tab()
+    await after.ready
+    await until(() => after.pending() === 0, 'the write')
+    expect(saved()).toEqual(['Buy milk'])
+    expect(after.failures()).toEqual([])
+    await until(() => refusedKeys().length === 0, 'the list to go')
+  })
+
+  it('names the row by its address when the device copy was never saved with it', async () => {
+    const before = tab()
+    await before.ready
+    const row = before.insert(milk)
+    before.update(row.key, { name: 'Buy oat milk' })
+    refuse('PUT')
+    await until(() => before.failures().length === 1, 'the refusal')
+    await pause(30)
+    before.close()
+    const [list] = refusedKeys()
+    device.values.forEach((_, key) => key === list || device.values.delete(key))
+
+    const after = tab()
+    await after.ready
+    const [address] = documents()[0]!
+    expect(after.currentKey(row.key)).toBe(address)
+    expect(after.status(address)).toBe('failed')
+  })
+
+  it.each([[false], [true]])('keeps a batch that could not be sent, and makes it again whole (without Web Locks: %s)', async (without) => {
+    if (without) Reflect.deleteProperty(navigator, 'locks')
+    const { synced, key } = await withRow({ leaderElection: follower })
+    // Where the browser has Web Locks every tab has an outbox, so this one gives it a store that refuses.
+    outbox.set = () => Promise.reject(new Error('The disk is full'))
+    fake.offline = true
+    synced.batch(() => {
+      synced.insert({ ...milk, name: 'Buy bread' })
+      synced.remove(key)
+    })
+    await until(() => synced.failures().length === 2, 'the failure')
+    expect(synced.failures().map(failure => failure.kind)).toEqual(['insert', 'delete'])
+
+    const after = await reload(synced, { leaderElection: follower })
+    expect(after.failures().map(failure => failure.wanted?.data.name)).toEqual(['Buy bread', undefined])
+    fake.offline = false
+    outbox.set = async (at, text) => void outbox.values.set(at, text)
+    after.retry(key)
+    await until(() => saved().join() === 'Buy bread', 'the batch')
+    await until(() => after.failures().length === 0, 'nothing left')
+  })
+
+  it('starts without what it cannot read', async () => {
+    const { synced, key } = await withRow()
+    refuse('PUT')
+    synced.update(key, { name: 'Buy oat milk' })
+    await failed(synced, key)
+    await pause(30)
+    synced.close()
+    const [list] = refusedKeys()
+    for (const text of ['not JSON', '{"version":2,"refused":[]}']) {
+      device.values.set(list!, text)
+      await pause(30)
+      const after = tab()
+      await after.ready
+      expect(after.failures()).toEqual([])
+      expect(names(after)).toEqual(['Buy milk'])
+      after.close()
+    }
+  })
+
+  it('goes on in memory when the device refuses to keep it', async () => {
+    const store: DeviceStore = { ...device, set: (key, value) => key.endsWith(' refused') ? Promise.reject(new Error('full')) : device.set(key, value) }
+    const { synced, key } = await withRow({ store })
+    refuse('PUT')
+    synced.update(key, { name: 'Buy oat milk' })
+    await failed(synced, key)
+    await until(() => synced.pending() === 0, 'the outbox to let go')
+    allow()
+    synced.retry(key)
+    await isSynced(synced, key)
+    expect(saved()).toEqual(['Buy oat milk'])
+  })
+})
+
+describe('a kept conflict, after a reload', () => {
+  /** Someone else changes the name while this device does too. */
+  async function inConflict() {
+    const { synced, key } = await withRow()
+    const body = JSON.parse(fake.resources.get(key)!.body) as Todo
+    fake.update(key, JSON.stringify({ ...body, name: 'Buy goat milk' }))
+    synced.update(key, { name: 'Buy oat milk' })
+    await until(() => synced.status(key) === 'conflict', 'the conflict')
+    return { after: await reload(synced), key }
+  }
+
+  it('is still there, and useMine writes this device\'s value', async () => {
+    const { after, key } = await inConflict()
+    expect(after.status(key)).toBe('conflict')
+    expect(after.conflict(key)).toEqual({ key, kind: 'update', mine: { name: 'Buy oat milk' } })
+    expect(names(after)).toEqual(['Buy goat milk'])
+    after.useMine(key)
+    await isSynced(after, key)
+    expect(saved()).toEqual(['Buy oat milk'])
+    const later = await reload(after)
+    expect(later.conflict(key)).toBeUndefined()
+    expect(later.status(key)).toBe('synced')
+  })
+
+  it('is gone once dismissed', async () => {
+    const { after, key } = await inConflict()
+    after.dismiss(key)
+    const later = await reload(after)
+    expect(later.conflict(key)).toBeUndefined()
+    expect(names(later)).toEqual(['Buy goat milk'])
+  })
+})
+
+describe('refused changes and the other tabs', () => {
+  it('shows them in every tab, and takes them away where another tab decided', async () => {
+    const [first, other] = [tab(), tab()]
+    await Promise.all([first.ready, other.ready])
+    refuse('POST')
+    const row = first.insert(milk)
+    const bread = other.insert({ ...milk, name: 'Buy bread' })
+    await until(() => first.failures().length === 2 && other.failures().length === 2, 'both in both')
+    expect(other.failure(row.key)?.detail).toBe(TOO_LONG)
+
+    allow()
+    other.retry(row.key)
+    await until(() => first.failures().length === 1, 'the first to hear of it')
+    expect(first.status(row.key)).toBe('synced')
+    first.dismiss(bread.key)
+    await until(() => other.failures().length === 0, 'the other to hear of it')
+    await until(() => other.pending() === 0, 'the write')
+    expect(saved()).toEqual(['Buy milk'])
+  })
+
+  it('leaves none on the device after a disconnect, also not from the other tab', async () => {
+    const [first, other] = [tab(), tab()]
+    await Promise.all([first.ready, other.ready])
+    refuse('POST')
+    first.insert(milk)
+    await until(() => other.failures().length === 1, 'the refusal')
+    await first.disconnect()
+    await pause(50)
+    other.insert({ ...milk, name: 'Buy bread' })
+    await until(() => other.failures().length === 2, 'the second refusal')
+    await pause(50)
+    expect([...device.values.keys()]).toEqual([])
+  })
+
+  it('does not wait for a tab that keeps the lock', async () => {
+    const synced = tab()
+    await synced.ready
+    const [copy] = await until(() => device.values.size > 0, 'the copy').then(() => [...device.values.keys()])
+    let release: () => void = () => undefined
+    void navigator.locks.request(`${copy} refused`, () => new Promise<void>((resolve) => { release = resolve }))
+    await pause(10)
+    refuse('POST')
+    const row = synced.insert(milk)
+    await failed(synced, row.key)
+    await until(() => refusedKeys().length === 1 && synced.pending() === 0, 'the list')
+    release()
+  })
+})
+
+describe('refused changes of an app that moved to another version of its kind', () => {
+  const EARLIER = 'https://hypersona.org/shapehub/todo@1.0.0#Todo'
+  const NEWER = 'https://hypersona.org/shapehub/todo@1.1.0#Todo'
+
+  it('come along, next to those the new version has', async () => {
+    // One tab still runs the earlier version while another has the newer one.
+    const tabs = [EARLIER, NEWER].map(iri => tab({}, iri))
+    await Promise.all(tabs.map(one => one.ready))
+    refuse('POST')
+    const keys = tabs.map((one, index) => one.insert({ ...milk, name: `From tab ${index + 1}` }).key)
+    await Promise.all(tabs.map((one, index) => failed(one, keys[index]!)))
+    await pause(250)
+    expect(refusedKeys()).toHaveLength(2)
+    tabs.forEach(one => one.close())
+    allow()
+    await pause(30)
+    const after = tab({}, NEWER)
+    await after.ready
+    expect(after.failures().map(failure => failure.key)).toEqual(keys)
+    expect(refusedKeys()).toHaveLength(1)
+    after.retry(keys[0]!)
+    await isSynced(after, keys[0]!)
+    expect(saved()).toEqual(['From tab 1'])
+  })
+
+  it('go with a disconnect', async () => {
+    const before = tab({}, EARLIER)
+    await before.ready
+    refuse('POST')
+    const row = before.insert(milk)
+    await failed(before, row.key)
+    await pause(30)
+    allow()
+    const after = tab({}, NEWER)
+    await after.ready
+    expect(refusedKeys()).toHaveLength(1)
+    await after.disconnect()
+    await pause(300)
+    expect([...device.values.keys()]).toEqual([])
+  })
+})
