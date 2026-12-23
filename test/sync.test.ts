@@ -2461,6 +2461,41 @@ describe('live updates over the event stream (fixture server)', () => {
     expect(fake.subscriptions.has(third)).toBe(true)
   })
 
+  it('settles when more pages are open than the server keeps places for, and takes a place that comes free', async () => {
+    fake.maxSubscriptions = 3
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout', 'setInterval', 'clearInterval', 'Date'] })
+    // Answers take a while, so that what the pages do overlaps.
+    let answers = 0
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      await new Promise(resolve => setTimeout(resolve, 20 + (answers++ % 7) * 10))
+      return fake.fetch(input, init)
+    }
+    client = createClient({ base: BASE, persona: PERSONA, fetch })
+    const pages = Array.from({ length: 5 }, () => sync({ store: new MemoryStore(), outbox: new MemoryStore() }))
+    const live = () => pages.filter(page => page.live)
+    try {
+      await vi.advanceTimersByTimeAsync(3 * 60_000)
+      expect(live()).toHaveLength(3)
+
+      const made = fake.subscriptionsMade
+      const before = subscribes().length
+      await vi.advanceTimersByTimeAsync(5 * 60_000)
+      expect(fake.subscriptionsMade).toBe(made)
+      // The two without a place ask once a minute whether one is free.
+      expect(subscribes().length - before).toBeLessThanOrEqual(2 * 5)
+
+      const gone = live()[0]!
+      await Promise.all([gone.disconnect(), vi.advanceTimersByTimeAsync(2 * 60_000)])
+      expect(fake.subscriptions.size).toBe(3)
+      expect(live()).toHaveLength(3)
+      expect(gone.live).toBe(false)
+    }
+    finally {
+      pages.forEach(page => page.close())
+      vi.useRealTimers()
+    }
+  })
+
   it('polls when the server refuses a subscription though the app holds none', async () => {
     fake.maxSubscriptions = 0
     const synced = sync({ refreshEvery: 50 })

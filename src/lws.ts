@@ -251,6 +251,11 @@ export class Lws {
     return (await this.held(endpoint, EVENT_STREAM)).map(({ url, topic, expires }) => ({ url, topic, ...(expires ? { expires } : {}) }))
   }
 
+  /** The addresses alone of what `subscriptions` lists, in one request instead of one more for each. */
+  async subscriptionUrls(endpoint: string): Promise<string[]> {
+    return this.listed(endpoint, EVENT_STREAM)
+  }
+
   /**
    * Asks Hypersona to post what happens in `topic` to `inbox`, an `https` address on a public host. Each delivery is
    * signed (RFC 9421, label `lws`) with the key in the storage description: verify it before trusting the body.
@@ -271,14 +276,18 @@ export class Lws {
     return (await this.held(endpoint, WEBHOOK)).flatMap(({ inbox, ...held }) => inbox === undefined ? [] : [{ ...held, inbox }])
   }
 
-  private async held(endpoint: string, wanted: string): Promise<(Subscription & { inbox?: string })[]> {
+  private async listed(endpoint: string, wanted: string): Promise<string[]> {
     const response = await this.request(endpoint, { headers: { Accept: ACCEPT_LWS } })
     const body = await response.json().catch(() => ({})) as { items?: unknown }
-    const listed = (Array.isArray(body.items) ? body.items : []).flatMap((item) => {
+    return (Array.isArray(body.items) ? body.items : []).flatMap((item) => {
       const { id, type } = (item ?? {}) as { id?: unknown, type?: unknown }
       const url = text(id)
       return url !== undefined && types(type).some(named => named === wanted || named.endsWith(`#${wanted}`)) ? [url] : []
     })
+  }
+
+  private async held(endpoint: string, wanted: string): Promise<(Subscription & { inbox?: string })[]> {
+    const listed = await this.listed(endpoint, wanted)
     const read = await Promise.all(listed.map(async (url): Promise<(Subscription & { inbox?: string })[]> => {
       const one = await this.request(url, { headers: { Accept: ACCEPT_LWS } }, [404])
       if (one.status === 404) return []
