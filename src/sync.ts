@@ -37,6 +37,8 @@ const TABS_NAMED = 50
 /** Waits before opening a stream again: the first, and the longest after failures in a row. */
 const LIVE_RETRY = 1_000
 const LIVE_RETRY_MAX = 60_000
+/** How often in a row a page tries again after another took the subscription it made room for. */
+const LIVE_ROOM_TRIES = 5
 /** On a first load, how long after its start the first rows show, and at most how long between later groups of them. */
 const SHOW_FIRST = 200
 const SHOW_NEXT = 2_000
@@ -1804,8 +1806,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * devices that are gone fill them until theirs end. When the server refuses, this removes the app's subscription
    * that ends first, most likely one such device left, or this device's own earlier one, and tries once more. A device
    * whose subscription is removed while it is open makes a new one when its stream ends.
+   *
+   * Two pages that do this at the same moment can remove the same subscription, and then there is room for one of
+   * them. `taken` says that this page was the other: the server holds one that was not there before.
    */
-  const subscribeMakingRoom = async (endpoint: string, topic: string[], before: KeptSubscription | undefined): Promise<Subscription> => {
+  const subscribeMakingRoom = async (endpoint: string, topic: string[], before: KeptSubscription | undefined): Promise<Subscription | 'taken'> => {
     try {
       return await client.lws.subscribe(endpoint, topic)
     }
@@ -1817,7 +1822,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // Holding none, the refusal is for something else: the caller polls instead.
       if (first === undefined) throw error
       await client.lws.unsubscribe(first.url)
-      return client.lws.subscribe(endpoint, topic)
+      try {
+        return await client.lws.subscribe(endpoint, topic)
+      }
+      catch (again) {
+        if (!(again instanceof LwsError) || again.status !== 422) throw again
+        const now = await client.lws.subscriptions(endpoint).catch(() => [])
+        // Nobody took the place, so the refusal is for something else: the caller polls instead.
+        if (now.every(({ url }) => held.some(earlier => earlier.url === url))) throw again
+        return 'taken'
+      }
     }
   }
 
@@ -1825,7 +1839,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * Hears the home container, and the whole storage when the type search also finds rows elsewhere. The server only
    * sends what the grant may read.
    */
-  const subscription = async (found: Collection<T>): Promise<Subscription | undefined> => {
+  const subscription = async (found: Collection<T>): Promise<Subscription | 'taken' | undefined> => {
     const kept = await rememberedSubscription(found.container)
     if (kept) return kept
     // A home looked up or remembered with this SDK knows both addresses; one remembered by an earlier one does not.
@@ -1834,6 +1848,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // The one it replaces, about to end or made for another home, would only lapse later.
     const before = await keptSubscription()
     const made = await subscribeMakingRoom(storage.notifications, [found.search === undefined ? found.container : storage.root], before)
+    if (made === 'taken') return made
     const remembered: KeptSubscription = { ...made, home: found.container }
     await store.set(liveKey, JSON.stringify(remembered)).catch(() => undefined)
     if (before !== undefined && before.url !== made.url) await client.lws.unsubscribe(before.url).catch(() => undefined)
@@ -1850,6 +1865,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let leading: boolean | undefined
   let stream: AbortController | undefined
   const follows = () => channel !== undefined && leading === false
+  /** How often in a row another page took the subscription this one made room for. */
+  let taken = 0
 
   /** Opens the stream; when it ends, opens it again, after a longer wait each time it failed in a row. */
   const listen = async (waited: number): Promise<void> => {
@@ -1863,18 +1880,27 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     try {
       const found = await subscription(await collection())
       if (found === undefined || closed) return
-      const opened = Date.now()
-      await client.lws.listen(found.url, heard, {
-        signal: stop.signal,
-        onOpen: () => {
-          listening = true
-          // Nothing is sent again for the time no stream was open.
-          heardOther = true
-          readSoon()
-        },
-      })
-      // A stream that held for a while ended as streams do; one that ended at once may have been cut short.
-      if (Date.now() - opened > LIVE_RETRY_MAX) next = LIVE_RETRY
+      if (found === 'taken') {
+        taken += 1
+        if (taken > LIVE_ROOM_TRIES) return
+        // Not at the same moment as the other page again.
+        next *= 0.5 + crypto.getRandomValues(new Uint8Array(1))[0]! / 510
+      }
+      else {
+        const opened = Date.now()
+        await client.lws.listen(found.url, heard, {
+          signal: stop.signal,
+          onOpen: () => {
+            listening = true
+            taken = 0
+            // Nothing is sent again for the time no stream was open.
+            heardOther = true
+            readSoon()
+          },
+        })
+        // A stream that held for a while ended as streams do; one that ended at once may have been cut short.
+        if (Date.now() - opened > LIVE_RETRY_MAX) next = LIVE_RETRY
+      }
     }
     catch (error) {
       if (error instanceof LwsError) {

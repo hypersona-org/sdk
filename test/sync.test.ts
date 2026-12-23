@@ -2396,6 +2396,71 @@ describe('live updates over the event stream (fixture server)', () => {
     await until(() => names(synced).includes('Buy oat milk'), 'the change made elsewhere')
   })
 
+  it('tries again when another page took the subscription it made room for, and both end up live', async () => {
+    fake.maxSubscriptions = 20
+    const hour = 60 * 60_000
+    for (let i = 0; i < 20; i++) fake.subscribed([fake.root], new Date(Date.now() + (2 + i) * hour).toISOString())
+    // Both pages are refused, and see the same subscriptions, before either removes one.
+    let removals: (() => void)[] | undefined = []
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      if (init?.method === 'DELETE' && removals !== undefined) {
+        await new Promise<void>((resolve) => {
+          removals!.push(resolve)
+          if (removals!.length === 2) {
+            removals!.forEach(go => go())
+            removals = undefined
+          }
+        })
+      }
+      return fake.fetch(input, init)
+    }
+    client = createClient({ base: BASE, persona: PERSONA, fetch })
+    const one = sync()
+    const other = sync({ store: new MemoryStore(), outbox: new MemoryStore() })
+    await Promise.all([one.ready, other.ready])
+    await until(() => one.live && other.live, 'both streams to open')
+    // Two refusals, one page through, one refused again and through after a wait.
+    expect(fake.subscriptions.size).toBe(20)
+    expect(subscribes().length).toBeGreaterThan(4)
+  })
+
+  it('stops trying when other pages keep taking the place', async () => {
+    fake.maxSubscriptions = 1
+    const later = () => new Date(Date.now() + 60 * 60_000).toISOString()
+    fake.subscribed([fake.root], later())
+    // Whenever a place comes free, another page has it before this one asks.
+    const fetch: typeof globalThis.fetch = async (input, init) => {
+      const answer = await fake.fetch(input, init)
+      if (init?.method === 'DELETE') fake.subscribed([fake.root], later())
+      return answer
+    }
+    client = createClient({ base: BASE, persona: PERSONA, fetch })
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'], shouldAdvanceTime: true, advanceTimeDelta: 20 })
+    try {
+      const synced = sync()
+      await vi.advanceTimersByTimeAsync(120_000)
+      await vi.advanceTimersByTimeAsync(120_000)
+      expect(subscribes()).toHaveLength(2 * 6)
+      expect(synced.live).toBe(false)
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not go on removing subscriptions when the refusal is for something else', async () => {
+    const other = fake.subscribed([fake.root], new Date(Date.now() + 60 * 60_000).toISOString())
+    const third = fake.subscribed([fake.root], new Date(Date.now() + 2 * 60 * 60_000).toISOString())
+    fake.subscribeStatus = 422
+    const synced = sync()
+    await synced.ready
+    await until(() => subscribes().length === 2, 'the second request')
+    await new Promise(resolve => setTimeout(resolve, 1500))
+    expect(subscribes()).toHaveLength(2)
+    expect(fake.subscriptions.has(other)).toBe(false)
+    expect(fake.subscriptions.has(third)).toBe(true)
+  })
+
   it('polls when the server refuses a subscription though the app holds none', async () => {
     fake.maxSubscriptions = 0
     const synced = sync({ refreshEvery: 50 })
