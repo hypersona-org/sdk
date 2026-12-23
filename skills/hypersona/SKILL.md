@@ -324,7 +324,7 @@ For a package with descriptions, named examples and skills, written in the app's
 4. Call `publish_package` with the same Turtle. The answer has `status` `approval_needed` and an `approvalUrl`. Give the person the link. They approve every publish.
 5. After they approved, call `publish_package` again with the same Turtle: `status` is `published`. Then `create_resource` with the new shape IRI. If the tool asks for access, show the person that link too.
 
-A published version never changes; publish a fix as a new version, and a change of class or parent, or a required field that goes, is new, or was optional before, as a new major version. Until Hypersona reviews the package, `shapes` and the catalog do not list it, but anyone with a shape's address can use it at once.
+A published version never changes; publish a fix as a new version, and a change of class or parent, a shape that goes, a field that gets another type, or a required field that goes, is new, or was optional before, as a new major version. Until Hypersona reviews the package, `shapes` and the catalog do not list it, but anyone with a shape's address can use it at once.
 
 A worked example, a reading log for developer name `noor`:
 
