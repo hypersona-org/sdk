@@ -122,13 +122,14 @@ A term you make up gets an address of the package's own, which stays the same fr
 <#Unit> a hsd:Enumeration ;
     rdfs:label "Unit" ;
     rdfs:comment "How an amount is counted." ;
-    hsd:member <#Grams>, <#Pieces> .
+    hsd:member <../pantry#Grams>, <../pantry#Pieces> .
 
-<#Grams> rdfs:label "Grams" .
-<#Pieces> rdfs:label "Pieces" .
+<../pantry#Grams> rdfs:label "Grams" .
+<../pantry#Pieces> rdfs:label "Pieces" .
 ```
 
 - **Descriptions** are `rdfs:comment` on a shape, a field or a choice list, at most 500 characters each. On a field, `sh:description` wins over `rdfs:comment` when both are there. Write one or two plain sentences: what it is, and what a value looks like.
+- **Choices** are stored in documents by their address, so each one gets an address that no version changes: a term of the vocabulary where one fits, else one of the package's own, `<../pantry#Grams>` from the files (the package name after `../`). Do not write `<#Grams>`: that address holds the version, and the next version gives the same choice another one. Once people have saved data with a choice, keep its address and its `rdfs:label`: apps read the label as the choice's name.
 - Take the class and the paths from the vocabulary you picked in [step 4](#4-pick-the-vocabulary).
 
 ## 6. Add an example
@@ -141,7 +142,7 @@ An example is a node of the shape's class, linked with `skos:example`. Its IRI s
     rdfs:comment "An item counted in grams." ;
     schema:name "Rice" ;
     schema:value 500 ;
-    schema:unitText <#Grams> .
+    schema:unitText <../pantry#Grams> .
 ```
 
 A shape has at most 5 examples of at most 200 statements each. The check refuses an example that does not fit the shape (`example_does_not_fit`), with the reason.

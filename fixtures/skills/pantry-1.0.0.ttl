@@ -40,15 +40,15 @@
 :Unit a hsd:Enumeration;
     rdfs:label "Unit";
     rdfs:comment "How an amount is counted.";
-    hsd:member :Grams, :Pieces.
-:Grams rdfs:label "Grams".
-:Pieces rdfs:label "Pieces".
+    hsd:member <http://localhost:8080/shapes/ruben/pantry#Grams>, <http://localhost:8080/shapes/ruben/pantry#Pieces>.
+<http://localhost:8080/shapes/ruben/pantry#Grams> rdfs:label "Grams".
+<http://localhost:8080/shapes/ruben/pantry#Pieces> rdfs:label "Pieces".
 :Item-example a schema:Product;
     rdfs:label "Rice, half a bag";
     rdfs:comment "An item counted in grams.";
     schema:name "Rice";
     schema:value 500;
-    schema:unitText :Grams.
+    schema:unitText <http://localhost:8080/shapes/ruben/pantry#Grams>.
 :counting-items a hsd:Skill;
     hsd:name "counting-items";
     rdfs:comment "Use when you add an item or change how much of it is left.";
