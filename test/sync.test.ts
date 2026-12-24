@@ -3053,6 +3053,66 @@ describe('a second tab of the app, offline', () => {
     expect(saved()).toEqual([])
   })
 
+  // Such a change names the row by its first key, and the page can have the row by its address: a change made to that
+  // second one ended as a conflict with the person's own (THU-1225).
+  it.each([
+    ['the row was stored', true],
+    ['the row was sent', false],
+  ])('shows a new row once while a change waits that an earlier page made, when that page closed after %s', async (_, wasStored) => {
+    if (!wasStored) fake.offline = true
+    const plain = client
+    let armed = wasStored
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      const answer = await fake.fetch(input, init)
+      if (init?.method === 'POST' && armed && String(init.body).includes('Buy milk')) fake.offline = true
+      return answer
+    } })
+    const first = tab()
+    if (wasStored) await first.ready
+    else {
+      void first.ready.catch(() => undefined)
+      // It has its outbox after a moment.
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    const row = first.insert(milk)
+    first.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 2 && (!wasStored || (stored().length === 1 && fake.offline)), 'the change kept')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    first.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    device.values.clear()
+    armed = false
+
+    // The change of the earlier page is held on its way.
+    let go: () => void = () => undefined
+    const line = new Promise<void>((resolve) => { go = resolve })
+    let held = false
+    fake.offline = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      if (init?.method === 'PUT') {
+        held = true
+        await line
+      }
+      return fake.fetch(input, init)
+    } })
+    const next = tab()
+    void next.ready.catch(() => undefined)
+    client = plain
+    await until(() => held, 'the change on its way')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(names(next)).toEqual(['Buy oat milk'])
+
+    next.update(rows(next)[0]!.key, { name: 'Buy soy milk' })
+    go()
+    await until(() => next.pending() === 0 && outboxed() === 0, 'everything to be sent')
+    expect(saved()).toEqual(['Buy soy milk'])
+    expect(names(next)).toEqual(['Buy soy milk'])
+    expect(next.status(row.key)).toBe('synced')
+    // The key the app may have kept still names it.
+    await until(() => next.currentKey(row.key) === stored()[0]![0], 'the new key')
+    expect(rows(next).map(one => one.key)).toEqual([stored()[0]![0]])
+  })
+
   it.each([
     ['another tab', true],
     ['the next page', false],
