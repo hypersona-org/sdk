@@ -416,7 +416,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const addressOf = (key: string): string | undefined => firstKeys.get(key) ?? tabOutbox?.addressOf(key)
   /** The changes of earlier pages and closed tabs that this one sends, by where the outbox has them, with the first keys they name. */
   const others = new Map<string, string[]>()
-  /** First keys that such a change named, and for which it has the address now. */
+  /** The addresses such changes name their rows by. */
   const addressed = new Set<string>()
   const isTaken = (key: string) => [...others.values()].some(keys => keys.includes(key))
   /** Rows and folders the server stored since they were made here, keyed anew once no write of theirs is left. */
@@ -561,6 +561,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * The changes the outbox holds, as this page shows them. One that an earlier page or a closed tab made can name a row
    * by the key it had before it was stored. When this page has the row by its address, it would show twice: the change
    * names it that way too. Not while its create waits as well: that one makes the row under its first key here.
+   * The outbox gets the change as it is named here when a try fails, so a later page can meet it by either key: the
+   * change keeps the pair of them.
    */
   const takenOver = (changes: OfflineTransaction[]): OfflineTransaction[] => {
     const isUnder = (change: OfflineTransaction) => `tx:${change.id}`
@@ -568,19 +570,24 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return inOrder(changes).map((change) => {
       if (ownChanges.has(isUnder(change)) || others.has(isUnder(change))) return change
       const addresses = new Map((change.metadata as { addresses?: [string, string][] } | undefined)?.addresses)
+      const firstOf = new Map([...addresses].map(([key, address]) => [address, key]))
       const mutations = change.mutations.map((mutation) => {
         const key = String(mutation.key)
-        if (mutation.type === 'insert' || !key.startsWith('urn:uuid:') || made.has(key) || stored.has(key)) return mutation
-        const address = addresses.get(key) ?? addressOf(key) ?? aliases.get(key)
+        if (mutation.type === 'insert') return mutation
+        const isFirst = key.startsWith('urn:uuid:')
+        const first = isFirst ? key : firstOf.get(key)
+        const address = isFirst ? addresses.get(key) ?? addressOf(key) ?? aliases.get(key) : key
         if (address === undefined) return mutation
-        const here = stored.keyAt(address) ?? address
-        aliases.set(key, here)
-        addressed.add(key)
+        if (first !== undefined) addresses.set(first, address)
+        const here = first !== undefined && (made.has(first) || stored.has(first)) ? first : stored.keyAt(address) ?? address
+        if (here === address) addressed.add(address)
+        if (first !== undefined && here !== first) aliases.set(first, here)
+        if (here === key) return mutation
         const named = (row: unknown) => ({ ...(row as Row<T>), key: here, resource: address })
         return { ...mutation, key: here, globalKey: mutation.globalKey.replace(key, here), modified: named(mutation.modified), original: named(mutation.original) } as typeof mutation
       })
       others.set(isUnder(change), mutations.map(mutation => String(mutation.key)).filter(key => key.startsWith('urn:uuid:')))
-      return { ...change, mutations }
+      return { ...change, mutations, metadata: { ...change.metadata, addresses: [...addresses] } }
     })
   }
 
@@ -885,7 +892,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     for (const [key, address] of [...copy.rows.map(entry => [entry.key, entry.resource]), ...copy.folders.map(folder => [folder.key, folder.container])]) {
       if (address === undefined || !key!.startsWith('urn:uuid:') || toRekey.has(key!) || stored.has(key!) || folderRows.has(key!)) continue
       if (isTaken(key!)) toRekey.add(key!)
-      else if (addressed.has(key!)) {
+      else if (addressed.has(address)) {
         waiting.set(key!, address)
         aliased.push([key!, address])
       }
@@ -1243,6 +1250,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     })
     adopt({ version: SNAPSHOT_VERSION, rows: next, folders: nextFolders })
     haveAll = true
+    // Made here and stored, and never keyed anew: the page closed before that, and the copy still had the first key.
+    for (const entry of stored.values()) {
+      if (entry.key.startsWith('urn:uuid:') && entry.key !== entry.id) toRekey.add(entry.key)
+    }
+    toRekey.forEach(rekeySoon)
     // A copy taken over while it ran may include writes this read came too early for.
     theirs = included
     fresh = true

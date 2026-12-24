@@ -349,6 +349,28 @@ describe('offline-first sync (fixture server)', () => {
       expect(names(again)).toEqual(['First, changed'])
     })
 
+    it('takes its new key after the next read, when the copy still has it under the first one', async () => {
+      const synced = sync()
+      await synced.ready
+      release()
+      const first = synced.insert({ ...milk, name: 'First' })
+      await until(() => synced.currentKey(first.key) !== first.key, 'the new key')
+      const resource = synced.currentKey(first.key)
+      await until(() => [...device.values.values()].some(text => text.includes('"aliases":[[')), 'the copy saved')
+      synced.close()
+      // As a page saved it that closed before the row had its new key.
+      const id = [...device.values.keys()].find(key => device.values.get(key)!.includes('First'))!
+      const copy = JSON.parse(device.values.get(id)!) as { rows: { key: string }[], aliases: [string, string][] }
+      copy.rows[0]!.key = first.key
+      copy.aliases = []
+      device.values.set(id, JSON.stringify(copy))
+
+      const again = sync({ outbox: new MemoryStore() })
+      await until(() => rows(again).some(row => row.key === resource), 'the new key')
+      expect(rows(again).map(row => row.key)).toEqual([resource])
+      expect(again.currentKey(first.key)).toBe(resource)
+    })
+
     it('can be changed while the other write waits for a new try, after another tab saved the copy again', async () => {
       let busy = true
       client = createClient({
@@ -3111,6 +3133,78 @@ describe('a second tab of the app, offline', () => {
     // The key the app may have kept still names it.
     await until(() => next.currentKey(row.key) === stored()[0]![0], 'the new key')
     expect(rows(next).map(one => one.key)).toEqual([stored()[0]![0]])
+  })
+
+  it('shows a row once when a waiting change names its address and the copy has it under its first key', async () => {
+    const first = tab()
+    await first.ready
+    const row = first.insert(milk)
+    await until(() => first.currentKey(row.key) !== row.key, 'the new key')
+    const address = first.currentKey(row.key)
+    await until(() => [...device.values.values()].some(text => text.includes('"aliases":[[')), 'the copy saved')
+    fake.offline = true
+    first.update(address, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 1, 'the change kept')
+    first.close()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    // The copy as it was before the row had its new key: the page closed before it was saved again.
+    const id = [...device.values.keys()].find(key => device.values.get(key)!.includes('Buy '))!
+    const copy = JSON.parse(device.values.get(id)!) as { rows: { key: string, data: Todo }[], aliases: [string, string][] }
+    copy.rows[0]!.key = row.key
+    copy.rows[0]!.data.name = 'Buy milk'
+    copy.aliases = []
+    device.values.set(id, JSON.stringify(copy))
+
+    const next = tab()
+    void next.ready.catch(() => undefined)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(names(next)).toEqual(['Buy oat milk'])
+    fake.offline = false
+    next.retryNow()
+    await until(() => next.pending() === 0 && outboxed() === 0, 'the change to be sent')
+    expect(saved()).toEqual(['Buy oat milk'])
+    await until(() => next.status(address) === 'synced', 'the row to be saved')
+    expect(rows(next).map(one => one.key)).toEqual([address])
+  })
+
+  it('shows a new row once, and stores an edit of it, when the page opens twice while offline', async () => {
+    const plain = client
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      const answer = await fake.fetch(input, init)
+      if (init?.method === 'POST' && String(init.body).includes('Buy milk')) fake.offline = true
+      return answer
+    } })
+    const first = tab()
+    await first.ready
+    const row = first.insert(milk)
+    first.update(row.key, { name: 'Buy oat milk' })
+    await until(() => stored().length === 1 && fake.offline, 'the row to be stored')
+    // The copy is saved, with the row under its first key: the edit still waits.
+    await new Promise(resolve => setTimeout(resolve, 400))
+    first.close()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    client = plain
+
+    const second = tab()
+    void second.ready.catch(() => undefined)
+    // It tries to send the edit, and writes it to the outbox again with the row's address as its key.
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(names(second)).toEqual(['Buy oat milk'])
+    second.close()
+    await new Promise(resolve => setTimeout(resolve, 30))
+
+    const third = tab()
+    void third.ready.catch(() => undefined)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(names(third)).toEqual(['Buy oat milk'])
+
+    third.update(rows(third)[0]!.key, { name: 'Buy soy milk' })
+    fake.offline = false
+    third.retryNow()
+    await until(() => third.pending() === 0 && outboxed() === 0, 'everything to be sent')
+    expect(saved()).toEqual(['Buy soy milk'])
+    expect(third.status(row.key)).toBe('synced')
+    expect(names(third)).toEqual(['Buy soy milk'])
   })
 
   it.each([
