@@ -414,6 +414,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The addresses that changes in the outbox carry for the first keys they name, when another tab made the row. */
   const firstKeys = new Map<string, string>()
   const addressOf = (key: string): string | undefined => firstKeys.get(key) ?? tabOutbox?.addressOf(key)
+  /** The changes of earlier pages and closed tabs that this one sends, by where the outbox has them, with the first keys they name. */
+  const others = new Map<string, string[]>()
+  /** The addresses such changes name their rows by. */
+  const addressed = new Set<string>()
+  const isTaken = (key: string) => [...others.values()].some(keys => keys.includes(key))
   /** Rows and folders the server stored since they were made here, keyed anew once no write of theirs is left. */
   const toRekey = new Set<string>()
 
@@ -537,6 +542,53 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       await storage.set(key, change)
       await onceKept.get(key)?.()
     },
+    delete: async (key) => {
+      await storage.delete(key)
+      // Once the change is off the screen too.
+      if (others.has(key)) {
+        setTimeout(() => {
+          others.delete(key)
+          toRekey.forEach(rekeySoon)
+        }, 0)
+      }
+    },
+  }
+
+  /** The changes made on this page, by where the outbox has them. */
+  const ownChanges = new Set<string>()
+
+  /**
+   * The changes the outbox holds, as this page shows them. One that an earlier page or a closed tab made can name a row
+   * by the key it had before it was stored. When this page has the row by its address, it would show twice: the change
+   * names it that way too. Not while its create waits as well: that one makes the row under its first key here.
+   * The outbox gets the change as it is named here when a try fails, so a later page can meet it by either key: the
+   * change keeps the pair of them.
+   */
+  const takenOver = (changes: OfflineTransaction[]): OfflineTransaction[] => {
+    const isUnder = (change: OfflineTransaction) => `tx:${change.id}`
+    const made = new Set(changes.flatMap(change => change.mutations.filter(mutation => mutation.type === 'insert').map(mutation => String(mutation.key))))
+    return inOrder(changes).map((change) => {
+      if (ownChanges.has(isUnder(change)) || others.has(isUnder(change))) return change
+      const addresses = new Map((change.metadata as { addresses?: [string, string][] } | undefined)?.addresses)
+      const firstOf = new Map([...addresses].map(([key, address]) => [address, key]))
+      const mutations = change.mutations.map((mutation) => {
+        const key = String(mutation.key)
+        if (mutation.type === 'insert') return mutation
+        const isFirst = key.startsWith('urn:uuid:')
+        const first = isFirst ? key : firstOf.get(key)
+        const address = isFirst ? addresses.get(key) ?? addressOf(key) ?? aliases.get(key) : key
+        if (address === undefined) return mutation
+        if (first !== undefined) addresses.set(first, address)
+        const here = first !== undefined && (made.has(first) || stored.has(first)) ? first : stored.keyAt(address) ?? address
+        if (here === address) addressed.add(address)
+        if (first !== undefined && here !== first) aliases.set(first, here)
+        if (here === key) return mutation
+        const named = (row: unknown) => ({ ...(row as Row<T>), key: here, resource: address })
+        return { ...mutation, key: here, globalKey: mutation.globalKey.replace(key, here), modified: named(mutation.modified), original: named(mutation.original) } as typeof mutation
+      })
+      others.set(isUnder(change), mutations.map(mutation => String(mutation.key)).filter(key => key.startsWith('urn:uuid:')))
+      return { ...change, mutations, metadata: { ...change.metadata, addresses: [...addresses] } }
+    })
   }
 
   /** Set by the live updates below; leadership can change before they are wired. */
@@ -568,7 +620,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ...withLeader(tabOutbox ?? leadsAfter(found, options.leaderElection ?? defaultLeader(id))),
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
-    beforeRetry: inOrder,
+    beforeRetry: takenOver,
     onLeadershipChange: (leader) => {
       if (!ownStream) leadershipChanged(leader)
     },
@@ -722,7 +774,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const rekeySoon = (key: string) => {
     if (!toRekey.has(key)) return
     setTimeout(() => {
-      if (closed || !toRekey.has(key) || queued.size > 0 || statuses.has(key)) return
+      if (closed || !toRekey.has(key) || queued.size > 0 || isTaken(key) || statuses.has(key)) return
       toRekey.delete(key)
       const entry = stored.get(key)
       if (entry !== undefined) rekeyRow(key, entry)
@@ -787,7 +839,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   })
 
   /** Whether a row or folder is stored and only waits for its new key. */
-  const awaitsKey = (key: string) => toRekey.has(key) && !queued.has(key) && !statuses.has(key)
+  const awaitsKey = (key: string) => toRekey.has(key) && !queued.has(key) && !isTaken(key) && !statuses.has(key)
 
   /** The rows, folders and aliases to save: what waits for its new key has it in the copy, for a later page or another tab. */
   const copied = (): Pick<Snapshot<T>, 'rows' | 'folders' | 'aliases' | 'writes'> => {
@@ -835,13 +887,23 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       const address = stored.get(key)?.resource ?? folderRows.get(key)?.container
       if (address !== undefined) waiting.set(address, key)
     }
+    const aliased: [string, string][] = []
+    // Another tab that made the row can still have it under its first key: here it has the one that the waiting changes name.
+    for (const [key, address] of [...copy.rows.map(entry => [entry.key, entry.resource]), ...copy.folders.map(folder => [folder.key, folder.container])]) {
+      if (address === undefined || !key!.startsWith('urn:uuid:') || toRekey.has(key!) || stored.has(key!) || folderRows.has(key!)) continue
+      if (isTaken(key!)) toRekey.add(key!)
+      else if (addressed.has(address)) {
+        waiting.set(key!, address)
+        aliased.push([key!, address])
+      }
+    }
     if (waiting.size === 0) return copy
     const here = (key: string) => waiting.get(key) ?? key
     return {
       ...copy,
       rows: copy.rows.map(entry => ({ ...entry, key: here(entry.key), ...(entry.folder === undefined ? {} : { folder: here(entry.folder) }) })),
       folders: copy.folders.map(folder => ({ ...folder, key: here(folder.key) })),
-      ...(copy.aliases === undefined ? {} : { aliases: copy.aliases.filter(([from]) => !toRekey.has(from)) }),
+      aliases: [...(copy.aliases ?? []).filter(([from]) => !toRekey.has(from)), ...aliased],
     }
   }
 
@@ -1188,6 +1250,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     })
     adopt({ version: SNAPSHOT_VERSION, rows: next, folders: nextFolders })
     haveAll = true
+    // Made here and stored, and never keyed anew: the page closed before that, and the copy still had the first key.
+    for (const entry of stored.values()) {
+      if (entry.key.startsWith('urn:uuid:') && entry.key !== nodeOf(entry)) toRekey.add(entry.key)
+    }
+    toRekey.forEach(rekeySoon)
     // A copy taken over while it ran may include writes this read came too early for.
     theirs = included
     fresh = true
@@ -1598,7 +1665,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (here === undefined) {
       try {
         const now = await home.read(resource)
-        here = now.id
+        // A change of an earlier page shows the row under its first key here, until it is stored.
+        here = isTaken(key) ? key : now.id
+        if (here === key) toRekey.add(key)
         keep({ key: here, resource, id: now.id, etag: now.etag, modified: '', ...(row.folder === undefined ? {} : { folder: current(row.folder) }), data: now.data, rest: now.rest })
       }
       catch (error) {
@@ -1891,6 +1960,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // What was refused before stays on the device until the outbox holds this change, which takes its place.
     replaces.push(...keys.flatMap(forget))
     const kept = `tx:${transaction.id}`
+    ownChanges.add(kept)
     const replaced = () => {
       onceKept.delete(kept)
       refused.drop(replaces.splice(0))

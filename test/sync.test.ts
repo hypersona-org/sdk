@@ -243,6 +243,33 @@ describe('offline-first sync (fixture server)', () => {
   })
 
   // TanStack DB holds synced rows back while any write is sent, so a row's new key is not on screen until then.
+  it('keeps the @id of a document, and its key, when the copy was saved before rows kept their id', async () => {
+    const synced = sync()
+    await synced.ready
+    synced.insert(milk)
+    await until(() => stored().length === 1 && synced.pending() === 0, 'the first row')
+    const { parent, body } = stored()[0]![1]
+    const id = 'urn:uuid:11111111-1111-4111-8111-111111111111'
+    const address = fake.add({ kind: 'data', parent, body: JSON.stringify({ ...JSON.parse(body), '@id': id, 'name': 'Theirs' }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
+    await synced.refresh()
+    await until(() => [...device.values.values()].some(text => text.includes('Theirs')), 'the copy saved')
+    synced.close()
+    for (const [name, text] of device.values) {
+      const copy = JSON.parse(text) as { rows?: { id?: string }[] }
+      copy.rows?.forEach(row => delete row.id)
+      device.values.set(name, JSON.stringify(copy))
+    }
+
+    const again = sync()
+    await again.ready
+    await again.refresh()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(again.rows.get(id)?.data.name).toBe('Theirs')
+    again.update(again.currentKey(id), { name: 'Theirs, changed' })
+    await until(() => fake.resources.get(address)!.body.includes('Theirs, changed'), 'the change to be sent')
+    expect(JSON.parse(fake.resources.get(address)!.body)).toMatchObject({ '@id': id, 'name': 'Theirs, changed' })
+  })
+
   describe('a row that was just stored, while another write is sent', () => {
     let release: () => void
     beforeEach(() => {
@@ -347,6 +374,28 @@ describe('offline-first sync (fixture server)', () => {
       expect(again.currentKey(first.key)).toBe(first.key)
       again.update(first.key, { name: 'First, changed' })
       expect(names(again)).toEqual(['First, changed'])
+    })
+
+    it('takes its new key after the next read, when the copy still has it under the first one', async () => {
+      const synced = sync()
+      await synced.ready
+      release()
+      const first = synced.insert({ ...milk, name: 'First' })
+      await until(() => synced.currentKey(first.key) !== first.key, 'the new key')
+      const resource = synced.currentKey(first.key)
+      await until(() => [...device.values.values()].some(text => text.includes('"aliases":[[')), 'the copy saved')
+      synced.close()
+      // As a page saved it that closed before the row had its new key.
+      const id = [...device.values.keys()].find(key => device.values.get(key)!.includes('First'))!
+      const copy = JSON.parse(device.values.get(id)!) as { rows: { key: string }[], aliases: [string, string][] }
+      copy.rows[0]!.key = first.key
+      copy.aliases = []
+      device.values.set(id, JSON.stringify(copy))
+
+      const again = sync({ outbox: new MemoryStore() })
+      await until(() => rows(again).some(row => row.key === resource), 'the new key')
+      expect(rows(again).map(row => row.key)).toEqual([resource])
+      expect(again.currentKey(first.key)).toBe(resource)
     })
 
     it('can be changed while the other write waits for a new try, after another tab saved the copy again', async () => {
@@ -3051,6 +3100,138 @@ describe('a second tab of the app, offline', () => {
     await last.ready
     await until(() => outboxed() === 0 && last.pending() === 0, 'everything to be sent')
     expect(saved()).toEqual([])
+  })
+
+  // Such a change names the row by its first key, and the page can have the row by its address: a change made to that
+  // second one ended as a conflict with the person's own (THU-1225).
+  it.each([
+    ['the row was stored', true],
+    ['the row was sent', false],
+  ])('shows a new row once while a change waits that an earlier page made, when that page closed after %s', async (_, wasStored) => {
+    if (!wasStored) fake.offline = true
+    const plain = client
+    let armed = wasStored
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      const answer = await fake.fetch(input, init)
+      if (init?.method === 'POST' && armed && String(init.body).includes('Buy milk')) fake.offline = true
+      return answer
+    } })
+    const first = tab()
+    if (wasStored) await first.ready
+    else {
+      void first.ready.catch(() => undefined)
+      // It has its outbox after a moment.
+      await new Promise(resolve => setTimeout(resolve, 50))
+    }
+    const row = first.insert(milk)
+    first.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 2 && (!wasStored || (stored().length === 1 && fake.offline)), 'the change kept')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    first.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    device.values.clear()
+    armed = false
+
+    // The change of the earlier page is held on its way.
+    let go: () => void = () => undefined
+    const line = new Promise<void>((resolve) => { go = resolve })
+    let held = false
+    fake.offline = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      if (init?.method === 'PUT') {
+        held = true
+        await line
+      }
+      return fake.fetch(input, init)
+    } })
+    const next = tab()
+    void next.ready.catch(() => undefined)
+    client = plain
+    await until(() => held, 'the change on its way')
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(names(next)).toEqual(['Buy oat milk'])
+
+    next.update(rows(next)[0]!.key, { name: 'Buy soy milk' })
+    go()
+    await until(() => next.pending() === 0 && outboxed() === 0, 'everything to be sent')
+    expect(saved()).toEqual(['Buy soy milk'])
+    expect(names(next)).toEqual(['Buy soy milk'])
+    expect(next.status(row.key)).toBe('synced')
+    // The key the app may have kept still names it.
+    await until(() => next.currentKey(row.key) === stored()[0]![0], 'the new key')
+    expect(rows(next).map(one => one.key)).toEqual([stored()[0]![0]])
+  })
+
+  it('shows a row once when a waiting change names its address and the copy has it under its first key', async () => {
+    const first = tab()
+    await first.ready
+    const row = first.insert(milk)
+    await until(() => first.currentKey(row.key) !== row.key, 'the new key')
+    const address = first.currentKey(row.key)
+    await until(() => [...device.values.values()].some(text => text.includes('"aliases":[[')), 'the copy saved')
+    fake.offline = true
+    first.update(address, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 1, 'the change kept')
+    first.close()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    // The copy as it was before the row had its new key: the page closed before it was saved again.
+    const id = [...device.values.keys()].find(key => device.values.get(key)!.includes('Buy '))!
+    const copy = JSON.parse(device.values.get(id)!) as { rows: { key: string, data: Todo }[], aliases: [string, string][] }
+    copy.rows[0]!.key = row.key
+    copy.rows[0]!.data.name = 'Buy milk'
+    copy.aliases = []
+    device.values.set(id, JSON.stringify(copy))
+
+    const next = tab()
+    void next.ready.catch(() => undefined)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(names(next)).toEqual(['Buy oat milk'])
+    fake.offline = false
+    next.retryNow()
+    await until(() => next.pending() === 0 && outboxed() === 0, 'the change to be sent')
+    expect(saved()).toEqual(['Buy oat milk'])
+    await until(() => next.status(address) === 'synced', 'the row to be saved')
+    expect(rows(next).map(one => one.key)).toEqual([address])
+  })
+
+  it('shows a new row once, and stores an edit of it, when the page opens twice while offline', async () => {
+    const plain = client
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      const answer = await fake.fetch(input, init)
+      if (init?.method === 'POST' && String(init.body).includes('Buy milk')) fake.offline = true
+      return answer
+    } })
+    const first = tab()
+    await first.ready
+    const row = first.insert(milk)
+    first.update(row.key, { name: 'Buy oat milk' })
+    await until(() => stored().length === 1 && fake.offline, 'the row to be stored')
+    // The copy is saved, with the row under its first key: the edit still waits.
+    await new Promise(resolve => setTimeout(resolve, 400))
+    first.close()
+    await new Promise(resolve => setTimeout(resolve, 30))
+    client = plain
+
+    const second = tab()
+    void second.ready.catch(() => undefined)
+    // It tries to send the edit, and writes it to the outbox again with the row's address as its key.
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(names(second)).toEqual(['Buy oat milk'])
+    second.close()
+    await new Promise(resolve => setTimeout(resolve, 30))
+
+    const third = tab()
+    void third.ready.catch(() => undefined)
+    await new Promise(resolve => setTimeout(resolve, 300))
+    expect(names(third)).toEqual(['Buy oat milk'])
+
+    third.update(rows(third)[0]!.key, { name: 'Buy soy milk' })
+    fake.offline = false
+    third.retryNow()
+    await until(() => third.pending() === 0 && outboxed() === 0, 'everything to be sent')
+    expect(saved()).toEqual(['Buy soy milk'])
+    expect(third.status(row.key)).toBe('synced')
+    expect(names(third)).toEqual(['Buy soy milk'])
   })
 
   it.each([
