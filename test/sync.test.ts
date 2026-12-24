@@ -2917,17 +2917,21 @@ describe('a second tab of the app, offline', () => {
     return { answer, create }
   }
 
-  /** Lets the closed tab hear its answer just as another one reads the row's create, to take it over. */
-  const answeredWhenRead = ({ answer, create }: { answer: () => void, create: string }) => {
+  /**
+   * The closed tab hears its answer just as another one reads the row's create, to take it over. A tab that runs an
+   * earlier version of the SDK then keeps the address and removes the create, also when another one has its outbox.
+   */
+  const answeredWhenRead = ({ create }: { create: string }) => {
     const read = outbox.get.bind(outbox)
     const state = { answered: false }
-    vi.spyOn(outbox, 'get').mockImplementation(async (key) => {
-      if (key === create && !state.answered) {
+    const { key } = JSON.parse(outbox.values.get(create)!).mutations[0].modified as { key: string }
+    vi.spyOn(outbox, 'get').mockImplementation(async (at) => {
+      if (at === create && !state.answered) {
         state.answered = true
-        answer()
-        await until(() => !outbox.values.has(create), 'the closed tab to hear that the row is stored')
+        outbox.values.set(`${create.slice(0, create.lastIndexOf('|'))}|address:${key}`, stored()[0]![0])
+        outbox.values.delete(create)
       }
-      return read(key)
+      return read(at)
     })
     return state
   }
@@ -2982,6 +2986,71 @@ describe('a second tab of the app, offline', () => {
     // The third tab has the address in its own outbox by now, and forgets it when it looks again.
     third.retryNow()
     await until(() => outboxed() === 0, 'the outbox to be empty')
+  })
+
+  // The next page sends the same create again, and a change made there needs it until its own answer is in (THU-1225).
+  it('leaves a create that the next page has taken over, when a closed tab hears that the row is stored', async () => {
+    const { answer, create } = await closedWhileStoring()
+    fake.offline = true
+    const next = tab()
+    void next.ready.catch(() => undefined)
+    await until(() => next.pending() === 2, 'the next page to have both changes')
+    next.remove(rows(next)[0]!.key)
+    await until(() => outboxed() === 3, 'the removal kept')
+    answer()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(outbox.values.has(create)).toBe(true)
+    next.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    fake.offline = false
+    const last = tab()
+    await last.ready
+    await until(() => outboxed() === 0 && last.pending() === 0, 'everything to be sent')
+    expect(saved()).toEqual([])
+  })
+
+  it('sends a removal made just as the page hears that a row of an earlier page is stored', async () => {
+    fake.offline = true
+    const first = tab()
+    void first.ready.catch(() => undefined)
+    const row = first.insert(milk)
+    await until(() => outboxed() === 1, 'the row kept')
+    first.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    fake.offline = false
+
+    const plain = client
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      const answer = await fake.fetch(input, init)
+      // A create that an earlier page may have sent is read back, and is done after that.
+      if (stored().some(([resource]) => resource === String(input)) && !fake.offline) {
+        next.remove(row.key)
+        fake.offline = true
+      }
+      return answer
+    } })
+    // The device takes a moment, so the removal is not in the outbox yet when the row is stored.
+    const write = outbox.set.bind(outbox)
+    vi.spyOn(outbox, 'set').mockImplementation(async (key, value) => {
+      if (value.includes('"delete"')) await new Promise(resolve => setTimeout(resolve, 20))
+      return write(key, value)
+    })
+    const next = tab({ broadcast: false })
+    void next.ready.catch(() => undefined)
+    client = plain
+    await until(() => fake.offline, 'the row to be stored')
+    await until(() => [...outbox.values.values()].some(change => change.includes('"delete"')), 'the removal kept')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    next.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    device.values.clear()
+
+    fake.offline = false
+    const last = tab()
+    await last.ready
+    await until(() => outboxed() === 0 && last.pending() === 0, 'everything to be sent')
+    expect(saved()).toEqual([])
   })
 
   it.each([
