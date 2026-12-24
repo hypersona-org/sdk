@@ -83,3 +83,32 @@ describe('a disconnect in another tab', () => {
     expect(device.values.size).toBe(0)
   })
 })
+
+// THU-1225: a tab closed while its new row was being stored, and hears that it is while another tab takes over.
+describe('a closed tab whose new row is stored while its changes are moved', () => {
+  const closed = 'todos|tab closed|'
+
+  it('leaves the address to the changes that follow', async () => {
+    const device = new Device()
+    device.values.set(`${closed}address:row`, 'https://example.org/row')
+    device.values.set(`${closed}tx:1`, 'makes the row')
+    device.values.set(`${closed}tx:2`, 'changes the row')
+    const read = device.get
+    vi.spyOn(device, 'get').mockImplementation(async (key) => {
+      const change = await read(key)
+      // Done in the closed tab, just after it was read here.
+      if (key === `${closed}tx:1`) device.values.delete(key)
+      // The device takes a moment for each change, so a clean-up in between has the time to run.
+      await new Promise(resolve => setTimeout(resolve, 2))
+      return change
+    })
+    const outbox = new TabOutbox(device, 'todos', locks, async () => undefined)
+    await outbox.requestLeadership()
+    expect(outbox.addressOf('row')).toBe('https://example.org/row')
+    expect([...device.values.keys()].sort()).toEqual(['todos|address:row', 'todos|tx:2'])
+
+    await outbox.storage.delete('tx:2')
+    await vi.waitFor(() => expect(device.values.size).toBe(0))
+    outbox.releaseLeadership()
+  })
+})

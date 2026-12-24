@@ -1475,6 +1475,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     await known
     running++
     try {
+      const unknown = unknownIn(mutations)
+      if (unknown.length > 0) await tabOutbox?.findAddresses(unknown).catch(() => undefined)
       // One after the other: a folder is made before the rows that go in it.
       let reached = 0
       await sequentially(mutations, (mutation, index) => {
@@ -1829,16 +1831,25 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * The addresses of the stored rows and folders these changes name by the key they had before. Another tab may send
    * the changes, after this one closed, and does not know those keys.
    */
-  const addressesIn = (mutations: PendingMutation[]): [string, string][] => {
+  const addressesIn = (mutations: PendingMutation[]): [string, string][] => namedIn(mutations).flatMap((key) => {
+    const address = stored.get(current(key))?.resource ?? folderRows.get(current(key))?.container ?? addressOf(key)
+    return address === undefined ? [] : [[key, address]]
+  })
+
+  /** The rows and folders these changes name by the key they had before they were stored. */
+  const namedIn = (mutations: PendingMutation[]): string[] => {
     const values = mutations.flatMap((mutation) => {
       const { folder, data } = mutation.modified as { folder?: string, data?: Record<string, unknown> }
       return [mutation.key as string, folder, ...[...references].map(name => data?.[name])]
     })
-    return [...new Set(values)].flatMap((key) => {
-      if (typeof key !== 'string' || !key.startsWith('urn:uuid:')) return []
-      const address = stored.get(current(key))?.resource ?? folderRows.get(current(key))?.container ?? addressOf(key)
-      return address === undefined ? [] : [[key, address]]
-    })
+    return [...new Set(values)].filter((key): key is string => typeof key === 'string' && key.startsWith('urn:uuid:'))
+  }
+
+  /** The first keys of rows and folders that these changes name, and that this tab does not know: not those they make. */
+  const unknownIn = (mutations: PendingMutation[]): string[] => {
+    const made = new Set(mutations.filter(mutation => mutation.type === 'insert').map(mutation => String(mutation.key)))
+    return namedIn(mutations)
+      .filter(key => !made.has(key) && !stored.has(current(key)) && !folderRows.has(current(key)) && addressOf(key) === undefined)
   }
 
   /** Rows made on this page whose create was not sent yet. One from an earlier page may have been. */

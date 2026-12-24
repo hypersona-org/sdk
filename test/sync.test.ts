@@ -2891,6 +2891,55 @@ describe('a second tab of the app, offline', () => {
     if (folder !== undefined) await until(() => rows(left)[0]?.folder === [...left.folders.values()][0]?.key && left.folders.size === 1, 'the folder of the row')
   })
 
+  // The answer comes after the tab closed, and after its changes were listed to take over: the address the row got is
+  // not in that list, and the row's own create is gone from it (THU-1225).
+  it.each([
+    ['another tab takes its changes over', true],
+    ['the next page reads its outbox', false],
+  ])('sends a change of a new row that is stored just as %s', async (_, other) => {
+    const left = other ? tab() : undefined
+    await left?.ready
+    let release: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const plain = client
+    let sent = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      const answer = await fake.fetch(input, init)
+      if (init?.method === 'POST' && String(init.body).includes('Buy milk')) {
+        sent = true
+        await gate
+      }
+      return answer
+    } })
+    const closing = tab({ broadcast: false })
+    await closing.ready
+    client = plain
+    const row = closing.insert(milk)
+    closing.update(row.key, { name: 'Buy oat milk' })
+    await until(() => sent && outboxed() === 2, 'the row to be on its way')
+    const create = [...outbox.values].find(([, change]) => !change.includes('Buy oat milk'))![0]
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+
+    const read = outbox.get.bind(outbox)
+    let released = false
+    vi.spyOn(outbox, 'get').mockImplementation(async (key) => {
+      if (key === create && !released) {
+        released = true
+        release()
+        await until(() => !outbox.values.has(create), 'the closed tab to hear that the row is stored')
+      }
+      return read(key)
+    })
+    const open = left ?? tab()
+    await open.ready
+    open.retryNow()
+    await until(() => saved()[0] === 'Buy oat milk' && open.pending() === 0, 'the change to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    await open.refresh()
+    expect(names(open)).toEqual(['Buy oat milk'])
+  })
+
   it('does not call a change a conflict because the open tab has an older row', async () => {
     const left = tab()
     await left.ready

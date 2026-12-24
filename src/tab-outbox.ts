@@ -80,6 +80,9 @@ export class TabOutbox implements LeaderElection {
   private leading = false
   private closed = false
   private looking: Promise<void> | undefined
+  /** Set while changes are moved here: the addresses come first, and must stay for the changes that follow. */
+  private moving = false
+  private tidying: Promise<void> = Promise.resolve()
 
   /**
    * `beforeTaking` runs before this tab sends what another one left: the rows it changes may be new to this tab. The
@@ -195,6 +198,22 @@ export class TabOutbox implements LeaderElection {
     return this.kept.get(ADDRESS + key)
   }
 
+  /**
+   * Looks on the device, in the outbox of every tab, for the addresses of rows and folders that this tab does not have.
+   * A tab can close while its new row is being stored: the address comes after another tab took over its changes. Kept
+   * in memory only, so nothing is written after a disconnect: the device has it where it was found.
+   */
+  async findAddresses(keys: string[]): Promise<void> {
+    const wanted = keys.filter(key => !this.kept.has(ADDRESS + key))
+    if (wanted.length === 0 || this.inMemory) return
+    const there = (await this.adapter.keys()).filter(key => queueOf(key, this.scope) !== undefined)
+    await sequentially(wanted, async (key) => {
+      const at = there.find(stored => stored.endsWith(`|${ADDRESS}${key}`))
+      const address = at === undefined ? null : await this.adapter.get(at)
+      if (address !== null) this.kept.set(ADDRESS + key, address)
+    })
+  }
+
   /** Another tab disconnected: this one goes on with what it has, and keeps nothing on the device any more. */
   async letGo(): Promise<void> {
     await this.looking
@@ -219,8 +238,14 @@ export class TabOutbox implements LeaderElection {
     })
   }
 
-  /** Forgets the addresses once no change is left that may need them. */
-  private async tidy(): Promise<void> {
+  /** Forgets the addresses once no change is left that may need them. A closed tab can't tell: another has its changes. */
+  private tidy(): Promise<void> {
+    this.tidying = this.tidying.then(() => this.forgetAddresses()).catch(() => undefined)
+    return this.tidying
+  }
+
+  private async forgetAddresses(): Promise<void> {
+    if (this.closed || this.moving) return
     const keys = await this.storage.keys()
     if (keys.some(key => key.startsWith(CHANGE))) return
     await sequentially(keys.filter(key => key.startsWith(ADDRESS)), key => this.storage.delete(key))
@@ -242,6 +267,13 @@ export class TabOutbox implements LeaderElection {
 
   /** Moves what tabs that are gone left into this tab's outbox. True when there was something. */
   private async takeOver(): Promise<boolean> {
+    this.moving = true
+    // One that began before must not remove an address that is moved here now.
+    await this.tidying
+    return this.moveHere().finally(() => { this.moving = false })
+  }
+
+  private async moveHere(): Promise<boolean> {
     let found = false
     const left = new Set((await this.adapter.keys()).flatMap(key => queueOf(key, this.scope) ?? []))
     // Moving a change onto itself would remove it.
