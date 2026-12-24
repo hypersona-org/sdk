@@ -112,3 +112,62 @@ describe('a closed tab whose new row is stored while its changes are moved', () 
     outbox.releaseLeadership()
   })
 })
+
+// THU-1225: the next page has the outbox of a tab that closed, and that tab still has something to write.
+describe('a closed tab whose outbox another one has', () => {
+  /** Locks as a browser grants them, for requests that do not wait. */
+  const held = () => {
+    const names = new Set<string>()
+    return {
+      request: async (name: string, _: unknown, callback: (lock: unknown) => unknown) => {
+        if (names.has(name)) return callback(null)
+        names.add(name)
+        try {
+          return await callback({ name })
+        }
+        finally {
+          names.delete(name)
+        }
+      },
+    } as unknown as LockManager
+  }
+
+  /** A tab that closed, and the next one, which has its outbox. */
+  const pages = async () => {
+    const device = new Device()
+    const shared = held()
+    const closed = new TabOutbox(device, 'todos', shared, async () => undefined)
+    await closed.requestLeadership()
+    await closed.storage.set('tx:1', 'on its way')
+    closed.releaseLeadership()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const next = new TabOutbox(device, 'todos', shared, async () => undefined)
+    await next.requestLeadership()
+    return { device, closed, next }
+  }
+
+  it('leaves a change that the other one has', async () => {
+    const { device, closed, next } = await pages()
+    await closed.storage.set('tx:1', 'done')
+    await closed.storage.delete('tx:1')
+    expect([...device.values]).toEqual([['todos|tx:1', 'on its way']])
+    next.releaseLeadership()
+  })
+
+  it('still keeps a change made just before it closed', async () => {
+    const { device, closed, next } = await pages()
+    await closed.storage.set('tx:2', 'a new change')
+    expect(device.values.size).toBe(2)
+    await next.look()
+    expect(device.values.get('todos|tx:2')).toBe('a new change')
+    next.releaseLeadership()
+  })
+
+  it('cleans up after itself when no other one has it', async () => {
+    const { device, closed, next } = await pages()
+    next.releaseLeadership()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await closed.storage.delete('tx:1')
+    expect(device.values.size).toBe(0)
+  })
+})

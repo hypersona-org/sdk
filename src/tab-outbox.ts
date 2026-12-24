@@ -113,13 +113,15 @@ export class TabOutbox implements LeaderElection {
         // this one hears of it in a moment. It must not put the change back.
         // Told while that was read, or the change is done: it stays off the device too.
         if (this.onDevice.has(key) && (await queue.get(key) === null || this.inMemory || !this.kept.has(key))) return
-        await queue.set(key, change)
+        const written = await this.whileMine(() => queue.set(key, change))
+        // A change that is not kept anywhere yet, made just before this tab closed: left for another tab to find.
+        if (!written && key.startsWith(CHANGE) && !this.onDevice.has(key)) await adapter.set(`${closedQueue(scope)}|${key}`, change)
         this.onDevice.add(key)
       },
       delete: async (key) => {
         this.kept.delete(key)
         this.onDevice.delete(key)
-        if (!this.inMemory) await queue.delete(key)
+        if (!this.inMemory) await this.whileMine(() => queue.delete(key))
         // A take-over under way brings addresses before the changes that need them: after it, then.
         if (key.startsWith(CHANGE)) void (this.looking ?? Promise.resolve()).then(() => this.tidy()).catch(() => undefined)
       },
@@ -130,6 +132,20 @@ export class TabOutbox implements LeaderElection {
         await queue.clear()
       },
     }
+  }
+
+  /**
+   * Writes to this tab's outbox. A closed tab still hears what became of a change it was sending, and writes only while
+   * no other tab has its outbox: one that has may be sending the same change by then, with another one made on top of
+   * it, and needs both to stay until it is done itself (THU-1225). False when nothing was written.
+   */
+  private async whileMine(write: () => Promise<void>): Promise<boolean> {
+    if (!this.closed) return write().then(() => true)
+    return this.locks.request(leaderName(this.mine), { ifAvailable: true }, async (lock) => {
+      if (lock === null) return false
+      await write()
+      return true
+    })
   }
 
   async requestLeadership(): Promise<boolean> {

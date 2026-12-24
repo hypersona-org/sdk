@@ -530,12 +530,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const unsubscribeFolders = folders.subscribeChanges(() => undefined)
 
   /** What to do once the outbox holds a change, by the key it has there. */
-  const onceKept = new Map<string, () => void>()
+  const onceKept = new Map<string, () => Promise<void>>()
   const tellingWhenKept = (storage: StorageAdapter | undefined): StorageAdapter | undefined => storage && {
     ...storage,
     set: async (key, change) => {
       await storage.set(key, change)
-      onceKept.get(key)?.()
+      await onceKept.get(key)?.()
     },
   }
 
@@ -1895,7 +1895,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       onceKept.delete(kept)
       refused.drop(replaces.splice(0))
     }
-    if (replaces.length > 0) onceKept.set(kept, replaced)
+    onceKept.set(kept, async () => {
+      replaced()
+      // A row or folder that was stored while this was written: nothing was seen to need its address then.
+      const known = new Set(addresses.map(([key]) => key))
+      const since = addressesIn(mutations).filter(([key]) => !known.has(key))
+      await sequentially(since, async ([key, address]) => tabOutbox?.keepAddress(key, address))
+    })
     void transaction.commit().then(() => {
       replaced()
       countQueued(keys, -1)
