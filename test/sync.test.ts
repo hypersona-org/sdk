@@ -2891,6 +2891,115 @@ describe('a second tab of the app, offline', () => {
     if (folder !== undefined) await until(() => rows(left)[0]?.folder === [...left.folders.values()][0]?.key && left.folders.size === 1, 'the folder of the row')
   })
 
+  /** A tab that makes a row and changes it, and closes before it hears that the row is stored: `answer` tells it. */
+  const closedWhileStoring = async () => {
+    let answer: () => void = () => undefined
+    const gate = new Promise<void>((resolve) => { answer = resolve })
+    const plain = client
+    let sent = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      const response = await fake.fetch(input, init)
+      if (init?.method === 'POST' && String(init.body).includes('Buy milk')) {
+        sent = true
+        await gate
+      }
+      return response
+    } })
+    const closing = tab({ broadcast: false })
+    await closing.ready
+    client = plain
+    const row = closing.insert(milk)
+    closing.update(row.key, { name: 'Buy oat milk' })
+    await until(() => sent && outboxed() === 2, 'the row to be on its way')
+    const create = [...outbox.values].find(([, change]) => !change.includes('Buy oat milk'))![0]
+    closing.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    return { answer, create }
+  }
+
+  /** Lets the closed tab hear its answer just as another one reads the row's create, to take it over. */
+  const answeredWhenRead = ({ answer, create }: { answer: () => void, create: string }) => {
+    const read = outbox.get.bind(outbox)
+    const state = { answered: false }
+    vi.spyOn(outbox, 'get').mockImplementation(async (key) => {
+      if (key === create && !state.answered) {
+        state.answered = true
+        answer()
+        await until(() => !outbox.values.has(create), 'the closed tab to hear that the row is stored')
+      }
+      return read(key)
+    })
+    return state
+  }
+
+  // The answer comes after the tab closed, and after its changes were listed to take over: the address the row got is
+  // not in that list, and the row's own create is gone from it (THU-1225).
+  it.each([
+    ['another tab takes its changes over', true],
+    ['the next page reads its outbox', false],
+  ])('sends a change of a new row that is stored just as %s', async (_, other) => {
+    const left = other ? tab() : undefined
+    await left?.ready
+    answeredWhenRead(await closedWhileStoring())
+    const open = left ?? tab()
+    await open.ready
+    open.retryNow()
+    await until(() => saved()[0] === 'Buy oat milk' && open.pending() === 0, 'the change to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    await open.refresh()
+    expect(names(open)).toEqual(['Buy oat milk'])
+  })
+
+  it('sends that change also when a third tab clears up what the closed one left', async () => {
+    let go: () => void = () => undefined
+    const line = new Promise<void>((resolve) => { go = resolve })
+    let held = false
+    const plain = client
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      if (init?.method === 'POST' && String(init.body).includes('Buy bread')) {
+        held = true
+        await line
+      }
+      return fake.fetch(input, init)
+    } })
+    const taking = tab()
+    await taking.ready
+    client = plain
+    const third = tab()
+    await third.ready
+    const state = answeredWhenRead(await closedWhileStoring())
+    // What this tab takes over waits behind a change of its own.
+    taking.insert({ ...milk, name: 'Buy bread' })
+    await until(() => held, 'the change in front to be on its way')
+    taking.retryNow()
+    await until(() => state.answered, 'the changes to be taken over')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    third.retryNow()
+    await new Promise(resolve => setTimeout(resolve, 50))
+    go()
+    await until(() => taking.pending() === 0 && saved().includes('Buy oat milk'), 'the change to be stored')
+    expect(saved()).toEqual(['Buy bread', 'Buy oat milk'])
+    // The third tab has the address in its own outbox by now, and forgets it when it looks again.
+    third.retryNow()
+    await until(() => outboxed() === 0, 'the outbox to be empty')
+  })
+
+  it.each([
+    ['another tab', true],
+    ['the next page', false],
+  ])('leaves no address on the device when %s disconnects before a closed one hears that its row is stored', async (_, other) => {
+    const left = other ? tab() : undefined
+    await left?.ready
+    const { answer } = await closedWhileStoring()
+    const open = left ?? tab()
+    await open.disconnect()
+    expect(outboxed()).toBe(0)
+    const written = vi.spyOn(outbox, 'set')
+    answer()
+    await until(() => written.mock.calls.some(([key]) => key.includes('|address:')), 'the address to be kept')
+    await until(() => outboxed() === 0, 'the address to be removed')
+  })
+
   it('does not call a change a conflict because the open tab has an older row', async () => {
     const left = tab()
     await left.ready
