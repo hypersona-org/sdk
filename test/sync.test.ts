@@ -243,6 +243,33 @@ describe('offline-first sync (fixture server)', () => {
   })
 
   // TanStack DB holds synced rows back while any write is sent, so a row's new key is not on screen until then.
+  it('keeps the @id of a document, and its key, when the copy was saved before rows kept their id', async () => {
+    const synced = sync()
+    await synced.ready
+    synced.insert(milk)
+    await until(() => stored().length === 1 && synced.pending() === 0, 'the first row')
+    const { parent, body } = stored()[0]![1]
+    const id = 'urn:uuid:11111111-1111-4111-8111-111111111111'
+    const address = fake.add({ kind: 'data', parent, body: JSON.stringify({ ...JSON.parse(body), '@id': id, 'name': 'Theirs' }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
+    await synced.refresh()
+    await until(() => [...device.values.values()].some(text => text.includes('Theirs')), 'the copy saved')
+    synced.close()
+    for (const [name, text] of device.values) {
+      const copy = JSON.parse(text) as { rows?: { id?: string }[] }
+      copy.rows?.forEach(row => delete row.id)
+      device.values.set(name, JSON.stringify(copy))
+    }
+
+    const again = sync()
+    await again.ready
+    await again.refresh()
+    await new Promise(resolve => setTimeout(resolve, 100))
+    expect(again.rows.get(id)?.data.name).toBe('Theirs')
+    again.update(again.currentKey(id), { name: 'Theirs, changed' })
+    await until(() => fake.resources.get(address)!.body.includes('Theirs, changed'), 'the change to be sent')
+    expect(JSON.parse(fake.resources.get(address)!.body)).toMatchObject({ '@id': id, 'name': 'Theirs, changed' })
+  })
+
   describe('a row that was just stored, while another write is sent', () => {
     let release: () => void
     beforeEach(() => {

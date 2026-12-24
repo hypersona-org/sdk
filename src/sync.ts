@@ -1252,7 +1252,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     haveAll = true
     // Made here and stored, and never keyed anew: the page closed before that, and the copy still had the first key.
     for (const entry of stored.values()) {
-      if (entry.key.startsWith('urn:uuid:') && entry.key !== entry.id) toRekey.add(entry.key)
+      if (entry.key.startsWith('urn:uuid:') && entry.key !== nodeOf(entry)) toRekey.add(entry.key)
     }
     toRekey.forEach(rekeySoon)
     // A copy taken over while it ran may include writes this read came too early for.
