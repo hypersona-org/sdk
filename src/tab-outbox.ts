@@ -204,14 +204,17 @@ export class TabOutbox implements LeaderElection {
    * in memory only, so nothing is written after a disconnect: the device has it where it was found.
    */
   async findAddresses(keys: string[]): Promise<void> {
-    const wanted = keys.filter(key => !this.kept.has(ADDRESS + key))
-    if (wanted.length === 0 || this.inMemory) return
-    const there = (await this.adapter.keys()).filter(key => queueOf(key, this.scope) !== undefined)
-    await sequentially(wanted, async (key) => {
-      const at = there.find(stored => stored.endsWith(`|${ADDRESS}${key}`))
-      const address = at === undefined ? null : await this.adapter.get(at)
-      if (address !== null) this.kept.set(ADDRESS + key, address)
-    })
+    // Twice: another tab can move an address between the list and the read.
+    for (let pass = 0; pass < 2; pass++) {
+      const wanted = keys.filter(key => !this.kept.has(ADDRESS + key))
+      if (wanted.length === 0 || this.inMemory) return
+      const there = (await this.adapter.keys()).filter(key => queueOf(key, this.scope) !== undefined)
+      await sequentially(wanted, async (key) => {
+        const at = there.find(stored => stored.endsWith(`|${ADDRESS}${key}`))
+        const address = at === undefined ? null : await this.adapter.get(at)
+        if (address !== null) this.kept.set(ADDRESS + key, address)
+      })
+    }
   }
 
   /** Another tab disconnected: this one goes on with what it has, and keeps nothing on the device any more. */
@@ -238,14 +241,17 @@ export class TabOutbox implements LeaderElection {
     })
   }
 
-  /** Forgets the addresses once no change is left that may need them. A closed tab can't tell: another has its changes. */
+  /** Forgets the addresses once no change is left that may need them. */
   private tidy(): Promise<void> {
     this.tidying = this.tidying.then(() => this.forgetAddresses()).catch(() => undefined)
     return this.tidying
   }
 
   private async forgetAddresses(): Promise<void> {
-    if (this.closed || this.moving) return
+    if (this.moving) return
+    // In the outbox of any tab: another one may have taken over the change that needs an address kept here.
+    const waits = (key: string) => key.startsWith(CHANGE, (queueOf(key, this.scope)?.length ?? key.length) + 1)
+    if ((await this.adapter.keys()).some(waits)) return
     const keys = await this.storage.keys()
     if (keys.some(key => key.startsWith(CHANGE))) return
     await sequentially(keys.filter(key => key.startsWith(ADDRESS)), key => this.storage.delete(key))
