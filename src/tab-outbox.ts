@@ -81,6 +81,8 @@ export class TabOutbox implements LeaderElection {
   private mine: string
   private leading = false
   private closed = false
+  /** Set while this tab has the lock of the place where it leaves its changes. */
+  private inPlace = false
   private looking: Promise<void> | undefined
   /** Set while changes are moved here: the addresses come first, and must stay for the changes that follow. */
   private moving = false
@@ -145,7 +147,7 @@ export class TabOutbox implements LeaderElection {
    * name a row nobody knows (THU-1281). False when nothing was written.
    */
   private async whileMine(write: () => Promise<void>): Promise<boolean> {
-    if (!this.closed) return write().then(() => true)
+    if (!this.closed || this.inPlace) return write().then(() => true)
     return this.locks.request(leaderName(this.mine), { ifAvailable: true }, async (lock) => {
       if (lock === null) return false
       // Asked for at once, and carried out in this order. One after the other, a tab that opens meanwhile could read the
@@ -155,9 +157,35 @@ export class TabOutbox implements LeaderElection {
     })
   }
 
+  /**
+   * Closes this tab, and has `write` put its last changes in its outbox. A tab that closes before it had one writes them
+   * in one place of its own, under one lock: another tab may have the shared one and not look there again, and two
+   * tabs that each took a part would leave one with a change of a row it does not know (THU-1301).
+   */
+  leave<R>(write: () => Promise<R>): Promise<R> {
+    if (this.held.length > 0 || this.closed) {
+      const written = write()
+      this.releaseLeadership()
+      return written
+    }
+    this.mine = closedQueue(this.scope)
+    this.releaseLeadership()
+    return this.locks.request(leaderName(this.mine), async () => {
+      this.inPlace = true
+      try {
+        return await write()
+      }
+      finally {
+        this.inPlace = false
+      }
+    })
+  }
+
   async requestLeadership(): Promise<boolean> {
     await this.found
-    if (!await this.hold(this.scope)) {
+    const shared = !this.closed && await this.hold(this.scope)
+    if (this.closed) return false
+    if (!shared) {
       this.mine = closedQueue(this.scope)
       // Without a lock another tab would take this one for closed and send its changes too.
       if (!await this.hold(this.mine)) return false

@@ -1481,10 +1481,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The changes that `close()` left on the device, by id, and whether they are there. */
   const leaving = new Map<string, Promise<boolean>>()
   const leaveUnwritten = () => {
-    if (outboxStorage === undefined || disconnecting) return
+    if (outboxStorage === undefined || disconnecting || unwritten.size === 0) return
     const outbox = new OutboxManager(outboxStorage, collections)
     const left = [...unwritten.values()]
-    left.forEach(change => leaving.set(change.id, outbox.add(change).then(() => true, () => false)))
+    const write = () => Promise.all(left.map(change => outbox.add(change).then(() => true, () => false)))
+    const written = (tabOutbox === undefined ? write() : tabOutbox.leave(write)).catch((): boolean[] => [])
+    left.forEach((change, index) => leaving.set(change.id, written.then(kept => kept[index] === true)))
   }
 
   const redoOf = (mutation: PendingMutation): Redo<T> => {
@@ -2047,10 +2049,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // The later change was made on top of this one, which will never be stored: it is stored on top of the row as it is.
       keys.filter(key => made.get(key) !== mine.get(key) && queued.has(key)).forEach(key => rebase.add(key))
       if (stuck.length === 0) {
+        unwritten.delete(kept)
         replaced()
         return
       }
       const failed = (detail: string, redo: Redo<T>[]) => {
+        unwritten.delete(kept)
         const lostWrites = new Set(stuck)
         record(mutations.filter(mutation => lostWrites.has(String(mutation.key))).map(mutation => ({ ...writeOf(mutation), detail })), redo)
         replaced()
@@ -2066,7 +2070,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         return
       }
       setTimeout(() => {
+        // Until here a close leaves the change itself; from here on it is another one.
         if (closed) return
+        unwritten.delete(kept)
         // A batch runs anew and makes its new rows under new keys: the earlier keys name nothing any more.
         if (given === 0) setStatus(stuck, undefined)
         try {
@@ -2420,11 +2426,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     streams?.release()
     unsubscribeRows.unsubscribe()
     unsubscribeFolders.unsubscribe()
-    // Written while this page still has its outbox, so before the next one reads it. A page that has not taken its
-    // outbox yet writes as a closed one does: another page may have it.
-    if (started) leaveUnwritten()
+    // Before the outbox is let go of, so before the next page reads it.
+    leaveUnwritten()
     executor.dispose()
-    if (!started) leaveUnwritten()
   }
 
   let gone: Promise<void> | undefined

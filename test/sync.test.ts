@@ -2782,6 +2782,43 @@ describe('a second tab of the app, offline', () => {
     })
   })
 
+  it('gives the changes of a page that closed while it opened to an open page, all to the same one', async () => {
+    const tabs = [tab(), tab()]
+    await Promise.all(tabs.map(one => one.ready))
+    fake.offline = true
+    const synced = tab()
+    synced.ready.catch(() => undefined)
+    const row = synced.insert(milk)
+    synced.update(row.key, { name: 'Buy oat milk' })
+    synced.close()
+    await until(() => outboxed() === 2, 'both changes kept')
+    expect(new Set([...outbox.values.keys()].map(key => key.split('tx:')[0])).size).toBe(1)
+    fake.offline = false
+    tabs.forEach(one => one.retryNow())
+    await until(() => outboxed() === 0 && saved().length === 1, 'the changes to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(tabs.flatMap(one => one.failures())).toEqual([])
+  })
+
+  it('leaves a change that waits to be put back, and none that is shown as failed', async () => {
+    const synced = tab()
+    await synced.ready
+    // The executor takes no change any more once the device did not remove one.
+    vi.spyOn(outbox, 'delete').mockRejectedValueOnce(new Error('The device is busy'))
+    synced.insert({ ...milk, name: 'First' })
+    await until(() => saved().length === 1, 'the first row')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    const row = synced.insert(milk)
+    await until(() => synced.status(row.key) === 'failed', 'the second row to fail')
+    // This one waits to be put back when the page closes.
+    synced.insert({ ...milk, name: 'Third' })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    synced.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const left = (name: string) => [...outbox.values.values()].filter(change => change.includes(name)).length
+    expect([left('Buy milk'), left('Third')]).toEqual([0, 1])
+  })
+
   it('sends a change made just before it closed where the outbox cannot keep it', async () => {
     const synced = tab()
     synced.insert(milk)
