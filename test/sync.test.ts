@@ -2788,6 +2788,8 @@ describe('a second tab of the app, offline', () => {
     vi.spyOn(outbox, 'set').mockRejectedValue(new Error('The device is full'))
     synced.close()
     await until(() => saved().length === 1, 'the row to be stored')
+    expect(saved()).toEqual(['Buy milk'])
+    expect(outboxed()).toBe(0)
   })
 
   it.each(['with', 'without'])('leaves nothing of a row made when the page opened after a disconnect, %s Web Locks', async (locks) => {
