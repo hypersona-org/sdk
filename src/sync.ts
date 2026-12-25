@@ -9,7 +9,7 @@
  */
 import { createCollection } from '@tanstack/db'
 import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
-import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, OfflineTransactionAPI, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
+import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, OfflineTransactionAPI, OutboxManager, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
 import type { CreateOfflineTransactionOptions, LeaderElection, OfflineConfig, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
 import { ClientViolationError, inParallel, restFor } from './client.js'
@@ -265,7 +265,7 @@ export interface Synced<T> {
    * with what they show and still have to send, but keep none of it on the device until they are loaded again.
    */
   disconnect(): Promise<void>
-  /** Stops timers and listeners. The device copy stays. */
+  /** Stops timers and listeners. The device copy stays, and so does what is not sent yet: the next page sends it. */
   close(): void
 }
 
@@ -536,9 +536,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** What to do once the outbox holds a change, by the key it has there. */
   const onceKept = new Map<string, () => Promise<void>>()
+  /** The changes the outbox has not been asked to write yet, by where it will have them: what `close()` leaves there. */
+  const unwritten = new Map<string, OfflineTransaction>()
   const tellingWhenKept = (storage: StorageAdapter | undefined): StorageAdapter | undefined => storage && {
     ...storage,
     set: async (key, change) => {
+      unwritten.delete(key)
       await storage.set(key, change)
       await onceKept.get(key)?.()
     },
@@ -611,11 +614,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     addresses?.forEach(([key, address]) => firstKeys.set(key, address))
     return persist(transaction.mutations as PendingMutation[], { id: transaction.id, idempotencyKey, ...(moved === undefined ? {} : { moved }) })
   }
+  const collections: OfflineConfig['collections'] = { [`${id} rows`]: rows, [`${id} folders`]: folders }
+  const outboxStorage = tellingWhenKept(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id)))
   const executor: OfflineExecutor = startOfflineExecutor({
-    collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
+    collections,
     mutationFns: { [MUTATION]: mutate },
     // The outbox is scoped to this sync, so disconnecting one persona or shape leaves the others' writes alone.
-    ...withOutbox(tellingWhenKept(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id)))),
+    ...withOutbox(outboxStorage),
     // One leader per sync, not one per page: TanStack's default lock name is shared by every executor of the origin, so
     // a second sync in the same page never led, and its writes ran beside each other with no outbox (THU-547).
     ...withLeader(tabOutbox ?? leadsAfter(found, options.leaderElection ?? defaultLeader(id))),
@@ -1450,20 +1455,36 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * at once and undo it when that fails, with every later change of the same row (THU-1278). Such a change waits for the
    * outbox, and is sent at once only where there is none. TanStack has no public way in: where a version of it lacks
    * `persistTransaction`, a change made that early is sent at once.
+   *
+   * The executor takes a change a moment after it is made, and refuses it once the sync is closed. `leaveUnwritten`
+   * leaves such a change on the device, for the next page to send (THU-1301).
    */
   const offlineTransaction = (given: Omit<CreateOfflineTransactionOptions, 'mutationFnName' | 'autoCommit'>) => {
     const whole = { ...given, mutationFnName: MUTATION, autoCommit: false }
     const inside = executor as unknown as { persistTransaction?: (change: OfflineTransaction) => Promise<void> }
-    if (started || typeof inside.persistTransaction !== 'function') return executor.createOfflineTransaction(whole)
+    if ((started && !executor.isOfflineEnabled) || typeof inside.persistTransaction !== 'function') return executor.createOfflineTransaction(whole)
     return new OfflineTransactionAPI(whole, mutate, async (change) => {
-      await starting
+      unwritten.set(`tx:${change.id}`, change)
+      if (!started) await starting
       // The outbox may be cleared already: the change would stay in it.
       if (disconnecting) throw new NonRetriableError('This sync is disconnected')
       if (executor.isOfflineEnabled) return inside.persistTransaction?.(change)
+      if (await leaving.get(change.id)) throw new NonRetriableError('This sync is closed')
+      // Sent from here on: a later close must not leave it in an outbox as well.
+      unwritten.delete(`tx:${change.id}`)
       const { id, mutations, metadata, idempotencyKey } = change
       await mutate({ transaction: { id, mutations, metadata } as unknown as Parameters<typeof mutate>[0]['transaction'], idempotencyKey })
       executor.resolveTransaction(id, undefined)
     }, executor)
+  }
+
+  /** The changes that `close()` left on the device, by id, and whether they are there. */
+  const leaving = new Map<string, Promise<boolean>>()
+  const leaveUnwritten = () => {
+    if (outboxStorage === undefined || disconnecting) return
+    const outbox = new OutboxManager(outboxStorage, collections)
+    const left = [...unwritten.values()]
+    left.forEach(change => leaving.set(change.id, outbox.add(change).then(() => true, () => false)))
   }
 
   const redoOf = (mutation: PendingMutation): Redo<T> => {
@@ -2399,18 +2420,25 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     streams?.release()
     unsubscribeRows.unsubscribe()
     unsubscribeFolders.unsubscribe()
+    // Written while this page still has its outbox, so before the next one reads it. A page that has not taken its
+    // outbox yet writes as a closed one does: another page may have it.
+    if (started) leaveUnwritten()
     executor.dispose()
+    if (!started) leaveUnwritten()
   }
 
   let gone: Promise<void> | undefined
   const disconnect = async (): Promise<void> => {
     disconnecting = true
     await found
+    await Promise.all(leaving.values())
     // Where the shape lives is remembered per persona; a disconnect forgets it with the copy.
     await home?.then(found => found.forget()).catch(() => undefined)
     // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
     await executor.clearOutbox().catch(() => undefined)
     await tabOutbox?.clear().catch(() => undefined)
+    // The executor has no outbox when the sync was closed before it had one.
+    if (outboxStorage !== undefined && leaving.size > 0) await new OutboxManager(outboxStorage, collections).clear().catch(() => undefined)
     // An app that left its page first has closed this sync and its channel: the other tabs hear it over a new one then.
     if (closed && channel !== undefined) {
       sayDisconnected(id)
