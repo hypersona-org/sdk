@@ -163,11 +163,23 @@ describe('a closed tab whose outbox another one has', () => {
     next.releaseLeadership()
   })
 
+  // THU-1281
+  it('leaves the address of its new row to a change that the other one made and left', async () => {
+    const { device, closed, next } = await pages()
+    closed.noteStored('row', 'https://example.org/row')
+    await next.storage.set('tx:2', 'changes the row')
+    next.releaseLeadership()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    await closed.storage.delete('tx:1')
+    expect([...device.values.keys()].sort()).toEqual(['todos|address:row', 'todos|tx:2'])
+  })
+
   it('cleans up after itself when no other one has it', async () => {
     const { device, closed, next } = await pages()
     next.releaseLeadership()
     await new Promise(resolve => setTimeout(resolve, 0))
+    closed.noteStored('row', 'https://example.org/row')
     await closed.storage.delete('tx:1')
-    expect(device.values.size).toBe(0)
+    await vi.waitFor(() => expect(device.values.size).toBe(0))
   })
 })
