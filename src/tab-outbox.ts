@@ -13,6 +13,8 @@ import type { LeaderElection, StorageAdapter } from '@tanstack/offline-transacti
 const LOOK_EVERY = 10_000
 /** How often a disconnect looks again for changes that another tab was just moving. One more look is enough for one tab. */
 const CLEAR_PASSES = 10
+/** How long a disconnect waits, in all, for tabs that write their last changes. A tab the browser froze never ends that. */
+const LEAVING_MS = 1_000
 const TAB = 'tab '
 /** What the executor puts before the id of a change it stores, and the SDK before the first key of a row it stored. */
 const CHANGE = 'tx:'
@@ -21,6 +23,11 @@ const ADDRESS = 'address:'
 /** The name of the lock, or channel, a sync's leading tab holds. */
 export function leaderName(scope: string): string {
   return `hypersona-leader ${scope}`
+}
+
+/** The name of the lock a tab of the sync named `scope` holds while it writes its last changes. */
+function leavingName(scope: string): string {
+  return `hypersona-leaving ${scope}`
 }
 
 /** The outbox of the sync named `scope` that a stored key belongs to, or none when it is another sync's. */
@@ -163,6 +170,13 @@ export class TabOutbox implements LeaderElection {
    * tabs that each took a part would leave one with a change of a row it does not know (THU-1301).
    */
   leave<R>(write: () => Promise<R>): Promise<R> {
+    const written = this.writeLast(write)
+    // The write does not wait for this lock: the page may be gone in a moment. A disconnect does, see `clear`.
+    void this.locks.request(leavingName(this.scope), () => written).catch(() => undefined)
+    return written
+  }
+
+  private writeLast<R>(write: () => Promise<R>): Promise<R> {
     if (this.held.length > 0 || this.closed) {
       const written = write()
       this.releaseLeadership()
@@ -286,8 +300,15 @@ export class TabOutbox implements LeaderElection {
     this.closed = true
     await this.looking
     const all = scoped(this.adapter, this.scope)
+    const signal = AbortSignal.timeout(LEAVING_MS)
+    // A tab that closed a moment ago may still write its last changes, and hears nothing any more (THU-1303).
+    const tabsLeft = () => this.locks.request(leavingName(this.scope), { signal }, () => undefined).catch(() => undefined)
+    await tabsLeft()
     // A tab that takes over a closed one's changes can keep its own of a change after the keys were read: look again.
-    for (let pass = 0; pass < CLEAR_PASSES && (await all.keys()).length > 0; pass++) await all.clear()
+    for (let pass = 0; pass < CLEAR_PASSES && (await all.keys()).length > 0; pass++) {
+      await all.clear()
+      await tabsLeft()
+    }
   }
 
   /** What an earlier page kept. The executor reads the changes themselves. */
