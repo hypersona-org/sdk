@@ -661,11 +661,11 @@ describe('choosing a persona (fake OP)', () => {
     expect(params(await s.start()).has('login_hint')).toBe(false)
     await connect(op, s)
     const next = params(await s.start())
-    expect(next.get('login_hint')).toBe(SUBJECT)
+    expect(next.get('login_hint')).toBe(STORAGE)
     expect(next.has('prompt')).toBe(false)
     s.disconnect({ keepPersona: true })
     expect(s.token()).toBeUndefined()
-    expect(params(await s.start()).get('login_hint')).toBe(SUBJECT)
+    expect(params(await s.start()).get('login_hint')).toBe(STORAGE)
     s.disconnect()
     expect(params(await s.start()).has('login_hint')).toBe(false)
   })
@@ -679,7 +679,7 @@ describe('choosing a persona (fake OP)', () => {
     time += 3_600_001
     const later = blind(op, { store, now: () => time })
     expect(later.token()).toBeUndefined()
-    expect(params(await later.start()).get('login_hint')).toBe(SUBJECT)
+    expect(params(await later.start()).get('login_hint')).toBe(STORAGE)
   })
 
   it('drops a kept persona that is not a hint', async () => {
@@ -700,7 +700,7 @@ describe('choosing a persona (fake OP)', () => {
     await connect(op, s)
     const sw = params(await s.start({ persona: 'ask' }))
     expect(sw.get('prompt')).toBe('select_account')
-    expect(sw.get('login_hint')).toBe(SUBJECT)
+    expect(sw.get('login_hint')).toBe(STORAGE)
     expect(params(await s.start({ review: true })).get('prompt')).toBe('consent')
     expect(params(await s.start({ loginHint: WORK })).get('login_hint')).toBe(WORK)
   })
@@ -745,7 +745,7 @@ describe('choosing a persona (fake OP)', () => {
     const request = await s.start({ persona: 'ask' })
     expect(params(request).has('login_hint')).toBe(false)
     const pushed = op.pushed.get(params(request).get('request_uri') ?? '')
-    expect(pushed?.get('login_hint')).toBe(SUBJECT)
+    expect(pushed?.get('login_hint')).toBe(STORAGE)
     expect(pushed?.get('prompt')).toBe('select_account')
   })
 
@@ -768,7 +768,7 @@ describe('choosing a persona (fake OP)', () => {
     const connection = { subject: WORK, storage: `${BASE}/p/0b6f2c1e-5a3d-4f7e-9c21-8d4e6a1b2c3f/storage`, name: 'Work' }
     expect(changes).toEqual([{ previous: SUBJECT, previousStorage: STORAGE, connection }])
     expect(s.connection()).toEqual(connection)
-    expect(params(await s.start()).get('login_hint')).toBe(WORK)
+    expect(params(await s.start()).get('login_hint')).toBe(connection.storage)
   })
 })
 
@@ -800,6 +800,36 @@ describe('one identifier, several storages (fake OP)', () => {
     const connection = { subject: SUBJECT, storage: `${other}storage` }
     expect(changes).toEqual([{ previous: SUBJECT, previousStorage: STORAGE, connection }])
     expect(s.connection()).toEqual(connection)
+  })
+
+  it('names the storage in use on a reconnect and on a switch, since the identifier names no persona', async () => {
+    const store = memory()
+    const op = new FakeOp({ details: [{ type: data, locations: [other] }] })
+    const s = session(op, store, [])
+    await connectTo(op, s)
+    expect(s.connection()?.subject).toBe(SUBJECT)
+    const hint = async (from: OAuthSession, options = {}) => new URL((await from.start(options)).href).searchParams.get('login_hint')
+    expect(await hint(s)).toBe(`${other}storage`)
+    expect(await hint(s, { persona: 'ask' })).toBe(`${other}storage`)
+    // Another page of the app, and a session that lost its access.
+    const later = session(op, store, [])
+    expect(await hint(later)).toBe(`${other}storage`)
+    later.disconnect({ keepPersona: true })
+    expect(await hint(later, { persona: 'ask' })).toBe(`${other}storage`)
+    expect(await hint(later, { loginHint: SUBJECT })).toBe(SUBJECT)
+  })
+
+  it('names the identifier when the record of an older version holds no storage', async () => {
+    const items = new Map<string, string>()
+    const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+    const op = new FakeOp({})
+    await session(op, store, []).start()
+    const [key] = [...items.keys()]
+    for (const storage of [undefined, 'two words', 'x'.repeat(601)]) {
+      items.set(key!, JSON.stringify({ persona: SUBJECT, storage }))
+      const request = await session(op, store, []).start()
+      expect(new URL(request.href).searchParams.get('login_hint')).toBe(SUBJECT)
+    }
   })
 
   it('still knows the storage before after a disconnect that keeps the persona', async () => {
