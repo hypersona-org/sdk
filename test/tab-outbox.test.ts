@@ -174,6 +174,27 @@ describe('a closed tab whose outbox another one has', () => {
     expect([...device.values.keys()].sort()).toEqual(['todos|address:row', 'todos|tx:2'])
   })
 
+  it('asks for the address and the change at once, the address first', async () => {
+    const { device, closed, next } = await pages()
+    closed.noteStored('row', 'https://example.org/row')
+    next.releaseLeadership()
+    await new Promise(resolve => setTimeout(resolve, 0))
+    const asked: string[] = []
+    const answers: (() => void)[] = []
+    const slow = (kind: string) => (key: string) => {
+      asked.push(`${kind} ${key}`)
+      return new Promise<undefined>(resolve => answers.push(() => resolve(undefined)))
+    }
+    vi.spyOn(device, 'set').mockImplementation(slow('set'))
+    vi.spyOn(device, 'delete').mockImplementation(slow('delete'))
+    const written = closed.storage.delete('tx:1')
+    await new Promise(resolve => setTimeout(resolve, 0))
+    // Neither has its answer yet.
+    expect(asked).toEqual(['set todos|address:row', 'delete todos|tx:1'])
+    answers.forEach(answer => answer())
+    await written
+  })
+
   it('cleans up after itself when no other one has it', async () => {
     const { device, closed, next } = await pages()
     next.releaseLeadership()

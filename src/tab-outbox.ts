@@ -148,8 +148,9 @@ export class TabOutbox implements LeaderElection {
     if (!this.closed) return write().then(() => true)
     return this.locks.request(leaderName(this.mine), { ifAvailable: true }, async (lock) => {
       if (lock === null) return false
-      await sequentially([...this.stored], ([key, address]) => this.queue.set(ADDRESS + key, address))
-      await write()
+      // Asked for at once, and carried out in this order. One after the other, a tab that opens meanwhile could read the
+      // keys in between, find the lock taken, and leave these changes until its next look.
+      await Promise.all([...[...this.stored].map(([key, address]) => this.queue.set(ADDRESS + key, address)), write()])
       return true
     })
   }
