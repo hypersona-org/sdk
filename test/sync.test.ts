@@ -243,7 +243,6 @@ describe('offline-first sync (fixture server)', () => {
     expect(again.rows.get(again.currentKey(row.key))?.data.name).toBe('Buy oat milk')
   })
 
-  // TanStack DB holds synced rows back while any write is sent, so a row's new key is not on screen until then.
   it('keeps the @id of a document, and its key, when the copy was saved before rows kept their id', async () => {
     const synced = sync()
     await synced.ready
@@ -271,6 +270,7 @@ describe('offline-first sync (fixture server)', () => {
     expect(JSON.parse(fake.resources.get(address)!.body)).toMatchObject({ '@id': id, 'name': 'Theirs, changed' })
   })
 
+  // TanStack DB holds synced rows back while any write is sent, so a row's new key is not on screen until then.
   describe('a row that was just stored, while another write is sent', () => {
     let release: () => void
     beforeEach(() => {
@@ -2720,6 +2720,115 @@ describe('a second tab of the app, offline', () => {
     expect(names(synced)).toEqual(['Buy oat milk'])
   })
 
+  // THU-1301: an app that saves while it leaves a page closes its sync in the same tick.
+  describe.each([['once it has read its outbox', true], ['when the page just opened', false]])('closed right after a change, %s', (_, ready) => {
+    describe.each([['with', {}], ['without', { leaderElection: leader }]])('%s Web Locks', (_locks, options) => {
+      it.each([true, false])('keeps the changes for the next page (offline: %s)', async (offline) => {
+        const before = tab(options)
+        await before.ready
+        const old = before.insert({ ...milk, name: 'Old' })
+        const gone = before.insert({ ...milk, name: 'Gone' })
+        await before.flush()
+        const [oldKey, goneKey] = [before.currentKey(old.key), before.currentKey(gone.key)]
+        await new Promise(resolve => setTimeout(resolve, 300))
+        before.close()
+        await new Promise(resolve => setTimeout(resolve, 20))
+
+        fake.offline = offline
+        const synced = tab(options)
+        synced.ready.catch(() => undefined)
+        await until(() => rows(synced).length === 2, 'the copy on the device')
+        if (ready) await new Promise(resolve => setTimeout(resolve, 50))
+        const row = synced.insert(milk)
+        synced.update(row.key, { name: 'Buy oat milk' })
+        synced.update(oldKey, { name: 'New' })
+        synced.remove(goneKey)
+        synced.close()
+
+        await new Promise(resolve => setTimeout(resolve, 50))
+        expect(outboxed()).toBe(4)
+        fake.offline = false
+        const next = tab(options)
+        await until(() => outboxed() === 0, 'the changes to be stored')
+        expect(saved()).toEqual(['Buy oat milk', 'New'])
+        await next.refresh()
+        expect(names(next)).toEqual(['Buy oat milk', 'New'])
+      })
+
+      it('shows the change on a page that opens in the same tick', async () => {
+        const synced = tab(options)
+        if (ready) await synced.ready
+        synced.ready.catch(() => undefined)
+        synced.insert(milk)
+        synced.close()
+        const next = tab(options)
+        await until(() => saved().length === 1 && names(next).length === 1, 'the row')
+        await until(() => outboxed() === 0, 'an empty outbox')
+        expect(saved()).toEqual(['Buy milk'])
+        expect(names(next)).toEqual(['Buy milk'])
+      })
+
+      it('leaves nothing when the app disconnects next', async () => {
+        const synced = tab(options)
+        if (ready) await synced.ready
+        synced.ready.catch(() => undefined)
+        fake.offline = true
+        synced.insert(milk)
+        synced.close()
+        await synced.disconnect()
+        await new Promise(resolve => setTimeout(resolve, 50))
+        expect(outboxed()).toBe(0)
+      })
+    })
+  })
+
+  it('gives the changes of a page that closed while it opened to an open page, all to the same one', async () => {
+    const tabs = [tab(), tab()]
+    await Promise.all(tabs.map(one => one.ready))
+    fake.offline = true
+    const synced = tab()
+    synced.ready.catch(() => undefined)
+    const row = synced.insert(milk)
+    synced.update(row.key, { name: 'Buy oat milk' })
+    synced.close()
+    await until(() => outboxed() === 2, 'both changes kept')
+    expect(new Set([...outbox.values.keys()].map(key => key.split('tx:')[0])).size).toBe(1)
+    fake.offline = false
+    tabs.forEach(one => one.retryNow())
+    await until(() => outboxed() === 0 && saved().length === 1, 'the changes to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(tabs.flatMap(one => one.failures())).toEqual([])
+  })
+
+  it('leaves a change that waits to be put back, and none that is shown as failed', async () => {
+    const synced = tab()
+    await synced.ready
+    // The executor takes no change any more once the device did not remove one.
+    vi.spyOn(outbox, 'delete').mockRejectedValueOnce(new Error('The device is busy'))
+    synced.insert({ ...milk, name: 'First' })
+    await until(() => saved().length === 1, 'the first row')
+    await new Promise(resolve => setTimeout(resolve, 50))
+    const row = synced.insert(milk)
+    await until(() => synced.status(row.key) === 'failed', 'the second row to fail')
+    // This one waits to be put back when the page closes.
+    synced.insert({ ...milk, name: 'Third' })
+    await new Promise(resolve => setTimeout(resolve, 50))
+    synced.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    const left = (name: string) => [...outbox.values.values()].filter(change => change.includes(name)).length
+    expect([left('Buy milk'), left('Third')]).toEqual([0, 1])
+  })
+
+  it('sends a change made just before it closed where the outbox cannot keep it', async () => {
+    const synced = tab()
+    synced.insert(milk)
+    vi.spyOn(outbox, 'set').mockRejectedValue(new Error('The device is full'))
+    synced.close()
+    await until(() => saved().length === 1, 'the row to be stored')
+    expect(saved()).toEqual(['Buy milk'])
+    expect(outboxed()).toBe(0)
+  })
+
   it.each(['with', 'without'])('leaves nothing of a row made when the page opened after a disconnect, %s Web Locks', async (locks) => {
     fake.offline = true
     // The tab that leads is known only after a while.
@@ -2777,6 +2886,10 @@ describe('a second tab of the app, offline', () => {
     synced.update(row.key, { name: 'Buy oat milk' })
     await until(() => synced.status(row.key) === 'synced', 'the writes to be stored')
     expect(saved()).toEqual(['Buy oat milk'])
+    expect(outboxed()).toBe(0)
+    // It was sent already: closing leaves nothing for the next page to send again.
+    synced.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
     expect(outboxed()).toBe(0)
   })
 
