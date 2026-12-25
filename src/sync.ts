@@ -9,8 +9,8 @@
  */
 import { createCollection } from '@tanstack/db'
 import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
-import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
-import type { LeaderElection, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
+import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, OfflineTransactionAPI, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
+import type { CreateOfflineTransactionOptions, LeaderElection, OfflineConfig, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
 import { ClientViolationError, inParallel, restFor } from './client.js'
 import { LwsError } from './lws.js'
@@ -606,13 +606,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   // What an earlier page left under another version of the shape, before the copy and the outbox are read.
   const found = takeOverOtherVersions(parts, places).catch(() => undefined)
   const tabOutbox = locks === undefined || adapter === undefined ? undefined : new TabOutbox(adapter, id, locks, () => loadSnapshot(), found)
+  const mutate: OfflineConfig['mutationFns'][string] = async ({ transaction, idempotencyKey }) => {
+    const { addresses, moved } = transaction.metadata as { addresses?: [string, string][], moved?: true }
+    addresses?.forEach(([key, address]) => firstKeys.set(key, address))
+    return persist(transaction.mutations as PendingMutation[], { id: transaction.id, idempotencyKey, ...(moved === undefined ? {} : { moved }) })
+  }
   const executor: OfflineExecutor = startOfflineExecutor({
     collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
-    mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => {
-      const { addresses, moved } = transaction.metadata as { addresses?: [string, string][], moved?: true }
-      addresses?.forEach(([key, address]) => firstKeys.set(key, address))
-      return persist(transaction.mutations as PendingMutation[], { id: transaction.id, idempotencyKey, ...(moved === undefined ? {} : { moved }) })
-    } },
+    mutationFns: { [MUTATION]: mutate },
     // The outbox is scoped to this sync, so disconnecting one persona or shape leaves the others' writes alone.
     ...withOutbox(tellingWhenKept(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id)))),
     // One leader per sync, not one per page: TanStack's default lock name is shared by every executor of the origin, so
@@ -1438,6 +1439,30 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     entries.forEach(entry => showKept(entry, waiting))
   }
 
+  /** Whether the executor has read its outbox, or found that it has none. */
+  let started = false
+  const starting = executor.waitForInit().catch(() => undefined).then(() => {
+    started = true
+  })
+
+  /**
+   * A transaction that the outbox holds until it is sent. Until the executor has read its outbox, it would send a change
+   * at once and undo it when that fails, with every later change of the same row (THU-1278). Such a change waits for the
+   * outbox, and is sent at once only where there is none.
+   */
+  const offlineTransaction = (given: Omit<CreateOfflineTransactionOptions, 'mutationFnName' | 'autoCommit'>) => {
+    const whole = { ...given, mutationFnName: MUTATION, autoCommit: false }
+    if (started) return executor.createOfflineTransaction(whole)
+    return new OfflineTransactionAPI(whole, mutate, async (change) => {
+      await starting
+      // TanStack has no public way in. Should a version take this one away, the change is made again below.
+      if (executor.isOfflineEnabled) return (executor as unknown as { persistTransaction: (change: OfflineTransaction) => Promise<void> }).persistTransaction(change)
+      const { id, mutations, metadata, idempotencyKey } = change
+      await mutate({ transaction: { id, mutations, metadata } as unknown as Parameters<typeof mutate>[0]['transaction'], idempotencyKey })
+      executor.resolveTransaction(id, undefined)
+    }, executor)
+  }
+
   const redoOf = (mutation: PendingMutation): Redo<T> => {
     if ((mutation.collection as unknown) === folders) return { type: 'folder', folder: mutation.modified as unknown as Folder }
     const change = mutation as unknown as PendingMutation<Row<T>>
@@ -1949,7 +1974,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // A batch fills `keys` while it runs; a put-back starts it from an empty list again.
     const given = keys.length
     const addresses: [string, string][] = []
-    const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false, metadata: { addresses, replaces, order: ordered++ }, ...(idempotencyKey === undefined ? {} : { idempotencyKey }) })
+    const transaction = offlineTransaction({ metadata: { addresses, replaces, order: ordered++ }, ...(idempotencyKey === undefined ? {} : { idempotencyKey }) })
     const { mutations } = transaction.mutate(() => change(keys))
     addresses.push(...addressesIn(mutations))
     if (idempotencyKey === undefined) mutations.filter(mutation => mutation.type === 'insert').forEach(mutation => neverSent.add(String(mutation.key)))

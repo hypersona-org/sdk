@@ -2679,6 +2679,68 @@ describe('a second tab of the app, offline', () => {
     expect(outboxed()).toBe(0)
   })
 
+  // THU-1278: the outbox is read a moment after the page opens.
+  it('keeps a new row and its change made before the outbox is read, and stores them later', async () => {
+    fake.offline = true
+    const online = new Online()
+    const synced = tab({ onlineDetector: online })
+    // Its first read fails.
+    synced.ready.catch(() => undefined)
+    const row = synced.insert(milk)
+    synced.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 2, 'both writes kept')
+    await until(() => synced.status(row.key) === 'waiting', 'the writes to wait')
+    expect(names(synced)).toEqual(['Buy oat milk'])
+    expect(synced.failures()).toEqual([])
+    synced.close()
+
+    fake.offline = false
+    const later = tab()
+    await until(() => outboxed() === 0 && saved().length === 1, 'the writes to be stored')
+    await until(() => names(later).length === 1, 'the row')
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(names(later)).toEqual(['Buy oat milk'])
+  })
+
+  it.each([0, 1, 3, 5, 10, 20, 100, 300])('changes a row made when the page opened, %i ms later', async (ms) => {
+    fake.offline = true
+    const online = new Online()
+    const synced = tab({ onlineDetector: online })
+    // Its first read fails.
+    synced.ready.catch(() => undefined)
+    const row = synced.insert(milk)
+    await new Promise(resolve => setTimeout(resolve, ms))
+    synced.update(row.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 2, 'both writes kept')
+    fake.offline = false
+    synced.retryNow()
+    await until(() => synced.status(row.key) === 'synced', 'the writes to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(names(synced)).toEqual(['Buy oat milk'])
+  })
+
+  it.each(['with', 'without'])('leaves nothing of a row made when the page opened after a disconnect, %s Web Locks', async (locks) => {
+    fake.offline = true
+    // The tab that leads is known only after a while.
+    const slow: LeaderElection = { ...leader, requestLeadership: () => new Promise(resolve => setTimeout(() => resolve(true), 50)) }
+    const synced = tab(locks === 'with' ? {} : { leaderElection: slow })
+    synced.ready.catch(() => undefined)
+    synced.insert(milk)
+    await synced.disconnect()
+    await new Promise(resolve => setTimeout(resolve, 200))
+    expect(outboxed()).toBe(0)
+    expect(device.values.size).toBe(0)
+  })
+
+  it('stores a new row and its change made at once where the page has no outbox', async () => {
+    const synced = tab({ leaderElection: follower })
+    const row = synced.insert(milk)
+    synced.update(row.key, { name: 'Buy oat milk' })
+    await until(() => synced.status(row.key) === 'synced', 'the writes to be stored')
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(outboxed()).toBe(0)
+  })
+
   it('sends what each tab changed, once each', async () => {
     const tabs = [tab(), tab(), tab()]
     await Promise.all(tabs.map(one => one.ready))
