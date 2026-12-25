@@ -284,9 +284,36 @@ class SessionTest {
 
         server.instead = null
         session.start()
-        assertEquals("$BASE/cid/persona-1", server.sent("/oauth/par").last().form["login_hint"])
-        session.start(choosePersona = true)
-        assertEquals("select_account", server.sent("/oauth/par").last().form["prompt"])
+        assertEquals("${ROOT}storage", server.sent("/oauth/par").last().form["login_hint"])
+    }
+
+    @Test
+    fun namesTheStorageInUseSinceTheSubjectCanBeThePerson() = runTest {
+        val work = "$BASE/p/persona-2/"
+        server.claims = { put("sub", "$BASE/cid/person-1") }
+        phone.signIn()
+
+        val switch = session.start(choosePersona = true)
+        val asked = server.sent("/oauth/par").last().form
+        assertEquals("${ROOT}storage", asked["login_hint"])
+        assertEquals("select_account", asked["prompt"])
+
+        server.tokenResponse = {
+            putJsonArray("authorization_details") {
+                addJsonObject {
+                    put("type", PERSONA_DATA)
+                    putJsonArray("locations") { add(work) }
+                }
+            }
+        }
+        val connection = session.complete(server.approve(switch))
+        assertEquals("$BASE/cid/person-1", connection.subject)
+
+        // Another start of the app, with the same store.
+        Phone(server, phone.store).session.start()
+        val again = server.sent("/oauth/par").last().form
+        assertEquals("${work}storage", again["login_hint"])
+        assertNull(again["prompt"])
     }
 
     @Test
