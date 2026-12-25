@@ -2782,6 +2782,49 @@ describe('a second tab of the app, offline', () => {
     })
   })
 
+  // THU-1303
+  it('leaves nothing of a page that still writes its last change when another page disconnects', async () => {
+    const set = outbox.set.bind(outbox)
+    vi.spyOn(outbox, 'set').mockImplementation(async (key, change) => {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      return set(key, change)
+    })
+    const left: string[] = []
+    for (const ready of [true, false]) {
+      for (const ms of [0, 2, 5, 9, 12]) {
+        const other = tab()
+        await other.ready
+        fake.offline = true
+        const synced = tab()
+        synced.ready.catch(() => undefined)
+        if (ready) await new Promise(resolve => setTimeout(resolve, 50))
+        synced.insert(milk)
+        synced.close()
+        await new Promise(resolve => setTimeout(resolve, ms))
+        await other.disconnect()
+        await new Promise(resolve => setTimeout(resolve, 40))
+        if (outboxed() > 0) left.push(`${ready ? 'open' : 'opening'}, ${ms} ms`)
+        outbox.values.clear()
+        fake.offline = false
+      }
+    }
+    expect(left).toEqual([])
+  })
+
+  it('disconnects within seconds when a page that closed never finishes its last change', async () => {
+    const other = tab()
+    await other.ready
+    const synced = tab()
+    synced.ready.catch(() => undefined)
+    vi.spyOn(outbox, 'set').mockReturnValueOnce(new Promise(() => undefined))
+    synced.insert(milk)
+    synced.close()
+    const before = Date.now()
+    await other.disconnect()
+    expect(Date.now() - before).toBeLessThan(3_000)
+    expect(outboxed()).toBe(0)
+  })
+
   it('gives the changes of a page that closed while it opened to an open page, all to the same one', async () => {
     const tabs = [tab(), tab()]
     await Promise.all(tabs.map(one => one.ready))
