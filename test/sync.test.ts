@@ -2780,6 +2780,51 @@ describe('a second tab of the app, offline', () => {
     expect(outboxed()).toBe(0)
   })
 
+  // THU-1281
+  it('stores the change of a page that came and went while the page before it stored the row', async () => {
+    /** A page whose creates are answered only once told to. */
+    const page = () => {
+      let answer = () => undefined as void
+      const told = new Promise<void>((resolve) => {
+        answer = resolve
+      })
+      const seen = { sent: false }
+      const own = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+        const made = init?.method === 'POST' && String(init.body).includes('Buy milk')
+        const response = await fake.fetch(input, init)
+        if (made) {
+          seen.sent = true
+          await told
+        }
+        return response
+      } })
+      const synced = openSync(own, todoShape, { container: 'Todos', store: device, outbox, onlineDetector: new Online(), refreshEvery: 0, live: false })
+      open.push(synced)
+      return { synced, answer, seen }
+    }
+    const first = page()
+    await first.synced.ready
+    first.synced.insert(milk)
+    await until(() => first.seen.sent, 'the row to be sent')
+    first.synced.close()
+
+    const second = page()
+    await until(() => rows(second.synced).length === 1 && second.seen.sent, 'the row in the next page')
+    second.synced.update(rows(second.synced)[0]!.key, { name: 'Buy oat milk' })
+    await until(() => outboxed() === 2, 'the change to be kept')
+    second.synced.close()
+    first.answer()
+    await until(() => ![...outbox.values.values()].some(change => change.includes('"insert"')), 'the first page to be done')
+
+    const third = page()
+    await until(() => saved()[0] === 'Buy oat milk', 'the change to be stored')
+    await until(() => outboxed() === 0, 'an empty outbox')
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(names(third.synced)).toEqual(['Buy oat milk'])
+    expect(third.synced.failures()).toEqual([])
+    second.answer()
+  })
+
   it('sends what each tab changed, once each', async () => {
     const tabs = [tab(), tab(), tab()]
     await Promise.all(tabs.map(one => one.ready))

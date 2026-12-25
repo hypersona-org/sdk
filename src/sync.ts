@@ -1621,6 +1621,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     toRekey.add(folder.key)
     cleared(folder.key)
     saveSoon()
+    tabOutbox?.noteStored(folder.key, made.container)
     if (queued.size > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(folder.key, made.container)
   }
 
@@ -1776,6 +1777,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     toRekey.add(key)
     cleared(key)
     showTwins()
+    tabOutbox?.noteStored(key, entity.resource)
     if (queued.size > 1 || (queued.get(key) ?? 0) > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(key, entity.resource)
   }
 

@@ -65,6 +65,8 @@ export class TabOutbox implements LeaderElection {
   private readonly held: (() => void)[] = []
   /** What is in this tab's outbox, as last read or written here. */
   private readonly kept = new Map<string, string>()
+  /** The addresses of the rows and folders that the change being sent has stored. */
+  private readonly stored = new Map<string, string>()
   /** What this tab wrote to the device or read there. */
   private readonly onDevice = new Set<string>()
   /** Set once another tab disconnected: from then on this one has its outbox in memory only. */
@@ -122,6 +124,7 @@ export class TabOutbox implements LeaderElection {
         this.kept.delete(key)
         this.onDevice.delete(key)
         if (!this.inMemory) await this.whileMine(() => queue.delete(key))
+        if (key.startsWith(CHANGE)) this.stored.clear()
         // A take-over under way brings addresses before the changes that need them: after it, then.
         if (key.startsWith(CHANGE)) void (this.looking ?? Promise.resolve()).then(() => this.tidy()).catch(() => undefined)
       },
@@ -137,13 +140,17 @@ export class TabOutbox implements LeaderElection {
   /**
    * Writes to this tab's outbox. A closed tab still hears what became of a change it was sending, and writes only while
    * no other tab has its outbox: one that has may be sending the same change by then, with another one made on top of
-   * it, and needs both to stay until it is done itself (THU-1225). False when nothing was written.
+   * it, and needs both to stay until it is done itself (THU-1225). Another tab may have had it for a while and closed
+   * again, and left a change of a row that this one stored: the row's address goes with the write, or that change would
+   * name a row nobody knows (THU-1281). False when nothing was written.
    */
   private async whileMine(write: () => Promise<void>): Promise<boolean> {
     if (!this.closed) return write().then(() => true)
     return this.locks.request(leaderName(this.mine), { ifAvailable: true }, async (lock) => {
       if (lock === null) return false
-      await write()
+      // Asked for at once, and carried out in this order. One after the other, a tab that opens meanwhile could read the
+      // keys in between, find the lock taken, and leave these changes until its next look.
+      await Promise.all([...[...this.stored].map(([key, address]) => this.queue.set(ADDRESS + key, address)), write()])
       return true
     })
   }
@@ -199,6 +206,11 @@ export class TabOutbox implements LeaderElection {
       .catch(() => undefined)
       .finally(() => this.looking = undefined)
     return this.looking
+  }
+
+  /** Says where a row or folder was just stored, for the changes that a tab opened since may have made to it. */
+  noteStored(key: string, address: string): void {
+    this.stored.set(key, address)
   }
 
   /**
