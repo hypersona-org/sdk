@@ -1448,15 +1448,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /**
    * A transaction that the outbox holds until it is sent. Until the executor has read its outbox, it would send a change
    * at once and undo it when that fails, with every later change of the same row (THU-1278). Such a change waits for the
-   * outbox, and is sent at once only where there is none.
+   * outbox, and is sent at once only where there is none. TanStack has no public way in: where a version of it lacks
+   * `persistTransaction`, a change made that early is sent at once.
    */
   const offlineTransaction = (given: Omit<CreateOfflineTransactionOptions, 'mutationFnName' | 'autoCommit'>) => {
     const whole = { ...given, mutationFnName: MUTATION, autoCommit: false }
-    if (started) return executor.createOfflineTransaction(whole)
+    const inside = executor as unknown as { persistTransaction?: (change: OfflineTransaction) => Promise<void> }
+    if (started || typeof inside.persistTransaction !== 'function') return executor.createOfflineTransaction(whole)
     return new OfflineTransactionAPI(whole, mutate, async (change) => {
       await starting
-      // TanStack has no public way in. Should a version take this one away, the change is made again below.
-      if (executor.isOfflineEnabled) return (executor as unknown as { persistTransaction: (change: OfflineTransaction) => Promise<void> }).persistTransaction(change)
+      // The outbox may be cleared already: the change would stay in it.
+      if (disconnecting) throw new NonRetriableError('This sync is disconnected')
+      if (executor.isOfflineEnabled) return inside.persistTransaction?.(change)
       const { id, mutations, metadata, idempotencyKey } = change
       await mutate({ transaction: { id, mutations, metadata } as unknown as Parameters<typeof mutate>[0]['transaction'], idempotencyKey })
       executor.resolveTransaction(id, undefined)

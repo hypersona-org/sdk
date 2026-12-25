@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { OfflineExecutor } from '@tanstack/offline-transactions'
 import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
@@ -2730,6 +2731,44 @@ describe('a second tab of the app, offline', () => {
     await new Promise(resolve => setTimeout(resolve, 200))
     expect(outboxed()).toBe(0)
     expect(device.values.size).toBe(0)
+  })
+
+  it('leaves nothing in an outbox that is read while the app disconnects', async () => {
+    const keys = outbox.keys.bind(outbox)
+    vi.spyOn(outbox, 'keys').mockImplementation(async () => {
+      await new Promise(resolve => setTimeout(resolve, 10))
+      return keys()
+    })
+    fake.offline = true
+    const left: number[] = []
+    for (let ms = 0; ms <= 60; ms += 2) {
+      const synced = tab()
+      synced.ready.catch(() => undefined)
+      synced.insert(milk)
+      await new Promise(resolve => setTimeout(resolve, ms))
+      await synced.disconnect()
+      await new Promise(resolve => setTimeout(resolve, 60))
+      if (outboxed() > 0) left.push(ms)
+      outbox.values.clear()
+    }
+    expect(left).toEqual([])
+  }, 20_000)
+
+  it('stores a new row and its change made at once with a TanStack that has no way into its outbox', async () => {
+    const inside = OfflineExecutor.prototype as unknown as { persistTransaction?: unknown }
+    const persist = inside.persistTransaction
+    delete inside.persistTransaction
+    try {
+      const synced = tab()
+      const row = synced.insert(milk)
+      synced.update(row.key, { name: 'Buy oat milk' })
+      await until(() => synced.status(row.key) === 'synced', 'the writes to be stored')
+      expect(saved()).toEqual(['Buy oat milk'])
+      expect(names(synced)).toEqual(['Buy oat milk'])
+    }
+    finally {
+      inside.persistTransaction = persist
+    }
   })
 
   it('stores a new row and its change made at once where the page has no outbox', async () => {
