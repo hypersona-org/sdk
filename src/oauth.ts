@@ -208,7 +208,7 @@ export function buildAuthorizationRequest(
     scope?: string
     /** Required when `scope` contains `openid`. Ignored otherwise. */
     nonce?: string
-    /** A persona the app wants, as the `sub` of an earlier ID token. The server uses it only for the signed-in person's own persona. */
+    /** A persona the app wants, as its storage or the `sub` of an earlier ID token. The server uses it only for the signed-in person's own persona. */
     loginHint?: string
     prompt?: Prompt[]
   },
@@ -263,7 +263,7 @@ export function buildAuthorizationRequest(
 
 function checkedLoginHint(value: string | undefined): string | undefined {
   if (value === undefined) return undefined
-  if (value === '' || value.length > MAX_LOGIN_HINT_LENGTH || /\s/u.test(value)) {
+  if (!hintable(value)) {
     throw new OAuthError('invalid_request', 'The login hint is malformed')
   }
   return value
@@ -580,7 +580,7 @@ export interface SessionOptions {
   store?: SessionStore
   /**
    * Which persona a new connection starts with, for a session that names no resource. `remember` (the default) keeps
-   * the persona of the last connection with the session record and names it as the `login_hint` of the next `start`:
+   * the persona of the last connection with the session record and names its storage as the `login_hint` of the next `start`:
    * after a token expires the person comes back to the same persona, with no question when it still allows the app.
    * `ask` keeps no persona and makes every `start` ask which one, for shared devices or apps where people switch often.
    */
@@ -596,7 +596,7 @@ export interface StartOptions {
   resourceMetadata?: string
   /** `ask` asks which persona this time (`prompt=select_account`): a switch persona button. The persona now in use is marked, not preselected. */
   persona?: 'ask'
-  /** A persona the app knows, as the `sub` of an earlier ID token. It replaces the remembered one for this start. */
+  /** A persona the app knows, as the `storage` of an earlier connection or the `sub` of its ID token. It replaces the remembered one for this start. */
   loginHint?: string
   /** True shows the consent screen even when the app is already allowed (`prompt=consent`), so the person can change what it may do. */
   review?: boolean
@@ -744,8 +744,8 @@ export class OAuthSession extends EventTarget implements TokenSource {
 
   /**
    * Builds the authorization request to send the person to. A string argument is the `resource_metadata` URL, as
-   * before. Without a resource the request names the remembered persona as `login_hint`, unless `options.loginHint`
-   * names another or the session asks every time.
+   * before. Without a resource the request names the storage of the remembered persona as `login_hint`, or
+   * its identifier when no storage is known, unless `options.loginHint` names another or the session asks every time.
    */
   async start(options: StartOptions | string = {}): Promise<AuthorizationRequest> {
     const asked = typeof options === 'string' ? { resourceMetadata: options } : options
@@ -753,7 +753,9 @@ export class OAuthSession extends EventTarget implements TokenSource {
     // Another tab may have signed out, or connected another persona, since this one last read the store.
     const shared = this.shared()
     const remembered = shared === undefined || !this.remembers() ? this.remembered : shared.persona
-    const loginHint = asked.loginHint ?? remembered
+    const storage = shared === undefined || !this.remembers() ? this.rememberedStorage : shared.storage
+    // The storage says which persona it is, also where the identifier is the person's and the same for all of them.
+    const loginHint = asked.loginHint ?? (hintable(storage) ? storage : remembered)
     const prompt: Prompt[] = []
     if (asked.persona === 'ask' || (this.options.resource === undefined && this.options.persona === 'ask')) prompt.push('select_account')
     if (asked.review === true) prompt.push('consent')
@@ -1324,11 +1326,16 @@ function keptRecord(raw: unknown): Kept {
       kept.found = { subject: found.subject, storage: found.storage, ...(text(found.name) ? { name: found.name } : {}) }
     }
   }
-  if (text(record.persona) && record.persona.length <= MAX_LOGIN_HINT_LENGTH && !/\s/u.test(record.persona)) {
+  if (hintable(record.persona)) {
     kept.persona = record.persona
-    if (text(record.storage) && record.storage.length <= MAX_LOGIN_HINT_LENGTH) kept.storage = record.storage
+    if (hintable(record.storage)) kept.storage = record.storage
   }
   return kept
+}
+
+/** Whether the server takes the value as a `login_hint`. */
+function hintable(value: unknown): value is string {
+  return text(value) && value.length <= MAX_LOGIN_HINT_LENGTH && !/\s/u.test(value)
 }
 
 function text(value: unknown): value is string {
