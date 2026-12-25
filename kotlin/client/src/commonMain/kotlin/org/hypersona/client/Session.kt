@@ -111,7 +111,7 @@ public class Session internal constructor(
         // The code works once: leaving the screen now must not lose the tokens it buys.
         withContext(NonCancellable) {
             val signedIn = exchange(issuer, pending, code)
-            keep(kept.copy(signedIn = signedIn, persona = signedIn.subject))
+            keep(kept.copy(signedIn = signedIn, persona = signedIn.storage))
             Connection(signedIn.subject, signedIn.storage, signedIn.name)
         }
     }
@@ -300,7 +300,10 @@ internal class SignedIn(val subject: String, val storage: String, val name: Stri
     fun authorized(): Authorized = Authorized(storage, tokens.access)
 }
 
-/** What a session holds. [persona] is the subject of the last connection, which the next sign-in names. */
+/**
+ * What a session holds. [persona] is the storage of the last connection, which the next sign-in names. The subject would
+ * not do: it can be the person's, the same for all their personas.
+ */
 @Serializable
 internal data class Kept(
     val issuer: Issuer? = null,
