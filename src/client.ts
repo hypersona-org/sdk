@@ -232,7 +232,8 @@ export interface Client {
    */
   createContainer(parent: string, title: string, options?: CreateOptions): Promise<TitledContainer>
   /**
-   * Who created a resource and who changed it last: each the person (their persona's identifier) and the app or agent
+   * Who created a resource and who changed it last: each the person (their identifier, or that of
+   * the persona the write was made in) and the app or agent
    * that wrote, read from the server's own links. A client sees them only on what it may read.
    */
   authors(resource: string): Promise<Authors>

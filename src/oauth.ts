@@ -132,7 +132,7 @@ export interface Token {
   tokenType: 'Bearer'
   /** Epoch milliseconds, absent when the server gave no `expires_in`. */
   expiresAt?: number
-  /** `sub` of the ID token, the address of the persona's identifier document. Present after an `openid` request. */
+  /** `sub` of the ID token: the identifier of the person, or of the persona from a server that names it there. Present after an `openid` request. */
   subject?: string
   /**
    * The persona's name, when the server gave one: the ID token's persona name claim, or its `name` from a server that
@@ -154,7 +154,8 @@ export interface Token {
 /** What a session that named no resource learns after sign-in. */
 export interface Connection {
   /**
-   * The ID token's `sub`: the identifier the connection signed in as. Today it names the persona. It is not the key
+   * The ID token's `sub`: the identifier of the person (`{issuer}/cid/o/{id}`), the same for each of their personas, or
+   * of the persona (`{issuer}/cid/{id}`) from a server that names it there. It is not the key
    * of the storage: compare `storage` to tell two connections apart.
    */
   subject: string
@@ -208,7 +209,7 @@ export function buildAuthorizationRequest(
     scope?: string
     /** Required when `scope` contains `openid`. Ignored otherwise. */
     nonce?: string
-    /** A persona the app wants, as its storage or the `sub` of an earlier ID token. The server uses it only for the signed-in person's own persona. */
+    /** A persona the app wants, as its storage or its own identifier (`{issuer}/cid/{id}`). A person's identifier names no persona, so the server ignores it. The server uses it only for the signed-in person's own persona. */
     loginHint?: string
     prompt?: Prompt[]
   },
@@ -469,10 +470,11 @@ async function postToken(endpoint: string, body: URLSearchParams, doFetch: typeo
 }
 
 /**
- * Finds a persona's storage from its identifier (the ID token's `sub`): fetches the identifier
+ * Finds a persona's storage from the persona's identifier (`{issuer}/cid/{id}`): fetches the identifier
  * document and takes the `serviceEndpoint` of its `lws#Storage` service. The identifier and the
  * storage must both be on the issuer's origin, so a token is never pointed at another party. Sends
- * no credentials. Any failure is a `discovery_failed` OAuthError.
+ * no credentials. A person's identifier (`{issuer}/cid/o/{id}`) names no storage: take `storage` from
+ * `OAuthSession.connection()` instead. Any failure is a `discovery_failed` OAuthError.
  */
 export async function findStorage(subject: string, options: { issuer: string, fetch?: typeof fetch, timeoutMs?: number }): Promise<Connection> {
   const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
@@ -596,7 +598,7 @@ export interface StartOptions {
   resourceMetadata?: string
   /** `ask` asks which persona this time (`prompt=select_account`): a switch persona button. The persona now in use is marked, not preselected. */
   persona?: 'ask'
-  /** A persona the app knows, as the `storage` of an earlier connection or the `sub` of its ID token. It replaces the remembered one for this start. */
+  /** A persona the app knows, as the `storage` of an earlier connection. It replaces the remembered one for this start. */
   loginHint?: string
   /** True shows the consent screen even when the app is already allowed (`prompt=consent`), so the person can change what it may do. */
   review?: boolean
@@ -630,7 +632,7 @@ interface Kept {
   pending?: { material: PkceMaterial, nonce?: string }
   current?: Token
   found?: Connection
-  /** The `sub` of the last connection's persona, under `persona: 'remember'`. */
+  /** The `sub` of the last connection, under `persona: 'remember'`. */
   persona?: string
   /** The storage of the last connection, kept with `persona`: the same `sub` can connect another storage. */
   storage?: string

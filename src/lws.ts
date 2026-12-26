@@ -712,7 +712,7 @@ function text(value: unknown): string | undefined {
 
 /** One write's author: the person, and the app or agent it went through. */
 export interface Writer {
-  /** The identifier of the persona the write was made in, `{base}/cid/{personaId}`. */
+  /** The identifier of the person, `{base}/cid/o/{id}`, or of the persona the write was made in, `{base}/cid/{personaId}`. */
   person: string
   /** The client id of the app or agent, absent when the person wrote with no app. */
   app?: string
