@@ -1527,7 +1527,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Whether what was to be made is stored, as when another tab sent it again. */
   const isMade = (redo: Redo<T>): boolean => {
     if (redo.type === 'insert') return stored.has(current(redo.row.key))
-    return redo.type === 'folder' && folderRows.has(current(redo.folder.key))
+    return redo.type === 'folder' && folderRows.get(current(redo.folder.key))?.container !== undefined
   }
 
   /** Whether a new row or folder is on the screen, but not stored: a change that this tab took over makes it. */

@@ -214,6 +214,19 @@ describe('a change the server refused, after a reload', () => {
     expect([...after.folders.values()].map(one => one.title)).toEqual(['Groceries'])
   })
 
+  it('makes a folder again on the page that added it', async () => {
+    const before = tab({ folders: true })
+    await before.ready
+    refuse('POST')
+    const folder = before.addFolder('Groceries')
+    await failed(before, folder.key)
+    allow()
+    before.retry(folder.key)
+    await until(() => before.folders.get(before.currentKey(folder.key))?.container !== undefined, 'the folder stored')
+    expect(before.failures()).toEqual([])
+    expect([...before.folders.values()].map(one => one.title)).toEqual(['Groceries'])
+  })
+
   it('forgets it for good once the person dismisses it, or changes the row', async () => {
     const { synced, key } = await withRow()
     refuse('PUT')
