@@ -2,6 +2,18 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.15.1](https://github.com/hypersona-org/sdk/compare/v0.15.0...v0.15.1) (2026-12-26)
+
+
+### Bug Fixes
+
+* **sync:** send a refused new folder again when it is retried ([#85](https://github.com/hypersona-org/sdk/issues/85)) ([d443b2a](https://github.com/hypersona-org/sdk/commit/d443b2a580ce78e9a6109ebf732e7ce7859eebde))
+
+
+### Documentation
+
+* say that a connection's subject can be the person ([#86](https://github.com/hypersona-org/sdk/issues/86)) ([7acfd5f](https://github.com/hypersona-org/sdk/commit/7acfd5f7c47658dba8b3f037949ec7c04c049086))
+
 ## [0.15.0](https://github.com/hypersona-org/sdk/compare/v0.14.1...v0.15.0) (2026-12-25)
 
 
