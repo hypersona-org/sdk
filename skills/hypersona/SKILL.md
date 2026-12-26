@@ -206,6 +206,10 @@ Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (
 
 `examples/connect.html`, next to this file, is a complete page: https://developer.hypersona.org/skill/examples/connect.html, or `node_modules/@hypersona-org/sdk/skills/hypersona/examples/connect.html` once the SDK is installed. `examples/client.json` beside it (https://developer.hypersona.org/skill/examples/client.json) is a client metadata document.
 
+### A server that works while the person is away
+
+For code that runs on a server with no person signed in (a nightly sync, an import), use `ServiceSession` from `@hypersona-org/sdk/oauth` instead of `OAuthSession`. The client id is the `https` address of the service's controlled identifier document, which lists the public key under `authentication`; the private key (P-256 or P-384) stays on the server, in its secret store, never in the repository or a browser bundle. The app asks for it at Connect with `whileAway: true` next to `access` on its `OAuthSession`, which shows the person a "Works while you're away" switch. It works only for a persona whose person left that switch on; otherwise the exchange is `invalid_grant`. Pass it as `auth` to `createClient`.
+
 ## 6. Read and write a shape
 
 ```js
