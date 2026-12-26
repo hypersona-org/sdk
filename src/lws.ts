@@ -420,8 +420,8 @@ export class Lws {
   }
 
   /**
-   * Who created the resource and who changed it last, from the server-managed links of a `HEAD`. `person` is the
-   * identifier of the persona the write was made in; `app` is the client id of the app or agent that wrote, absent
+   * Who created the resource and who changed it last, from the server-managed links of a `HEAD`. `person` is the person's
+   * identifier, or that of the persona the write was made in; `app` is the client id of the app or agent that wrote, absent
    * when the person wrote with no app. The storage's owner also gets the grant that app's token used. A resource the
    * server knows no writer for (written by the server itself, or before it kept writers) has neither.
    */
@@ -712,7 +712,7 @@ function text(value: unknown): string | undefined {
 
 /** One write's author: the person, and the app or agent it went through. */
 export interface Writer {
-  /** The identifier of the persona the write was made in, `{base}/cid/{personaId}`. */
+  /** The identifier of the person, `{base}/cid/o/{id}`, or of the persona the write was made in, `{base}/cid/{personaId}`. */
   person: string
   /** The client id of the app or agent, absent when the person wrote with no app. */
   app?: string
