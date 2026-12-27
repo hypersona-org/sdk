@@ -206,6 +206,23 @@ Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (
 
 `examples/connect.html`, next to this file, is a complete page: https://developer.hypersona.org/skill/examples/connect.html, or `node_modules/@hypersona-org/sdk/skills/hypersona/examples/connect.html` once the SDK is installed. `examples/client.json` beside it (https://developer.hypersona.org/skill/examples/client.json) is a client metadata document.
 
+### A server that works while the person is away
+
+For code that runs on a server with no person signed in (a nightly sync, a morning digest), use `ServiceSession` instead of `OAuthSession`, and pass it as `auth` to `createClient`. It needs three things:
+
+- **A key in the app's client ID document.** The app hosts the document itself, at an `https` address that is its client id. Next to the usual fields it has `"id"`, the same address, and `"authentication"`, a list with `{ "id": "{clientId}#key-1", "type": "JsonWebKey", "controller": "{clientId}", "publicKeyJwk": { … } }`. The private key (P-256 or P-384) stays in the server's secret store, never in the repository or a browser bundle. A document Hypersona hosts cannot list a key.
+- **The person's yes.** Pass `whileAway: true` next to `access` to the app's `OAuthSession`. The connect screen then asks "Works while you're away", and the person can stop it later in Apps & assistants.
+- **The storage, learned on the server.** Run `start` and `complete` on the server, with a `store` per visitor behind an `HttpOnly` cookie, and keep `connection().storage` with the user's record. Never accept a storage address from the browser: anyone could send another person's, and the server would work on that person's data.
+
+```js
+import { ServiceSession, createClient } from '@hypersona-org/sdk'
+
+const auth = new ServiceSession({ issuer: 'https://app.hypersona.org', clientId, storage, key: privateJwk, keyId: 'key-1' })
+const client = createClient({ storage, auth })
+```
+
+An `OAuthError` with code `invalid_grant` means the person did not allow it, stopped it, disconnected the app, or their access ended: skip that person and ask again the next time they open the app.
+
 ## 6. Read and write a shape
 
 ```js
