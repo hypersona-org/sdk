@@ -77,6 +77,8 @@ const refuse = (method: string, detail = TOO_LONG) => {
 const allow = () => {
   refusal = undefined
 }
+/** What becomes of a write, by its body: refused, lost before the server sees it, or stored while its answer is lost. */
+let connection: ((body: string) => 'refuse' | 'drop' | 'lose' | undefined) | undefined
 const failed = (synced: Synced<Todo>, key: string) => until(() => synced.status(key) === 'failed', 'the refusal')
 const isSynced = (synced: Synced<Todo>, key: string) => until(() => synced.status(key) === 'synced' && synced.pending() === 0, 'the write to be stored')
 
@@ -104,9 +106,17 @@ beforeEach(() => {
   webLocks()
   fake = new FakeHypersona()
   allow()
+  connection = undefined
   client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
     // A search is a POST too, and is let through.
     const searches = String(input).includes('/types/search')
+    const what = fake.offline || (init?.method ?? 'GET') === 'GET' || searches ? undefined : connection?.(String(init?.body ?? ''))
+    if (what === 'refuse') return new Response(JSON.stringify({ status: 403, detail: 'No access' }), { status: 403, headers: { 'Content-Type': 'application/problem+json' } })
+    if (what === 'drop') throw new TypeError('no connection')
+    if (what === 'lose') {
+      await fake.fetch(input, init)
+      throw new TypeError('the answer was lost')
+    }
     if (fake.offline || refusal === undefined || init?.method !== refusal.method || searches) return fake.fetch(input, init)
     return new Response(JSON.stringify({ status: 422, detail: refusal.detail }), { status: 422, headers: { 'Content-Type': 'application/problem+json' } })
   } })
@@ -586,7 +596,7 @@ describe('a change the server refused, after a reload', () => {
       for (const synced of tabs) await synced.flush()
     }
     /** A to-do with one step is moved while offline: two copies, then two removals. The first copy is refused. */
-    async function moveOfTwo(then: (synced: Synced<Todo>, step: string) => void) {
+    async function moveOfTwo(then: (synced: Synced<Todo>, step: string, first: string) => void) {
       const { synced, key } = await withRow({ folders: true })
       const folder = synced.addFolder('Groceries')
       const step = synced.insert({ ...milk, name: 'step' })
@@ -601,7 +611,7 @@ describe('a change the server refused, after a reload', () => {
         synced.remove(key)
       })
       await pause(30)
-      then(synced, stepCopy)
+      then(synced, stepCopy, copy)
       await pause(30)
       refuse('POST')
       fake.offline = false
@@ -693,6 +703,129 @@ describe('a change the server refused, after a reload', () => {
       other.retry(copy)
       await settled(synced, other)
       expect(saved()).toEqual(['Buy milk', 'bread', 'oat milk'])
+    })
+
+    const COMPLETED = { actionStatus: 'CompletedActionStatus' } as const
+    const completed = (synced: Synced<Todo>) => [...synced.rows.values()].filter(row => row.data.actionStatus === COMPLETED.actionStatus).map(row => row.data.name).sort()
+
+    it('keeps every change of a batch that changes two copies', async () => {
+      const { synced, copy } = await moveOfTwo((moved, step, first) => moved.batch(() => {
+        moved.update(first, COMPLETED)
+        moved.update(step, COMPLETED)
+      }))
+      synced.retry(copy)
+      await settled(synced)
+      expect(placed(synced)).toEqual(['Buy milk in Groceries', 'step in Groceries'])
+      expect(completed(synced)).toEqual(['Buy milk', 'step'])
+    })
+
+    it('keeps them also when the refused copy is changed last', async () => {
+      const { synced, copy } = await moveOfTwo((moved, step, first) => moved.batch(() => {
+        moved.update(step, COMPLETED)
+        moved.update(first, COMPLETED)
+      }))
+      expect(synced.failure(copy)?.wanted?.data).toMatchObject(COMPLETED)
+      synced.retry(copy)
+      await settled(synced)
+      expect(placed(synced)).toEqual(['Buy milk in Groceries', 'step in Groceries'])
+      expect(completed(synced)).toEqual(['Buy milk', 'step'])
+    })
+
+    it('does not bring back a copy that was removed after another change in one batch', async () => {
+      const { synced, copy } = await moveOfTwo((moved, step, first) => moved.batch(() => {
+        moved.update(first, COMPLETED)
+        moved.remove(step)
+      }))
+      synced.retry(copy)
+      await settled(synced)
+      expect(placed(synced)).toEqual(['Buy milk in Groceries'])
+      expect(completed(synced)).toEqual(['Buy milk'])
+    })
+
+    it('does not bring back the refused copy that was removed after another change, and sends the rest', async () => {
+      const { synced, copy } = await moveOfTwo((moved, step, first) => moved.batch(() => {
+        moved.update(step, COMPLETED)
+        moved.remove(first)
+      }))
+      expect(synced.failure(copy)).toMatchObject({ kind: 'insert', notSent: [{ kind: 'insert' }, { kind: 'delete' }, { kind: 'delete' }] })
+      expect(synced.failure(copy)?.wanted).toBeUndefined()
+      synced.retry(copy)
+      await settled(synced)
+      expect(placed(synced)).toEqual(['step in Groceries'])
+      expect(completed(synced)).toEqual(['step'])
+      expect(synced.failures()).toEqual([])
+    })
+
+    it('does not store a new row again that an earlier try stored, after which the page closed', async () => {
+      const { synced: first, key } = await withRow()
+      const bread = first.insert({ ...milk, name: 'bread' })
+      await isSynced(first, bread.key)
+      connection = body => body.includes('eggs') ? 'lose' : undefined
+      first.batch(() => {
+        first.update(key, { name: 'oat milk' })
+        first.insert({ ...milk, name: 'eggs' })
+      })
+      await until(() => saved().includes('eggs'), 'the row at the server')
+      await pause(50)
+      connection = () => 'refuse'
+      const second = await reload(first)
+      await until(() => second.failures().length === 1, 'the refusal of the second try')
+      await pause(100)
+      connection = undefined
+      second.retry(second.failures()[0]!.key)
+      await settled(second)
+      expect(saved()).toEqual(['bread', 'eggs', 'oat milk'])
+    })
+
+    it('stores a copy once that is changed here while another tab tries again', async () => {
+      const { synced, key } = await withRow()
+      const other = tab()
+      await other.ready
+      fake.offline = true
+      let eggs = ''
+      synced.batch(() => {
+        synced.update(key, { name: 'oat milk' })
+        eggs = synced.insert({ ...milk, name: 'eggs' }).key
+      })
+      await pause(30)
+      synced.update(eggs, { name: 'six eggs' })
+      await pause(30)
+      connection = body => body.includes('oat milk') ? 'refuse' : undefined
+      // The other tab hears of the refusal, and tries again, before the change of the copy has its turn here.
+      let tried = false
+      other.onStatus(() => {
+        if (tried || other.failure(key) === undefined) return
+        tried = true
+        connection = undefined
+        other.retry(key)
+      })
+      fake.offline = false
+      synced.retryNow()
+      await until(() => tried, 'the other tab')
+      await settled(synced, other)
+      synced.failures().forEach(failure => synced.retry(failure.key))
+      await settled(synced, other)
+      expect([saved(), synced.failures()]).toEqual([['oat milk', 'six eggs'], []])
+    })
+
+    it.each([[false], [true]])('sends the rest when an earlier try stored the refused row (after a reload: %s)', async (reloads) => {
+      const { synced: before } = await withRow()
+      connection = body => body.includes('eggs') ? 'drop' : undefined
+      before.batch(() => {
+        before.insert({ ...milk, name: 'bread' })
+        before.insert({ ...milk, name: 'eggs' })
+      })
+      await until(() => saved().includes('bread'), 'the first row')
+      await pause(50)
+      connection = () => 'refuse'
+      before.retryNow()
+      await until(() => before.failures().length > 0, 'the refusal')
+      await pause(50)
+      connection = undefined
+      const synced = reloads ? await reload(before) : before
+      synced.failures().forEach(failure => synced.retry(failure.key))
+      await settled(synced)
+      expect(saved()).toEqual(['Buy milk', 'bread', 'eggs'])
     })
   })
 

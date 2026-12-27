@@ -27,6 +27,10 @@ export type Redo<T> =
 /** A change of the same batch that was not sent, because one before it was refused. */
 export interface Later<T> {
   redo: Redo<T>
+  /** The idempotency key it had: it was not refused, and an earlier try or another tab may have stored it with this one. */
+  id: string
+  /** The new row as it was sent with that key, when it was changed since: the server takes a key for one request only. */
+  first?: Row<T>
   /** What it was made on, for a change to a stored row: the whole row for a delete, else the properties it changes. */
   seen?: { data: Record<string, unknown>, rest?: Rest }
 }
