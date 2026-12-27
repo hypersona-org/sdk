@@ -125,6 +125,17 @@ In a terminal the same words come with colour, a spinner while it waits on Shape
 
 The same command line checks and publishes a shape package of your own, with a publish key you make at `/admin/developer/publish-keys` on Hypersona. In a build, the [ShapeHub GitHub Action](https://github.com/hypersona-org/shapehub-action) runs it for you. `npx hypersona help` lists every command, and `npx hypersona help <command>` explains one.
 
+## Show repeating events on the right days
+
+A repeating event is one document with its repeat rule as text. `occurrences` turns the rule into dates for the range you show, so your app shows the event on the same days as every other app. It keeps the event's hour when the clocks change, leaves out skipped times, and puts an all-day event on the same day in every time zone.
+
+```js
+import { occurrences } from '@hypersona-org/sdk/recurrence'
+
+const january = { from: new Date(2027, 0, 1), to: new Date(2027, 1, 1) }
+for (const { start } of occurrences(event, january)) console.log(event.summary, start)
+```
+
 ## Share with someone
 
 `findHandle('@sam', { issuer })` looks a person up by their handle. `client.share({ things, to, returnTo, state })` asks the person to share a document, a collection or kinds with them and answers the Hypersona page to send them to: nothing is shared until they confirm there. `state` is required: `shareOutcome(location.href, { issuer, state })` reads the way back (`sent` or `cancelled`) and takes none without the state the app kept, so use the kept state up and clear the address bar before reading it. `change: true` only suggests change; the page may offer looking only. `client.sharedByMe()` lists the shares the app started, with `to` only when the person kept the handle the app filled in, and rights `look`, `change`, `add` and `remove`. `client.sharedWithMe()` lists what others share with the person (handles in both lists come without the `@` that `findHandle` puts in front), and `createClient({ storage, auth: session.visit(storage) })` opens one of those storages with a short visit token, which signing out ends. On that storage read with `shape(Todo, { anywhere: true }).in(collection)`: a plain `shape(Todo)` looks for a home folder there and answers 404.
