@@ -421,6 +421,162 @@ describe('a change the server refused, after a reload', () => {
     await until(() => after.failures().length === 0, 'nothing left')
   })
 
+  describe('the writes of a batch after a refused one (THU-1334)', () => {
+    /** A move that is refused: the copy goes to another folder, and the original is removed after it. */
+    async function refusedMove(options: SyncOptions<Todo> = {}) {
+      const { synced, key } = await withRow({ folders: true, ...options })
+      const folder = synced.addFolder('Groceries')
+      await isSynced(synced, folder.key)
+      refuse('POST')
+      let copy = ''
+      synced.batch(() => {
+        copy = synced.insert(milk, { folder: folder.key }).key
+        synced.remove(key)
+      })
+      await failed(synced, copy)
+      return { synced, key, copy, folder }
+    }
+    /** Everything is sent, and nothing is refused any more. */
+    async function decided(synced: Synced<Todo>) {
+      await until(() => synced.failures().length === 0, 'no refusal')
+      await pause(50)
+      await synced.flush()
+      expect(synced.failures()).toEqual([])
+    }
+    const places = (synced: Synced<Todo>) => [...synced.rows.values()].map(row => synced.folders.get(row.folder ?? '')?.title)
+
+    it.each([[false], [true]])('sends them with it, so a moved row is there once (after a reload: %s)', async (reloads) => {
+      const move = await refusedMove()
+      const synced = reloads ? await reload(move.synced, { folders: true }) : move.synced
+      expect(synced.failure(move.copy)).toMatchObject({ kind: 'insert', notSent: [{ key: move.key, kind: 'delete' }] })
+      expect(places(synced)).toEqual([undefined])
+      allow()
+      synced.retry(move.copy)
+      await decided(synced)
+      expect(saved()).toEqual(['Buy milk'])
+      expect(places(synced)).toEqual(['Groceries'])
+    })
+
+    it('goes on after a second refusal', async () => {
+      const { synced, copy } = await refusedMove()
+      synced.retry(copy)
+      await until(() => synced.status(copy) === 'saving', 'the next try')
+      await failed(synced, copy)
+      allow()
+      synced.retry(copy)
+      await decided(synced)
+      expect(places(synced)).toEqual(['Groceries'])
+    })
+
+    it.each([['here', false], ['here, before a reload', true]])('does not remove a row that was changed %s since', async (_, reloads) => {
+      const move = await refusedMove()
+      move.synced.update(move.key, { name: 'Buy oat milk' })
+      await isSynced(move.synced, move.key)
+      const synced = reloads ? await reload(move.synced, { folders: true }) : move.synced
+      allow()
+      synced.retry(move.copy)
+      await decided(synced)
+      expect(saved()).toEqual(['Buy milk', 'Buy oat milk'])
+      expect(names(synced)).toEqual(['Buy milk', 'Buy oat milk'])
+    })
+
+    it('does not remove a row that another app changed since, and says so', async () => {
+      const { synced, key, copy } = await refusedMove()
+      const other = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+      const todos = await other.shape(todoShape, { container: 'Todos' })
+      const resource = synced.rows.get(key)!.resource!
+      await todos.update(await todos.read(resource), { ...milk, name: 'Buy oat milk' })
+      allow()
+      synced.retry(copy)
+      await decided(synced)
+      expect(saved()).toEqual(['Buy milk', 'Buy oat milk'])
+      expect(synced.status(key)).toBe('conflict')
+    })
+
+    it('drops them when the person dismisses the refused one', async () => {
+      const { synced, copy } = await refusedMove()
+      synced.dismiss(copy)
+      expect(synced.failures()).toEqual([])
+      const after = await reload(synced, { folders: true })
+      expect([after.failures(), places(after)]).toEqual([[], [undefined]])
+    })
+
+    it.each([[false], [true]])('stores a row that was added with a refused folder (after a reload: %s)', async (reloads) => {
+      const before = tab({ folders: true })
+      await before.ready
+      // The home folder is there already: only the new one is refused.
+      const first = before.insert({ ...milk, name: 'Buy bread' })
+      await isSynced(before, first.key)
+      refuse('POST')
+      let folder = ''
+      before.batch(() => {
+        folder = before.addFolder('Groceries').key
+        before.insert(milk, { folder })
+      })
+      await failed(before, folder)
+      expect(before.failures()).toMatchObject([{ key: folder, wantedFolder: { title: 'Groceries' }, notSent: [{ kind: 'insert', wanted: { data: { name: 'Buy milk' } } }] }])
+      const synced = reloads ? await reload(before, { folders: true }) : before
+      allow()
+      synced.retry(folder)
+      await decided(synced)
+      expect(saved()).toEqual(['Buy bread', 'Buy milk'])
+      expect(places(synced).sort()).toEqual(['Groceries', undefined])
+    })
+
+    it('makes a change after a refused one only where the property is as it was', async () => {
+      const { synced, key } = await withRow()
+      const other = synced.insert({ ...milk, name: 'Buy bread' })
+      const third = synced.insert({ ...milk, name: 'Buy eggs' })
+      await isSynced(synced, other.key)
+      await isSynced(synced, third.key)
+      refuse('PUT')
+      synced.batch(() => {
+        synced.update(key, { name: 'Buy oat milk' })
+        synced.update(other.key, { name: 'Buy white bread' })
+        synced.update(third.key, { name: 'Buy six eggs' })
+      })
+      await failed(synced, key)
+      allow()
+      synced.update(other.key, { name: 'Buy rye bread' })
+      await isSynced(synced, other.key)
+      synced.retry(key)
+      await decided(synced)
+      expect(saved()).toEqual(['Buy oat milk', 'Buy rye bread', 'Buy six eggs'])
+    })
+
+    it('keeps what came after a change to a new row that was refused before', async () => {
+      const { synced, key } = await withRow()
+      refuse('POST')
+      const bread = synced.insert({ ...milk, name: 'Buy bread' })
+      synced.batch(() => {
+        synced.update(bread.key, { name: 'Buy rye bread' })
+        synced.remove(key)
+      })
+      await until(() => synced.failure(bread.key)?.wanted?.data.name === 'Buy rye bread', 'both refusals')
+      expect(synced.failure(bread.key)?.notSent).toMatchObject([{ key, kind: 'delete' }])
+      allow()
+      synced.retry(bread.key)
+      await decided(synced)
+      expect(saved()).toEqual(['Buy rye bread'])
+    })
+
+    it('stores nothing twice when two tabs send it again', async () => {
+      const { synced, copy, key } = await refusedMove()
+      const second = tab({ folders: true })
+      await second.ready
+      await until(() => second.failures().length === 1, 'the refusal in the other tab')
+      synced.update(key, { name: 'Buy oat milk' })
+      await isSynced(synced, key)
+      await until(() => names(second).includes('Buy oat milk'), 'the change in the other tab')
+      allow()
+      synced.retry(copy)
+      second.retry(copy)
+      await decided(synced)
+      await decided(second)
+      expect(saved()).toEqual(['Buy milk', 'Buy oat milk'])
+    })
+  })
+
   it('starts without what it cannot read', async () => {
     const { synced, key } = await withRow()
     refuse('PUT')
