@@ -1353,7 +1353,7 @@ describe('a removal that waits while someone else changes the row (THU-1338)', (
       expect(synced.conflict(row.key)).toBeUndefined()
     })
 
-    it.each([[{ name: 'Written elsewhere' }], [{ endTime: '2026-11-18T16:00:00.000Z' }]])('keeps the row when someone else changed it: %o', async (changes) => {
+    it.each([[{ name: 'Written elsewhere' }], [{ endTime: '2026-11-18T16:00:00.000Z' }], [{ 'https://example.org/colour': 'red' }]])('keeps the row when someone else changed it: %o', async (changes) => {
       const { synced, key, resource } = await changedAndRemoved((one, row) => one.update(row, { name: 'x'.repeat(300) }))
       changedElsewhere(resource, changes)
       fake.offline = false

@@ -12,7 +12,7 @@ import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
 import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, OfflineTransactionAPI, OutboxManager, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
 import type { CreateOfflineTransactionOptions, LeaderElection, OfflineConfig, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
-import { ClientViolationError, inParallel, restFor } from './client.js'
+import { ClientViolationError, NESTED, inParallel, restFor } from './client.js'
 import { LwsError } from './lws.js'
 import type { Member, StorageNotification } from './lws.js'
 import type { ShapeBinding } from './shape.js'
@@ -2031,16 +2031,27 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /**
    * Answers whether a stored version of a row is the one the person removed. A property may also be as it was before a
    * change of this device that was refused: nobody else changed it. What the binding does not know (`rest`) counts too,
-   * but not after a change of this device, which may have altered it. A row that another version of the binding removed
-   * was on the screen without the properties that only this one knows (`moved`).
+   * but for what it says of nested nodes after a change of this device, which may have altered that, and for a row that
+   * was not stored yet. A row that another version of the binding removed was on the screen without the properties that
+   * only this one knows (`moved`).
    */
   const asRemoved = (row: Row<T>, { etag, before }: Removal, moved?: true) => (now: { etag: string, data: T, rest?: Rest }): boolean => {
     if (now.etag === etag) return true
-    if (before === undefined && !moved && !same(row.rest, now.rest)) return false
+    const outside = (rest: Rest = {}) => Object.entries(rest).filter(([name]) => before === undefined || name !== NESTED)
+    if (row.resource !== undefined && !moved && !same(outside(row.rest), outside(now.rest))) return false
     const seen = toAddresses((row.data ?? {}))
     const earlier = (before ?? []).map(patch => toAddresses(fromPatch(patch)))
     return Object.entries(changedFrom(seen, now.data as Record<string, unknown>)).every(([name, value]) =>
-      (moved && !(name in seen)) || earlier.some(values => name in values && same(values[name], value)))
+      (moved && !(name in seen)) || [seen, ...earlier.filter(values => name in values)].some(values => same(asRead(values[name]), asRead(value))))
+  }
+
+  /**
+   * A value as it compares after it was stored: an empty one is read back as nothing, or the other way round. A file's
+   * metadata keeps no order in a list and no value twice.
+   */
+  const asRead = (value: unknown): unknown => {
+    if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) return undefined
+    return binding.checkEach && Array.isArray(value) ? [...new Set(value.map(String))].sort() : value
   }
 
   /** Removes the row while it is as the person saw it. One that someone changed since stays, and the person decides. */
