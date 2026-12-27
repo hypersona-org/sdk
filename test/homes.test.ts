@@ -4,7 +4,7 @@ import type { FileKind } from '../src/files.js'
 import { todoShape } from '../src/generated/todo.js'
 import { kindPlural } from '../src/plural.js'
 import { atForm } from '../src/shape-iri.js'
-import { BASE, DOCUMENT, FakeHypersona, HOMES, PERSONA, SHAPE } from './fake-hypersona.js'
+import { CONTEXT, BASE, DOCUMENT, FakeHypersona, HOMES, PERSONA, SHAPE } from './fake-hypersona.js'
 
 // Against test/fake-hypersona.ts, a fixture with no authentication or consent: it shows what the SDK asks for and what
 // it does with the answer, not how the real server decides (HomesResourceTest covers that). The home is always the
@@ -248,6 +248,22 @@ describe('the home folder of a shape (THU-759)', () => {
       expect(times.get(`GET ${BASE}/p/${PERSONA}/storage`)).toBe(1)
       expect(times.get(`GET ${fake.root}`)).toBe(1)
       expect([home, documents, before].map(folder => times.get(`HEAD ${folder}`))).toEqual([1, 1, 1])
+    })
+
+    it('read a title kept as JSON-LD with a named context, also when a file kind asks first', async () => {
+      const fake = new FakeHypersona({ homes: true })
+      fake.homes.set(SHAPE, fake.folder('Server home'))
+      fake.homes.set(DOCUMENT, fake.folder('Documents'))
+      const before = fake.folder('Todos')
+      const metadata = fake.resources.get(`${before}/meta`)!
+      metadata.mediaType = 'application/ld+json'
+      metadata.body = JSON.stringify({ '@context': CONTEXT, '@id': before, 'http://purl.org/dc/terms/title': 'Todos' })
+      const client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+
+      const [, tasks] = await Promise.all([fileCollection(client, DOCUMENT_KIND), client.shape(todoShape)])
+
+      expect(tasks.also).toEqual([before])
+      expect(asked(fake).get(`GET ${fake.root}`)).toBe(1)
     })
 
     it('ask again once the answer is in', async () => {

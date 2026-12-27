@@ -59,7 +59,7 @@ interface Versions {
 export async function fileCollection<D>(client: Client, kind: FileKind<D>, options: FileCollectionOptions = {}): Promise<Collection<FileData<D>>> {
   const { lws } = client
   const storage = await storageOf(lws, client.base, client.persona)
-  const folder: HomeFolder = options.anywhere ? { container: storage.root } : await homeContainer(lws, storage, kind.iri, folderTitles(kind.name, options.container), noContexts)
+  const folder: HomeFolder = options.anywhere ? { container: storage.root } : await homeContainer(lws, storage, kind.iri, folderTitles(kind.name, options.container), parent => client.containers(parent))
   return files(client, kind, {
     container: folder.container,
     ...(folder.adopt === undefined ? {} : { adopt: folder.adopt }),
@@ -270,9 +270,6 @@ function parseVersions(etag: string): Versions {
   }
   return { body: etag }
 }
-
-/** Metadata documents link no JSON-LD contexts here: they are read as Turtle. */
-const noContexts = (url: string): Promise<unknown> => Promise.reject(new Error(`No context is loaded for metadata: ${url}`))
 
 /** The body as text. A file's body is always text here. */
 function bodyOf(fields: Record<string, unknown>): string {
