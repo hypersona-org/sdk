@@ -102,6 +102,17 @@ In a terminal the same words come with colour, a spinner while it waits on Shape
 
 The same command line checks and publishes a shape package of your own, with a publish key you make at `/admin/developer/publish-keys` on Hypersona. In a build, the [ShapeHub GitHub Action](https://github.com/hypersona-org/shapehub-action) runs it for you. `npx hypersona help` lists every command, and `npx hypersona help <command>` explains one.
 
+## Show repeating events on the right days
+
+A repeating event is one document with its repeat rule as text. `occurrences` turns the rule into dates for the range you show, so your app shows the event on the same days as every other app. It keeps the event's hour when the clocks change, leaves out skipped times, and puts an all-day event on the same day in every time zone.
+
+```js
+import { occurrences } from '@hypersona-org/sdk/recurrence'
+
+const january = { from: new Date(2027, 0, 1), to: new Date(2027, 1, 1) }
+for (const { start } of occurrences(event, january)) console.log(event.summary, start)
+```
+
 ## Let a coding agent do it
 
 The package ships two agent skills. `skills/hypersona/` teaches a coding agent such as Claude Code to add Hypersona to an app; `skills/hypersona-shapes/` teaches it to write a shape package. In Claude Code or Codex, install the Hypersona plugin from the `hypersona-org/plugins` marketplace for both skills and the Hypersona MCP server. With any other agent, run `npx skills sync` in a project that has the SDK installed. Then ask your agent for the app you want.

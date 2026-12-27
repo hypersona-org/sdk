@@ -109,6 +109,7 @@ Node 22 or later, or any current browser. The package is ESM with TypeScript typ
 | `@hypersona-org/sdk/connect` | Defines the `<hypersona-connect>` button element. No dependencies. |
 | `@hypersona-org/sdk/connect-button.css`, `@hypersona-org/sdk/assets/connect-glyph-brand.svg`, `.../connect-glyph-surface.svg` | The same button as plain CSS and SVG, for a page with no JavaScript. |
 | `@hypersona-org/sdk/sync` | `openSync`: a copy of one kind on the device that works offline (step 6). Needs `@tanstack/db` and `@tanstack/offline-transactions` installed next to the SDK. |
+| `@hypersona-org/sdk/recurrence` | `occurrences`: the times a repeating event happens in a range of dates (step 6). |
 | `@hypersona-org/sdk/todo` | A ready binding for the `todo` 1.0.0 shape. |
 | `hypersona` (bin) | `hypersona pull` writes bindings from `hypersona.json`; `init`, `build`, `check`, `publish` and `release` make your own package ([Add a kind](#9-add-a-kind)). |
 | `hypersona-typegen` (bin) | Generates a typed binding from one downloaded schema and context. |
@@ -261,6 +262,20 @@ todos.update(row.key, { starred: true })         // shown at once, stored in the
 - When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail` and `code` (such as `quota_exceeded` when the storage is full): show it, then `retry(key)` or `dismiss(key)`. Refused writes and conflicts stay on the device until the person decides, also after a reload. A refused new row is in no row, so list `failures()` when the app opens and whenever `onStatus` tells: each has its `key`, the `detail` and the row as it was `wanted`.
 - Changes made elsewhere arrive on their own. When the token is no longer accepted, `onAuthRequired` is called and the writes wait: connect again, then call `retryNow()`.
 - On disconnect or a persona switch, call `todos.disconnect()`: it removes this device copy, its outbox and what was refused, also what an earlier version of the kind left. Another open tab goes on sending what it has, but keeps none of it on the device any more. It also works on a sync that was closed before. The copy holds the person's data, never a token.
+
+**Show repeating events.** An `Event` of the `calendar` package that repeats is one document with a `recurrence`, the value of an RRULE in an .ics file. Never show it on its `start` alone, and do not expand the rule yourself: `occurrences` gives the times it happens in the range on screen, the same in every app.
+
+```js
+import { occurrences } from '@hypersona-org/sdk/recurrence'
+
+const week = { from: new Date(2027, 0, 11), to: new Date(2027, 0, 18) }   // `to` is not in the range
+const times = events.flatMap(({ data }) => occurrences(data, week).map(time => ({ ...data, ...time })))
+```
+
+- It reads `start`, `end`, `recurrence`, `timeZone`, `allDay` and `exceptions`; an event without a rule gives its one time. Pull `calendar` 1.1.0 or later, because 1.0.0 has no `timeZone`, `allDay` or `exceptions`.
+- On a server, add the person's zone to the range, such as `timeZone: 'Europe/Brussels'`. In a browser it is the device's.
+- For an all-day event, take the day from the text of `start` (`start.slice(0, 10)`), not from `new Date(start)`, which is another day in some time zones.
+- When you write events: put a cancelled time's start in `exceptions`. For a time that moved, put its original start in `exceptions` and write the new time as an event of its own without a `recurrence`.
 
 ## 7. Handle every refusal
 
