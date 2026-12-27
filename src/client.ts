@@ -91,7 +91,7 @@ export interface Remembered {
 export type Rest = Record<string, unknown[]>
 
 /** The key in `Rest` that keeps what nested nodes hold beyond the shape. The SDK never writes it to a document. */
-const NESTED = '@nested'
+export const NESTED = '@nested'
 
 /** What one nested node held beyond its shape when it was read. */
 interface NestedRest {

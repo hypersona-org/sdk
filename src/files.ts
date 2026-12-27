@@ -248,7 +248,13 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
       return read(entity.resource)
     },
     async remove(entity) {
-      await lws.remove(entity.resource, parseVersions(entity.etag).body)
+      const versions = parseVersions(entity.etag)
+      // The server checks the version of the body only, and the metadata goes with the file: a title someone else gave it, say.
+      if (versions.metadata !== undefined && versions.metadataEtag !== undefined
+        && await lws.readIfChanged(versions.metadata, versions.metadataEtag, TURTLE) !== 'unchanged') {
+        throw new LwsError({ status: 412, detail: `The metadata of ${entity.resource} changed` })
+      }
+      await lws.remove(entity.resource, versions.body)
     },
     async metadata(resource) {
       const { iri, fetched } = await metadataOf(resource)

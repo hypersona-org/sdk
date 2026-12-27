@@ -746,3 +746,51 @@ describe('a file whose choices were saved with an earlier version of its kind (T
     expect(spotsOf(resource)).toEqual(['1.0.0#Sun-shade'])
   })
 })
+
+/** A page with a title and a mention, stored, and its key. */
+const storedPage = async () => {
+  const synced = pages()
+  await synced.ready
+  const row = synced.insert({ body: 'Words', title: 'Plan', mentions: ['https://example.org/todo/1'] })
+  await synced.flush()
+  const key = synced.currentKey(row.key)
+  return { synced, key, resource: synced.rows.get(key)!.resource! }
+}
+const pageIsThere = (resource: string) => fake.resources.has(resource)
+
+describe('a page that is removed', () => {
+  it('goes without a question after its last mention was taken off here', async () => {
+    const { synced, key, resource } = await storedPage()
+    synced.update(key, { mentions: [] })
+    synced.remove(key)
+    await synced.flush()
+    expect(synced.conflict(key)).toBeUndefined()
+    expect(pageIsThere(resource)).toBe(false)
+  })
+
+  it('goes without a question after someone was mentioned twice here', async () => {
+    const { synced, key, resource } = await storedPage()
+    synced.update(key, { mentions: ['https://example.org/todo/2', 'https://example.org/todo/1', 'https://example.org/todo/2'] })
+    synced.remove(key)
+    await synced.flush()
+    expect(synced.conflict(key)).toBeUndefined()
+    expect(pageIsThere(resource)).toBe(false)
+  })
+
+  it.each([[true], [false]])('stays when someone else gave it a new title, read by this tab: %s', async (reads) => {
+    const { synced, key, resource } = await storedPage()
+    fake.offline = true
+    synced.remove(key)
+    await new Promise(resolve => setTimeout(resolve, 30))
+    fake.offline = false
+    fake.update(`${resource}/meta`, metadataOf(resource).replace('"Plan"', '"Their plan"'), 'text/turtle')
+    if (reads) await synced.refresh()
+    for (let i = 0; i < 100 && synced.pending() > 0; i++) {
+      synced.retryNow()
+      await new Promise(resolve => setTimeout(resolve, 15))
+    }
+    expect(synced.pending()).toBe(0)
+    expect(pageIsThere(resource)).toBe(true)
+    expect(synced.conflict(key)?.kind).toBe('delete')
+  })
+})

@@ -17,6 +17,14 @@ export interface Patch {
   unset: string[]
 }
 
+/** What the person saw of a row they removed, next to the row itself: the removal may be sent much later. */
+export interface Removal {
+  /** The version of the row, when what was on the screen is what the server held. */
+  etag?: string
+  /** Set when changes of this device to the row were still under way: what it was before each, where it differs. */
+  before?: Patch[]
+}
+
 /** One change to make again. */
 export type Redo<T> =
   | { type: 'insert', row: Row<T> }
