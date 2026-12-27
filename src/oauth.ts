@@ -11,6 +11,10 @@ const MAX_LOGIN_HINT_LENGTH = 600
 const DEFAULT_TIMEOUT_MS = 10_000
 /** How long before its expiry an access token is refreshed, so a request never leaves with one about to lapse. */
 const REFRESH_AHEAD_MS = 60_000
+/** A visit token lives at most 5 minutes: trade for the next one 30 seconds ahead. */
+const VISIT_AHEAD_MS = 30_000
+const TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'
+const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token'
 const OAUTH_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/u
 /** Type of the service in a persona's identifier document that names the persona's storage. */
 const STORAGE_SERVICE = 'https://www.w3.org/ns/lws#Storage'
@@ -969,6 +973,59 @@ export class OAuthSession extends EventTarget implements TokenSource {
   }
 
   /**
+   * A token source for another persona's storage that shares something with this person (THU-384): trades this
+   * session's own access token for a short visit token (RFC 8693 token exchange, `resource` the other storage) and
+   * trades again shortly before it lapses. Pass it as `auth` to `createClient({ storage, auth: session.visit(storage) })`
+   * to read, and where the sharer allowed it change, add or remove, what is shared. The server checks every request
+   * against the share and the app's own grant, so a stopped share closes the next read.
+   *
+   * `fresh()` throws an `OAuthError`: `access_denied` while the person has not let the app see what is shared with them,
+   * `invalid_target` for an address that is no other persona's storage, `invalid_grant` once the app's own grant ended.
+   */
+  visit(storage: string): Required<TokenSource> {
+    const resource = requireUrl(storage, 'storage').href
+    // Good only for the token it was traded for: signing out, or a connection of someone else, ends the visit at once.
+    let held: { own: Token, visit: Token } | undefined
+    let trading: Promise<string | undefined> | undefined
+    const usable = () => held !== undefined && held.own === this.current && !this.expiresSoonBy(held.visit, VISIT_AHEAD_MS)
+      ? held.visit.accessToken
+      : undefined
+    const trade = async (): Promise<string | undefined> => {
+      const own = await this.fresh()
+      const { issuer, current } = this
+      if (own === undefined || issuer === undefined || current === undefined) return undefined
+      const body = new URLSearchParams({
+        grant_type: TOKEN_EXCHANGE,
+        subject_token: own,
+        subject_token_type: ACCESS_TOKEN_TYPE,
+        resource,
+        client_id: this.options.clientId,
+      })
+      const doFetch = this.options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+      const visit = tokenFrom(await postToken(issuer.tokenEndpoint, body, doFetch, this.options.timeoutMs), this.options.now ?? Date.now)
+      // Signed out, connected again or refreshed while this was on its way: ask for whoever is connected now.
+      if (this.current !== current) return trade()
+      held = { own: current, visit }
+      return visit.accessToken
+    }
+    return {
+      token: usable,
+      fresh: async () => {
+        const ready = usable()
+        if (ready !== undefined) return ready
+        trading ??= trade().finally(() => {
+          trading = undefined
+        })
+        return trading
+      },
+    }
+  }
+
+  private expiresSoonBy(token: Token, ahead: number): boolean {
+    return token.expiresAt !== undefined && token.expiresAt - ahead <= (this.options.now ?? Date.now)()
+  }
+
+  /**
    * What became of the connection a refresh started from. `ended`: `disconnect()` or `complete()` ran here, or another
    * tab signed out. `followed`: another tab wrote other tokens to the store both share, and this session took them.
    */
@@ -1046,7 +1103,6 @@ function sameOrigin(url: string, origin: string): boolean {
 
 /** A service's own JWT as a token exchange subject (LWS SSI-CID authentication, lws10-authn-ssi-cid). */
 export const SERVICE_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:jwt'
-const TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'
 /** How long a service's own JWT lives. Hypersona refuses one that lives longer than 10 minutes. */
 const SERVICE_TOKEN_SECONDS = 60
 /** A token this close to its expiry is replaced before it is used. */
