@@ -96,7 +96,7 @@ function withUntil(rule: string, allDay: boolean, zone: string): string {
 
 /** A moment as an .ics file writes it, `20270112T170000`. */
 function compact(at: number): string {
-  return new Date(at).toISOString().replace(/[-:]|\.\d+Z$/gu, '')
+  return new Date(at).toISOString().replace(/[-:]|(?:\.\d+Z$)/gu, '')
 }
 
 /**
