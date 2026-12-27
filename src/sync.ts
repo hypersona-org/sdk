@@ -183,8 +183,8 @@ export interface SyncOptions<T> {
   refreshEvery?: number
   /**
    * Hears changes made elsewhere as they happen, over the storage's event stream (`EventStreamSubscription`), and reads
-   * them at once. The syncs of one client share one stream, and one tab of the browser holds it. While no stream is
-   * open, the checks of `refreshEvery` go on. Default true; a server that offers no event stream is checked every
+   * them at once. The syncs of one client share one stream, and one tab of the browser holds it and tells the others.
+   * While a tab holds no stream, its checks of `refreshEvery` go on. Default true; a server that offers no event stream is checked every
    * `refreshEvery`.
    */
   live?: boolean
@@ -2249,6 +2249,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         endpoint: notifications,
         topic: home.search === undefined ? home.container : root,
         root,
+        shares: channel !== undefined,
         claims: event => holds(event.object) || (event.container !== undefined && holds(event.container)) || holdsResource(event.object),
         heard,
         passed,

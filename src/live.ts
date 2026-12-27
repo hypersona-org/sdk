@@ -32,6 +32,8 @@ export interface Listener {
   topic: string
   /** The storage root, which covers every topic. */
   root: string
+  /** Whether it shares what it reads with the other tabs, and so hears of events through them. */
+  shares: boolean
   /** Whether the event is about something this sync holds, or in a container it keeps its documents in. */
   claims: (event: StorageNotification) => boolean
   heard: (event: StorageNotification) => void
@@ -50,6 +52,15 @@ export interface StreamPlace {
   locks: LockManager | undefined
   base: string
   persona: string
+}
+
+/** What the page with the stream tells the other pages of the browser. */
+interface Told {
+  event: StorageNotification
+  /** The kinds that claim it there. */
+  kinds: string[]
+  /** The syncs open there: they share what they read, so the same ones elsewhere need not read it too. */
+  ids: string[]
 }
 
 const streams = new WeakMap<Lws, { given: DeviceStore | undefined, locks: LockManager | undefined, stream: LiveStream }[]>()
@@ -85,6 +96,8 @@ export class LiveStream {
   private holds = false
   private letGo: (() => void) | undefined
   private open = false
+  /** To the other pages of the browser. */
+  private channel: BroadcastChannel | undefined
   /** Set once the server refused the subscription for good: every sync checks for itself. */
   private refused = false
   /** The topics of the subscription that is open or being made. */
@@ -114,7 +127,10 @@ export class LiveStream {
 
   join(listener: Listener): void {
     this.listeners.add(listener)
-    if (this.listeners.size === 1) this.take()
+    if (this.listeners.size === 1) {
+      this.connect()
+      this.take()
+    }
     if (!this.holds) return
     this.settle(listener)
     // Opened again at once, for a subscription that covers this one too.
@@ -129,6 +145,8 @@ export class LiveStream {
     clearTimeout(this.timer)
     this.timer = undefined
     this.stop?.abort()
+    this.channel?.close()
+    this.channel = undefined
     this.refused = false
     this.taken = 0
     this.holds = false
@@ -174,6 +192,15 @@ export class LiveStream {
       this.hold()
       return new Promise<void>((resolve) => { release = resolve })
     }).catch(() => undefined)
+  }
+
+  /** Without the lock each sync has a leading page with a stream of its own, so there is nothing to tell. */
+  private connect(): void {
+    if (this.place.locks === undefined || typeof BroadcastChannel === 'undefined') return
+    this.channel = new BroadcastChannel(`${this.key} events`)
+    this.channel.onmessage = ({ data }: MessageEvent<Told>) => {
+      if (!this.open) this.told(data)
+    }
   }
 
   private hold(): void {
@@ -348,10 +375,27 @@ export class LiveStream {
   /** Tells the kinds an event is for, and the others that something happened. One that nobody claims is for all. */
   private heard(event: StorageNotification): void {
     const listeners = [...this.listeners]
-    const kinds = new Set(listeners.filter(listener => listener.claims(event)).map(({ kind }) => kind))
+    const kinds = this.claiming(event)
+    const ids = listeners.filter(({ shares }) => shares).map(({ id }) => id)
+    this.channel?.postMessage({ event, kinds: [...kinds], ids } satisfies Told)
     listeners.forEach((listener) => {
       if (kinds.size === 0 || kinds.has(listener.kind)) listener.heard(event)
       else listener.passed()
+    })
+  }
+  private claiming(event: StorageNotification): Set<string> {
+    return new Set([...this.listeners].filter(listener => listener.claims(event)).map(({ kind }) => kind))
+  }
+
+  /**
+   * An event the page with the stream heard. A kind it is not for does nothing: without a stream of its own this page
+   * still checks every `refreshEvery`, which also covers what no page told. A hidden page reads when it shows again.
+   */
+  private told({ event, kinds, ids }: Told): void {
+    if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    const claimed = new Set([...this.claiming(event), ...kinds])
+    this.listeners.forEach((listener) => {
+      if (listener.shares && !ids.includes(listener.id) && (claimed.size === 0 || claimed.has(listener.kind))) listener.heard(event)
     })
   }
 }

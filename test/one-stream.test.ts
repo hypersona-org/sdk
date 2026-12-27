@@ -185,6 +185,102 @@ describe('one event stream for every kind of an app (THU-1325)', () => {
     await until(() => [todos, documents, notes].every(home => fake.requests.slice(before).some(({ url }) => url.split('?')[0] === home)))
   })
 
+  describe('in two tabs of a browser (THU-1329)', () => {
+    /** The kinds are open in tabs with a client and an outbox of their own, on one device. */
+    const tabs = () => {
+      const { store, outbox } = newDevice()
+      const tab = () => ({ client: newDevice().client, options: { store, outbox, refreshEvery: 0 } })
+      return [tab(), tab()] as const
+    }
+    const reads = (home: string) => fake.requests.filter(({ method, url }) => method === 'GET' && url.split('?')[0] === home).length
+
+    it('shows a change at once for a kind that only the tab without the stream has open', async () => {
+      const [first, second] = tabs()
+      const pages = openFileSync(first.client, file(DOCUMENT, 'Document'), first.options)
+      open.push(pages)
+      await until(() => pages.live)
+      const tasks = openSync(second.client, todoShape, second.options)
+      open.push(tasks)
+      await tasks.ready
+      await wait(300)
+      expect(tasks.live).toBe(false)
+
+      fake.emit('Create', addTodo('Buy milk'), todos)
+      await until(() => [...tasks.rows.values()].some(row => row.data.name === 'Buy milk'))
+      expect([fake.open, fake.subscriptions.size]).toEqual([1, 1])
+    })
+
+    it('reads once for a kind that both tabs have open, and shows it in both', async () => {
+      const [first, second] = tabs()
+      const both = [first, second].map(({ client, options }) => openSync(client, todoShape, options))
+      open.push(...both)
+      await Promise.all(both.map(synced => synced.ready))
+      await until(() => both.some(synced => synced.live))
+      await wait(300)
+      const before = reads(todos)
+
+      fake.emit('Create', addTodo('Buy milk'), todos)
+      await until(() => both.every(synced => [...synced.rows.values()].some(row => row.data.name === 'Buy milk')))
+      await wait(300)
+      expect(reads(todos) - before).toBe(1)
+    })
+
+    it('does not read in the other tab what a kind of the first claims', async () => {
+      const [first, second] = tabs()
+      const tasks = openSync(first.client, todoShape, first.options)
+      open.push(tasks)
+      await until(() => tasks.live)
+      const pages = openFileSync(second.client, file(DOCUMENT, 'Document'), second.options)
+      open.push(pages)
+      await pages.ready
+      await wait(300)
+      const before = reads(documents)
+
+      fake.emit('Create', addTodo('Buy milk'), todos)
+      await until(() => tasks.rows.size === 1)
+      await wait(300)
+      expect(reads(documents)).toBe(before)
+    })
+
+    it('leaves a hidden tab to read when it shows again', async () => {
+      const [first, second] = tabs()
+      const pages = openFileSync(first.client, file(DOCUMENT, 'Document'), first.options)
+      open.push(pages)
+      await until(() => pages.live)
+      const page = Object.assign(new EventTarget(), { visibilityState: 'visible' })
+      vi.stubGlobal('document', page)
+      const tasks = openSync(second.client, todoShape, second.options)
+      open.push(tasks)
+      await tasks.ready
+      await wait(300)
+      const before = reads(todos)
+
+      page.visibilityState = 'hidden'
+      fake.emit('Create', addTodo('Buy milk'), todos)
+      await wait(500)
+      expect(reads(todos)).toBe(before)
+      page.visibilityState = 'visible'
+      page.dispatchEvent(new Event('visibilitychange'))
+      await until(() => [...tasks.rows.values()].some(row => row.data.name === 'Buy milk'))
+    })
+
+    it('tells nothing to a sync that keeps to its own tab', async () => {
+      const [first, second] = tabs()
+      const pages = openFileSync(first.client, file(DOCUMENT, 'Document'), first.options)
+      open.push(pages)
+      await until(() => pages.live)
+      const tasks = openSync(second.client, todoShape, { ...second.options, broadcast: false })
+      open.push(tasks)
+      await tasks.ready
+      await wait(300)
+      const before = reads(todos)
+
+      fake.emit('Create', addTodo('Buy milk'), todos)
+      await wait(500)
+      expect(reads(todos)).toBe(before)
+    })
+  })
+
   it('subscribes to the home of every kind where the server has no type search', async () => {
     serve({ search: false })
     const all = kinds(newDevice())
