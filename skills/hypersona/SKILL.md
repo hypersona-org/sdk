@@ -207,6 +207,28 @@ Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (
 
 `examples/connect.html`, next to this file, is a complete page: https://developer.hypersona.org/skill/examples/connect.html, or `node_modules/@hypersona-org/sdk/skills/hypersona/examples/connect.html` once the SDK is installed. `examples/client.json` beside it (https://developer.hypersona.org/skill/examples/client.json) is a client metadata document.
 
+### A server that works while the person is away
+
+For code that runs on a server with no person signed in (a nightly sync, a morning digest), use `ServiceSession` instead of `OAuthSession`, and pass it as `auth` to `createClient`. It needs three things:
+
+- **A key in the app's client ID document.** The app hosts the document itself, at an `https` address that is its client id. Next to the usual fields it has `"id"`, the same address, and `"authentication"`, a list with `{ "id": "{clientId}#key-1", "type": "JsonWebKey", "controller": "{clientId}", "publicKeyJwk": { … } }`. The private key (P-256 or P-384) stays in the server's secret store, never in the repository or a browser bundle. A document Hypersona hosts cannot list a key.
+- **The person's yes.** Pass `whileAway: true` next to `access` to the app's `OAuthSession`. The connect screen then asks "Works while you're away", and the person can stop it later in Apps & assistants.
+- **The storage, learned on the server.** Run `start` and `complete` on the server, with a `store` per visitor behind an `HttpOnly` cookie, and keep `connection().storage` with the user's record. Never accept a storage address from the browser: anyone could send another person's, and the server would work on that person's data.
+
+```js
+import { ServiceSession, createClient } from '@hypersona-org/sdk'
+
+const auth = new ServiceSession({ issuer: 'https://app.hypersona.org', clientId, storage, key: privateJwk, keyId: 'key-1' })
+const client = createClient({ storage, auth })
+```
+
+An `OAuthError` with code `invalid_grant` means the person did not allow it, stopped it, disconnected the app, or their access ended. Skip that person, note it, and tell them the next time they open the app. Do not keep connecting with `whileAway: true`:
+
+- Someone who said no is asked again at every such connect, with the switch on. Leave `whileAway` out for them until they choose the feature in your app.
+- Someone who stopped it is not asked again, and connecting changes nothing. Only they can switch it back on, on the app's page in Apps & assistants or on the page that `start({ review: true })` opens.
+
+Hypersona takes 60 token requests a minute from one network address, and each person takes one. In a loop over many people, spread them out, and when `error.status` is 429, wait a minute and try the same person again. Catch every other error per person, so that one failure does not stop the rest.
+
 ## 6. Read and write a shape
 
 ```js
@@ -379,6 +401,47 @@ log:Reading-finished a hsd:Property ;
 
 Then `create_resource` with `shape` `https://shapehub.org/noor/reading-log@1.0.0#Reading`, `mediaType` `text/turtle` and content `<> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .` (`<>` is the new resource itself)
 
+## 10. Share with someone
+
+An app never shares by itself. It asks, and the person checks and confirms on a page of Hypersona. Show a Share button where a thing is open, with a field for a handle.
+
+```ts
+import { findHandle, shareOutcome } from '@hypersona-org/sdk'
+
+// As the person types: say whether the handle exists. One answer for every miss, so say "No one uses @x".
+const found = await findHandle(typed, { issuer: '{base}' })
+
+// On Share: keep a new state of your own (required), then send the person to the page Hypersona answers.
+const state = crypto.randomUUID()
+sessionStorage.setItem('share-state', state)
+const { approval } = await client.share({
+  things: [{ collection: listAddress }], // or { item }, or { kinds: [shape IRIs] }
+  to: found?.subject,                    // leave out to let the person type it there
+  change: false,                         // true suggests "Can change"; the person decides, and the page may offer looking only
+  returnTo: '{one of your registered redirect addresses}',
+  state,
+})
+location.assign(approval)
+
+// Back at returnTo: use the state up and clear the address bar before reading, so a reload says nothing again.
+const back = new URL(location.href)
+if (back.searchParams.has('outcome')) {
+  const state = sessionStorage.getItem('share-state')
+  sessionStorage.removeItem('share-state')
+  history.replaceState(null, '', back.pathname)
+  try {
+    if (shareOutcome(back.href, { issuer: '{base}', state })?.outcome === 'sent') showToast('Shared. They see it once they accept.')
+  } catch {
+    // Another server, another state or none kept: not this person's answer. Say nothing.
+  }
+}
+```
+
+- Name only what the app's own grant reads; anything else refuses the whole ask with a plain 404. At most 20 things, 5 asks waiting and 30 an hour (429 with `retryAfter`).
+- Never take an email address: Hypersona writes to nobody an app picks. The way back says only `sent` or `cancelled`, never who or what.
+- What the app shared: `await client.sharedByMe()` lists the shares it started, read again each time (`to` only when the person kept the handle, so say "Shared with someone else" without it; `rights` are `look`, `change`, `add`, `remove`; no accepted state, gone after 44 days). What others share with the person: `await client.sharedWithMe()` answers `{ permission, shared: [{ storage, from: { handle }, things }] }` (handles in the two lists come without `@`, `findHandle` answers them with it); a collection or item may carry the sharer's `title` (show it as text, and have a fallback when it is absent). `permission` is false until the person lets the app see it; show "Turn on in Hypersona" then.
+- To open a shared storage, give it a visit token: `const other = createClient({ storage, auth: session.visit(storage) })`. Reads, and changes where the sharer allowed them, go through it; a stopped share closes the next read with a 404, and signing out ends the visit. Read a shared list with `other.shape(Todo, { anywhere: true }).in(collection)`: a plain `other.shape(Todo)` looks for a home folder on their storage and answers 404.
+
 ## Check your work
 
 - The app's records use a shape from `{base}/shapes`, or one the person approved publishing, and you can name it.
@@ -388,3 +451,4 @@ Then `create_resource` with `shape` `https://shapehub.org/noor/reading-log@1.0.0
 - A 403 or 404 with a denial code shows the server's sentence, and the app keeps working.
 - A 422 shows which field is wrong.
 - No token in the console, the address bar, or a commit.
+- A Share button sends the person to Hypersona to confirm, and coming back shows the outcome once.

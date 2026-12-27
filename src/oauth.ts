@@ -11,6 +11,10 @@ const MAX_LOGIN_HINT_LENGTH = 600
 const DEFAULT_TIMEOUT_MS = 10_000
 /** How long before its expiry an access token is refreshed, so a request never leaves with one about to lapse. */
 const REFRESH_AHEAD_MS = 60_000
+/** A visit token lives at most 5 minutes: trade for the next one 30 seconds ahead. */
+const VISIT_AHEAD_MS = 30_000
+const TOKEN_EXCHANGE = 'urn:ietf:params:oauth:grant-type:token-exchange'
+const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token'
 const OAUTH_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/u
 /** Type of the service in a persona's identifier document that names the persona's storage. */
 const STORAGE_SERVICE = 'https://www.w3.org/ns/lws#Storage'
@@ -571,6 +575,17 @@ export interface SessionOptions {
    */
   access?: AccessRequest | AccessRequest[]
   /**
+   * True asks, next to `access`, whether the app may use what it is given on its own, while the person is away: a
+   * server that runs with a `ServiceSession`. Each entry of `access` is then sent a second time with the app itself as
+   * its `assignee`, and the consent screen shows a "Works while you're away" switch the person can leave on or turn
+   * off. Only for an app that hosts its own client ID document and lists a key there under `authentication`: the server
+   * refuses the request of any other app. Needs `access`.
+   * Someone who said no is asked again, with the switch on, at every `start` that passes it, so leave it out for them.
+   * Someone who allowed it and stopped it is not asked again: only they can switch it on, on the app's page in
+   * Hypersona or on the page `start({ review: true })` opens.
+   */
+  whileAway?: boolean
+  /**
    * Where the session keeps itself between page loads, for example `sessionStorage`. A browser app
    * that sends the person to the authorization endpoint in the same tab needs one: the page that
    * comes back is a new page, and `complete` there reads what `start` kept. The kept record holds
@@ -787,9 +802,12 @@ export class OAuthSession extends EventTarget implements TokenSource {
       },
       material,
     )
+    if (options.whileAway === true && options.access === undefined) {
+      throw new TypeError('whileAway needs access: say what the app asks for')
+    }
     const href = options.access === undefined
       ? request.href
-      : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs)
+      : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs, options.whileAway === true ? options.clientId : undefined)
     this.pending = { material, nonce }
     this.keepRequest()
     return { ...request, href }
@@ -955,6 +973,59 @@ export class OAuthSession extends EventTarget implements TokenSource {
   }
 
   /**
+   * A token source for another persona's storage that shares something with this person (THU-384): trades this
+   * session's own access token for a short visit token (RFC 8693 token exchange, `resource` the other storage) and
+   * trades again shortly before it lapses. Pass it as `auth` to `createClient({ storage, auth: session.visit(storage) })`
+   * to read, and where the sharer allowed it change, add or remove, what is shared. The server checks every request
+   * against the share and the app's own grant, so a stopped share closes the next read.
+   *
+   * `fresh()` throws an `OAuthError`: `access_denied` while the person has not let the app see what is shared with them,
+   * `invalid_target` for an address that is no other persona's storage, `invalid_grant` once the app's own grant ended.
+   */
+  visit(storage: string): Required<TokenSource> {
+    const resource = requireUrl(storage, 'storage').href
+    // Good only for the token it was traded for: signing out, or a connection of someone else, ends the visit at once.
+    let held: { own: Token, visit: Token } | undefined
+    let trading: Promise<string | undefined> | undefined
+    const usable = () => held !== undefined && held.own === this.current && !this.expiresSoonBy(held.visit, VISIT_AHEAD_MS)
+      ? held.visit.accessToken
+      : undefined
+    const trade = async (): Promise<string | undefined> => {
+      const own = await this.fresh()
+      const { issuer, current } = this
+      if (own === undefined || issuer === undefined || current === undefined) return undefined
+      const body = new URLSearchParams({
+        grant_type: TOKEN_EXCHANGE,
+        subject_token: own,
+        subject_token_type: ACCESS_TOKEN_TYPE,
+        resource,
+        client_id: this.options.clientId,
+      })
+      const doFetch = this.options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+      const visit = tokenFrom(await postToken(issuer.tokenEndpoint, body, doFetch, this.options.timeoutMs), this.options.now ?? Date.now)
+      // Signed out, connected again or refreshed while this was on its way: ask for whoever is connected now.
+      if (this.current !== current) return trade()
+      held = { own: current, visit }
+      return visit.accessToken
+    }
+    return {
+      token: usable,
+      fresh: async () => {
+        const ready = usable()
+        if (ready !== undefined) return ready
+        trading ??= trade().finally(() => {
+          trading = undefined
+        })
+        return trading
+      },
+    }
+  }
+
+  private expiresSoonBy(token: Token, ahead: number): boolean {
+    return token.expiresAt !== undefined && token.expiresAt - ahead <= (this.options.now ?? Date.now)()
+  }
+
+  /**
    * What became of the connection a refresh started from. `ended`: `disconnect()` or `complete()` ran here, or another
    * tab signed out. `followed`: another tab wrote other tokens to the store both share, and this session took them.
    */
@@ -1028,6 +1099,185 @@ function sameOrigin(url: string, origin: string): boolean {
   } catch {
     return false
   }
+}
+
+/** A service's own JWT as a token exchange subject (LWS SSI-CID authentication, lws10-authn-ssi-cid). */
+export const SERVICE_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:jwt'
+/** How long a service's own JWT lives. Hypersona refuses one that lives longer than 10 minutes. */
+const SERVICE_TOKEN_SECONDS = 60
+/** A token this close to its expiry is replaced before it is used. */
+const SERVICE_TOKEN_MARGIN_MS = 30_000
+
+export interface ServiceSessionOptions {
+  /** Hypersona issuer, for example `https://app.hypersona.org`. */
+  issuer: string
+  /**
+   * The service's client id: the `https` address of its client ID document, which is also its controlled identifier
+   * document: its `id` is the same address and it lists the public half of `key` under `authentication`. It is the
+   * signed token's `iss` and `sub`.
+   */
+  clientId: string
+  /**
+   * The storage of the persona whose person let the service work while they are away, for example
+   * `https://app.hypersona.org/p/{personaId}/storage`. The token is for that persona only. Take it from
+   * `OAuthSession.connection()` of a connection your server completed itself, never from a browser: the service would
+   * work on the data of whoever's address it was given.
+   */
+  storage: string
+  /**
+   * The private key, a P-256 (ES256) or P-384 (ES384) ECDSA key: a `CryptoKey` that may sign, or a private JSON Web
+   * Key. Keep it on the server: never ship it to a browser.
+   */
+  key: CryptoKey | JsonWebKey
+  /** The `kid`: the fragment of the verification method in the identifier document (`key-1` for `{clientId}#key-1`). */
+  keyId: string
+  fetch?: typeof fetch
+  now?: () => number
+  /** Timeout in milliseconds. Default 10000. */
+  timeoutMs?: number
+}
+
+/**
+ * A server-side session for a service that acts on a person's grant while they are away (LWS SSI-CID authentication).
+ * It signs a short JWT with the service's own key, exchanges it at Hypersona's token endpoint for a 5-minute access
+ * token to one persona's storage, and does that again when the token is about to expire. Each signed JWT is used
+ * once. Pass it as `auth` to `createClient`, or to `bearerFetch`.
+ *
+ * A refusal is an `OAuthError`: `invalid_grant` when the person has not let the service work while they are away,
+ * stopped it, disconnected the app or their access ended, or when the key does not match the document;
+ * `invalid_request` when the signed token itself is wrong. A `status` of 429 means too many token requests: Hypersona
+ * takes 60 a minute from one network address, and each person takes one. Wait, then try the same person again.
+ */
+export class ServiceSession implements TokenSource {
+  // Private at runtime too, so that a logged or serialized session never shows the key or a token.
+  readonly #options: ServiceSessionOptions
+  #current: Token | undefined
+  #pending: Promise<string> | undefined
+  #signing: Promise<{ key: CryptoKey, alg: 'ES256' | 'ES384' }> | undefined
+  #endpoint: Promise<string> | undefined
+
+  constructor(options: ServiceSessionOptions) {
+    requireUrl(options.issuer, 'issuer')
+    const client = requireUrl(options.clientId, 'client id')
+    if (client.protocol !== 'https:' || client.hash !== '' || client.search !== '') {
+      throw new OAuthError('invalid_request', 'The client id is the https address of the identifier document, without a query or fragment')
+    }
+    requireUrl(options.storage, 'storage')
+    if (!options.keyId || options.keyId.trim() === '') {
+      throw new OAuthError('invalid_request', 'A key id names the verification method')
+    }
+    this.#options = options
+  }
+
+  /** The current access token, or undefined when there is none yet or it expired. */
+  token(): string | undefined {
+    const current = this.#current
+    if (current === undefined) return undefined
+    if (current.expiresAt !== undefined && current.expiresAt <= this.now()) return undefined
+    return current.accessToken
+  }
+
+  /**
+   * The current access token, after a new exchange when there is none or it expires within 30 seconds. When that
+   * exchange fails for a passing reason, a token that has not expired yet is given once more.
+   */
+  async fresh(): Promise<string> {
+    const current = this.#current
+    if (current !== undefined && (current.expiresAt === undefined || current.expiresAt - SERVICE_TOKEN_MARGIN_MS > this.now())) {
+      return current.accessToken
+    }
+    this.#pending ??= this.exchange().finally(() => { this.#pending = undefined })
+    try {
+      return await this.#pending
+    } catch (error) {
+      // A passing failure (no network, a rate limit, a server error) does not take away a token that still works.
+      const held = this.token()
+      if (held !== undefined && error instanceof OAuthError && passing(error)) return held
+      throw error
+    }
+  }
+
+  private async exchange(): Promise<string> {
+    const doFetch = this.#options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+    this.#endpoint ??= issuerMetadata(doFetch, this.#options.issuer, this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+      .then(found => found.tokenEndpoint)
+      .catch((error: unknown) => {
+        this.#endpoint = undefined
+        throw error
+      })
+    const endpoint = await this.#endpoint
+    const body = new URLSearchParams({
+      grant_type: TOKEN_EXCHANGE,
+      subject_token: await this.signed(),
+      subject_token_type: SERVICE_TOKEN_TYPE,
+      resource: this.#options.storage,
+      client_id: this.#options.clientId,
+    })
+    this.#current = tokenFrom(await postToken(endpoint, body, doFetch, this.#options.timeoutMs), this.#options.now ?? Date.now)
+    return this.#current.accessToken
+  }
+
+  /** A fresh JWT: `iss` and `sub` the client id, `aud` the issuer, a new `jti`, valid for one minute. */
+  private async signed(): Promise<string> {
+    this.#signing ??= signingKey(this.#options.key).catch((error: unknown) => {
+      this.#signing = undefined
+      throw error
+    })
+    const { key, alg } = await this.#signing
+    const issued = Math.floor(this.now() / 1000)
+    const encoder = new TextEncoder()
+    const header = base64Url(encoder.encode(JSON.stringify({ alg, typ: 'JWT', kid: this.#options.keyId })))
+    const claims = base64Url(encoder.encode(JSON.stringify({
+      iss: this.#options.clientId,
+      sub: this.#options.clientId,
+      aud: trimSlash(this.#options.issuer),
+      iat: issued,
+      exp: issued + SERVICE_TOKEN_SECONDS,
+      jti: base64Url(randomBytes(16)),
+    })))
+    const input = encoder.encode(`${header}.${claims}`)
+    const hash = alg === 'ES256' ? 'SHA-256' : 'SHA-384'
+    const signature = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash }, key, input))
+    return `${header}.${claims}.${base64Url(signature)}`
+  }
+
+  private now(): number {
+    return (this.#options.now ?? Date.now)()
+  }
+}
+
+/** Whether a failed token request may succeed later: no answer, a rate limit or a server error. */
+function passing(error: OAuthError): boolean {
+  if (error.status === undefined) return error.code === 'server_error'
+  return error.status === 429 || error.status >= 500
+}
+
+/** The key to sign with and its algorithm. Only ECDSA on P-256 or P-384 is accepted. */
+async function signingKey(key: CryptoKey | JsonWebKey): Promise<{ key: CryptoKey, alg: 'ES256' | 'ES384' }> {
+  const curve = isCryptoKey(key) ? (key.algorithm as EcKeyAlgorithm).namedCurve : key.crv
+  const alg = curve === 'P-256' ? 'ES256' : curve === 'P-384' ? 'ES384' : undefined
+  if (alg === undefined || (isCryptoKey(key) ? key.algorithm.name !== 'ECDSA' : key.kty !== 'EC')) {
+    throw new OAuthError('invalid_request', 'The service key is an ECDSA key on P-256 or P-384')
+  }
+  if (isCryptoKey(key)) {
+    if (key.type !== 'private' || !key.usages.includes('sign')) {
+      throw new OAuthError('invalid_request', 'The service key is a private key that may sign')
+    }
+    return { key, alg }
+  }
+  if (typeof key.d !== 'string') {
+    throw new OAuthError('invalid_request', 'The service key is a private key that may sign')
+  }
+  try {
+    const imported = await crypto.subtle.importKey('jwk', key, { name: 'ECDSA', namedCurve: curve as string }, false, ['sign'])
+    return { key: imported, alg }
+  } catch {
+    throw new OAuthError('invalid_request', 'The service key could not be read')
+  }
+}
+
+function isCryptoKey(key: CryptoKey | JsonWebKey): key is CryptoKey {
+  return typeof CryptoKey !== 'undefined' && key instanceof CryptoKey
 }
 
 /**
@@ -1143,7 +1393,7 @@ const PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
  * Pushes the request (RFC 9126) with what the app asks for, and returns the address to send the
  * person to: the authorization endpoint with the client id and the `request_uri` only.
  */
-async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number): Promise<string> {
+async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number, assignee?: string): Promise<string> {
   const endpoint = issuer.pushedAuthorizationRequestEndpoint
   if (endpoint === undefined) {
     throw discoveryFailed('The issuer names no pushed authorization request endpoint')
@@ -1160,12 +1410,16 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
   if (new Set(asked.map(item => item.purpose).filter(p => p !== undefined)).size > 1) {
     throw new TypeError('access gives more than one purpose: give the purpose on one entry, or the same purpose on each')
   }
-  body.set('authorization_details', JSON.stringify(asked.map(item => ({
+  const details = asked.map(item => ({
     type: PERSONA_DATA,
     datatypes: item.datatypes,
     actions: item.actions,
     ...(item.purpose === undefined ? {} : { purpose: item.purpose }),
-  }))))
+  }))
+  // The same entries again for the app itself: the server takes one answer for all of it, so they ask the same. The
+  // purpose is said once, because the server limits how long the request may be.
+  const forItself = assignee === undefined ? [] : details.map(({ type, datatypes, actions }) => ({ type, datatypes, actions, assignee }))
+  body.set('authorization_details', JSON.stringify([...details, ...forItself]))
   let response: Response
   try {
     response = await doFetch(endpoint, {
