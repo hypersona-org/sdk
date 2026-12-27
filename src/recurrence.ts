@@ -34,42 +34,64 @@ export interface Occurrence {
 
 const DAY = 24 * 60 * 60 * 1000
 const OFFSET = /([+-])(\d{2}):(\d{2})$/u
+/** The years a calendar names, with room for a time zone. Outside them a date cannot be written the way events write it. */
+const FIRST = Date.UTC(1000, 0, 2)
+const LAST = Date.UTC(9999, 11, 30)
+/**
+ * How many dates the library may try for one event. Its own limit, a million, takes half a minute on a short rule that
+ * never matches. A rule with a COUNT is walked from its start, which the library also stops after 10,000 steps: a daily
+ * event of 27 years.
+ */
+const TRIES = 20_000
 
 /**
  * Each time the event happens within the range, in order. A time that began before the range and has not ended is
- * included. An event without a rule happens once. A rule that cannot be read, or that names more times than any
- * calendar shows, counts as no rule, so the event still shows at its start.
+ * included. An event without a rule happens once. A rule that cannot be read, or that takes more work than any
+ * calendar's, counts as no rule, so the event still shows at its start.
  */
 export function occurrences(event: Timed, range: Range): Occurrence[] {
-  const start = Date.parse(event.start)
-  if (Number.isNaN(start)) return []
+  const start = moment(event.start)
+  if (start === undefined) return []
   const viewer = range.timeZone ?? new Intl.DateTimeFormat().resolvedOptions().timeZone
   const zone = zoneOf(event, start, viewer)
-  const allDay = event.allDay === true
-  // An all-day event takes days, not hours: the range is read as the same days in the event's time zone.
-  const edge = (at: Date) => allDay ? instant(wall(at.getTime(), viewer), zone) : at.getTime()
-  const from = edge(range.from)
-  const to = edge(range.to)
-  const ends = event.end === undefined ? Number.NaN : Date.parse(event.end)
-  const length = ends > start ? ends - start : allDay ? DAY : 0
-  const days = Math.max(1, Math.round((wall(start + length, zone) - wall(start, zone)) / DAY))
-  // A day is 23 or 25 hours long when the clocks change, so whole days are counted on the calendar.
-  const endOf = (at: number) => allDay ? instant(wall(at, zone) + days * DAY, zone) : at + length
-  const same = (at: number) => allDay ? Math.floor(wall(at, zone) / DAY) : at
-  const skipped = new Set((event.exceptions ?? []).map(value => same(Date.parse(value))))
-
-  return starts(event, start, zone, from - length - DAY, to)
-    .filter(at => at < to && (endOf(at) > from || at >= from) && !skipped.has(same(at)))
-    .map(at => ({ start: written(at, zone), ...(event.end === undefined ? {} : { end: written(endOf(at), zone) }) }))
+  const within = { from: clamped(range.from), to: clamped(range.to) }
+  return event.allDay === true ? wholeDays(event, zone, { from: wall(within.from, viewer), to: wall(within.to, viewer) }) : times(event, start, zone, within)
 }
 
-function starts(event: Timed, start: number, zone: string, from: number, to: number): number[] {
+interface Span { from: number, to: number }
+
+function times(event: Timed, start: number, zone: string, { from, to }: Span): Occurrence[] {
+  const end = moment(event.end)
+  const length = end !== undefined && end > start ? end - start : 0
+  const skipped = new Set((event.exceptions ?? []).map(value => Date.parse(value)))
+  return starts(event, rule => withUntil(rule, zone), start, zone, { from: from - length - DAY, to })
+    .filter(at => at < to && (at + length > from || at >= from) && !skipped.has(at))
+    .map(at => ({ start: written(at, zone), ...(end === undefined ? {} : { end: written(at + length, zone) }) }))
+}
+
+/**
+ * An all-day event is counted on the calendar, where every day is as long as the next and none starts late. Only what
+ * comes out is a moment: where the clocks change at midnight, a day starts at one o'clock.
+ */
+function wholeDays(event: Timed, zone: string, { from, to }: Span): Occurrence[] {
+  const start = dayOf(event.start, zone)
+  const end = moment(event.end)
+  const days = end === undefined ? 1 : Math.max(1, Math.round((shownDay(event.end!, zone) - start) / DAY))
+  const skipped = new Set((event.exceptions ?? []).filter(value => moment(value) !== undefined).map(value => dayOf(value, zone)))
+  const found = starts(event, rule => withLastDay(rule, zone), start, 'UTC', { from: from - days * DAY - DAY, to })
+  return [...new Set(found.map(floorDay))]
+    .filter(day => day < to && day + days * DAY > from && !skipped.has(day))
+    .map(day => ({ start: written(instant(day, zone), zone), ...(end === undefined ? {} : { end: written(instant(day + days * DAY, zone), zone) }) }))
+}
+
+/** The starts the rule gives, counted on the clocks of the time zone, once `adapted` wrote it as the library reads it. */
+function starts(event: Timed, adapted: (rule: string) => string, start: number, zone: string, { from, to }: Span): number[] {
   const rule = event.recurrence?.trim().replace(/^RRULE:/iu, '')
   if (!rule || !isReadable(rule)) return [start]
   try {
-    const rruleString = `DTSTART;TZID=${zone.replace(OFFSET, '$1$2$3')}:${compact(wall(start, zone))}\nRRULE:${withUntil(rule, event.allDay === true, zone)}`
+    const rruleString = `DTSTART;TZID=${zone.replace(OFFSET, '$1$2$3')}:${compact(wall(start, zone))}\nRRULE:${adapted(rule)}`
     // The first start counts even when the rule names other days, as in most calendar apps; the library may list it twice.
-    const found = new RRuleTemporal({ rruleString, includeDtstart: true }).between(new Date(from), new Date(to), true)
+    const found = new RRuleTemporal({ rruleString, includeDtstart: true, maxCandidateEvaluations: TRIES }).between(new Date(from), new Date(to), true)
     return [...new Set(found.map(at => at.epochMilliseconds))]
   }
   catch {
@@ -77,26 +99,70 @@ function starts(event: Timed, start: number, zone: string, from: number, to: num
   }
 }
 
-/** Rules come from files anyone can write. The library limits its steps; one line and 24 times a day keep each step small. */
+/**
+ * Rules come from files anyone can write, so what makes a small rule a lot of work is refused: many times a day,
+ * calendars other than ours (RSCALE), and the parts RFC 5545 (3.3.10) does not allow with the rule's frequency.
+ */
 function isReadable(rule: string): boolean {
+  if (/[\r\n]/u.test(rule) || rule.length > 1000 || /(?:^|;)(?:RSCALE|SKIP)=/iu.test(rule)) return false
   const perDay = [...rule.matchAll(/BY(?:HOUR|MINUTE|SECOND)=([^;]*)/giu)].reduce((times, [, list]) => times * list!.split(',').length, 1)
-  return !/[\r\n]/u.test(rule) && rule.length <= 1000 && perDay <= 24
+  const every = /(?:^|;)FREQ=([A-Z]+)/iu.exec(rule)?.[1]?.toUpperCase() ?? ''
+  const has = (part: string) => new RegExp(`(?:^|;)${part}=`, 'iu').test(rule)
+  const forbidden = (has('BYWEEKNO') && every !== 'YEARLY')
+    || (has('BYYEARDAY') && ['DAILY', 'WEEKLY', 'MONTHLY'].includes(every))
+    || (has('BYMONTHDAY') && every === 'WEEKLY')
+  return perDay <= 24 && !forbidden
+}
+
+const UNTIL = /UNTIL=(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)/iu
+
+/** The rule with its last moment in UTC, as the library reads it. Files also hold a local time, without the Z. */
+function withUntil(rule: string, zone: string): string {
+  return rule.replace(UNTIL, (found, y: string, m: string, d: string, h: string, min: string, s: string, utc: string) =>
+    utc ? found : `UNTIL=${compact(instant(Date.parse(`${y}-${m}-${d}T${h}:${min}:${s}Z`), zone))}Z`)
 }
 
 /**
- * The rule with its last moment written the one way the library reads it. Files also hold a local time, without the Z,
- * and end an all-day rule at midnight UTC, by which they mean that day in any time zone.
+ * The rule of an all-day event, with a day as its last moment and without hours, which mean nothing there. Files end
+ * such a rule at the first or last second of a day in UTC, by which they mean that day in any time zone.
  */
-function withUntil(rule: string, allDay: boolean, zone: string): string {
-  return rule.replace(/UNTIL=(\d{4})(\d{2})(\d{2})T(\d{2})(\d{2})(\d{2})(Z?)/iu, (found, y: string, m: string, d: string, h: string, min: string, s: string, utc: string) => {
-    if (allDay && `${h}${min}${s}` === '000000') return `UNTIL=${y}${m}${d}`
-    return utc ? found : `UNTIL=${compact(instant(Date.parse(`${y}-${m}-${d}T${h}:${min}:${s}Z`), zone))}Z`
-  })
+function withLastDay(rule: string, zone: string): string {
+  return rule
+    .replace(/(?:^|;)BY(?:HOUR|MINUTE|SECOND)=[^;]*/giu, '')
+    .replace(UNTIL, (_, y: string, m: string, d: string, h: string, min: string, s: string, utc: string) => {
+      const at = Date.parse(`${y}-${m}-${d}T${h}:${min}:${s}Z`)
+      const day = utc && !['000000', '235959'].includes(h + min + s) ? wall(at, zone) : at
+      return `UNTIL=${compact(day).slice(0, 8)}`
+    })
 }
 
 /** A moment as an .ics file writes it, `20270112T170000`. */
 function compact(at: number): string {
   return new Date(at).toISOString().replace(/[-:]|(?:\.\d+Z$)/gu, '')
+}
+
+/** The moment a text names, unless it names none or one outside the years a calendar shows. */
+function moment(value: string | undefined): number | undefined {
+  const at = Date.parse(value ?? '')
+  return at >= FIRST && at <= LAST ? at : undefined
+}
+
+function clamped(at: Date): number {
+  return Math.min(LAST, Math.max(FIRST, at.getTime()))
+}
+
+function floorDay(shown: number): number {
+  return Math.floor(shown / DAY) * DAY
+}
+
+/** What the clocks show at a moment of an all-day event. Midnight in UTC is the day it names, as in many files. */
+function shownDay(value: string, zone: string): number {
+  const at = Date.parse(value)
+  return /(?:T00:00(?::00(?:\.0+)?)?Z|^\d{4}-\d{2}-\d{2})$/u.test(value) ? at : wall(at, zone)
+}
+
+function dayOf(value: string, zone: string): number {
+  return floorDay(shownDay(value, zone))
 }
 
 /**
@@ -144,10 +210,14 @@ function wall(at: number, zone: string): number {
   return at + offsetAt(at, zone)
 }
 
-/** The moment the clocks of a time zone show this. */
+/**
+ * The moment the clocks of a time zone show this: the first of the two when they are set back, and as much later as
+ * they skip when they are set forward over it.
+ */
 function instant(shown: number, zone: string): number {
-  const near = shown - offsetAt(shown, zone)
-  return shown - offsetAt(near, zone)
+  const before = shown - offsetAt(shown - DAY, zone)
+  const after = shown - offsetAt(shown + DAY, zone)
+  return wall(before, zone) !== shown && wall(after, zone) === shown ? after : before
 }
 
 function written(at: number, zone: string): string {

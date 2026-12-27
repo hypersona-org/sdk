@@ -297,6 +297,8 @@ const times = events.flatMap(({ data }) => occurrences(data, week).map(time => (
 - It reads `start`, `end`, `recurrence`, `timeZone`, `allDay` and `exceptions`; an event without a rule gives its one time. Pull `calendar` 1.1.0 or later, because 1.0.0 has no `timeZone`, `allDay` or `exceptions`.
 - On a server, add the person's zone to the range, such as `timeZone: 'Europe/Brussels'`. In a browser it is the device's.
 - For an all-day event, take the day from the text of `start` (`start.slice(0, 10)`), not from `new Date(start)`, which is another day in some time zones.
+- A time the clocks skip, such as 02:30 on the night they go forward, does not happen that day, as RFC 5545 says. Some calendar apps show it an hour later. An all-day event never misses a day.
+- A rule made to be slow is stopped after about a second. A file can hold many of them, so an app that takes in calendar files of others also limits how many repeating events it takes from one file, and stops working them out after a few seconds.
 - When you write events: put a cancelled time's start in `exceptions`. For a time that moved, put its original start in `exceptions` and write the new time as an event of its own without a `recurrence`.
 
 ## 7. Handle every refusal

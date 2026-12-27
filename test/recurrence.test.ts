@@ -131,6 +131,48 @@ describe('an all-day event', () => {
   })
 })
 
+describe('an all-day event where the clocks change at midnight', () => {
+  // On 30 April 2027 the clocks of Cairo go from 00:00 to 01:00, and on 14 March those of Havana.
+  it('happens on the day that starts at one o’clock', () => {
+    const friday = { start: '2027-04-02T00:00:00+02:00', end: '2027-04-03T00:00:00+02:00', recurrence: 'FREQ=WEEKLY', timeZone: 'Africa/Cairo', allDay: true }
+    expect(occurrences(friday, between('2027-04-23T00:00:00+02:00', '2027-05-08T00:00:00+03:00', 'Africa/Cairo'))).toEqual([
+      { start: '2027-04-23T00:00:00+02:00', end: '2027-04-24T00:00:00+02:00' },
+      { start: '2027-04-30T01:00:00+03:00', end: '2027-05-01T00:00:00+03:00' },
+      { start: '2027-05-07T00:00:00+03:00', end: '2027-05-08T00:00:00+03:00' },
+    ])
+  })
+
+  it('ends as the next day starts, also west of Greenwich', () => {
+    const daily = { start: '2027-03-13T00:00:00-05:00', end: '2027-03-14T01:00:00-04:00', recurrence: 'FREQ=DAILY;COUNT=2', timeZone: 'America/Havana', allDay: true }
+    expect(occurrences(daily, between('2027-03-01T00:00:00Z', '2027-04-01T00:00:00Z', 'America/Havana'))).toEqual([
+      { start: '2027-03-13T00:00:00-05:00', end: '2027-03-14T01:00:00-04:00' },
+      { start: '2027-03-14T01:00:00-04:00', end: '2027-03-15T00:00:00-04:00' },
+    ])
+  })
+})
+
+describe('an all-day event as files write it', () => {
+  const days = (event: Partial<Timed>, timeZone: string) => daysOf({ start: '', recurrence: 'FREQ=DAILY;COUNT=4', timeZone, allDay: true, ...event }, '2027-01-01T12:00:00Z', '2027-02-01T00:00:00Z', timeZone)
+
+  it.each(['20270107', '20270107T000000Z', '20270107T235959Z', '20270107T225959Z', '20270107T235959'])('has 7 January as its last day when the rule ends at %s', until => {
+    expect(days({ start: '2027-01-05T00:00:00+01:00', recurrence: `FREQ=DAILY;UNTIL=${until}` }, BRUSSELS)).toEqual(['2027-01-05', '2027-01-06', '2027-01-07'])
+  })
+
+  it.each(['2027-01-06T00:00:00Z', '2027-01-06T00:00:00.000Z', '2027-01-06', '2027-01-06T00:00:00-05:00'])('skips 6 January for the exception %s', exception => {
+    expect(days({ start: '2027-01-05T00:00:00-05:00', exceptions: [exception, 'soon'] }, NEW_YORK)).toEqual(['2027-01-05', '2027-01-07', '2027-01-08'])
+  })
+
+  it('takes no hours from its rule', () => {
+    expect(days({ start: '2027-01-05T00:00:00+01:00', recurrence: 'FREQ=DAILY;COUNT=2;BYHOUR=9,17' }, BRUSSELS)).toEqual(['2027-01-05', '2027-01-06'])
+  })
+})
+
+it('leaves out a time the clocks skip, and has it once when they show it twice', () => {
+  const night = { start: '2027-03-27T02:30:00+01:00', recurrence: 'FREQ=DAILY', timeZone: BRUSSELS }
+  expect(startsOf(night, '2027-03-27T00:00:00Z', '2027-03-30T00:00:00Z')).toEqual(['2027-03-27T02:30:00+01:00', '2027-03-29T02:30:00+02:00'])
+  expect(startsOf(night, '2027-10-31T00:00:00+02:00', '2027-11-01T00:00:00+01:00')).toEqual(['2027-10-31T02:30:00+02:00'])
+})
+
 describe('the range', () => {
   const night = { start: '2027-01-12T22:00:00+01:00', end: '2027-01-13T02:00:00+01:00', timeZone: BRUSSELS }
 
@@ -155,6 +197,41 @@ describe('a rule from anywhere', () => {
     const before = performance.now()
     expect(startsOf({ start, recurrence, timeZone: BRUSSELS }, '2020-01-01T00:00:00Z', '2020-01-02T00:00:00Z').slice(0, 1)).toEqual([start])
     expect(performance.now() - before).toBeLessThan(1000)
+  })
+
+  const HOURS = Array.from({ length: 24 }, (_, i) => i).join(',')
+  const DAYS = Array.from({ length: 366 }, (_, i) => i + 1).join(',').slice(0, 900).replace(/,\d*$/u, '')
+
+  it.each([
+    `FREQ=MONTHLY;COUNT=100;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR=${HOURS};BYSETPOS=9999`,
+    `FREQ=YEARLY;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYHOUR=${HOURS};BYSETPOS=9999`,
+    `FREQ=MONTHLY;BYYEARDAY=${DAYS}`,
+    `FREQ=YEARLY;BYYEARDAY=${DAYS};BYSETPOS=9999`,
+    'FREQ=MONTHLY;BYWEEKNO=1,2,3,4,5,6,7,8,9,10;BYHOUR=1,2,3,4',
+    'FREQ=WEEKLY;BYMONTHDAY=31;BYMONTH=2',
+    'RSCALE=CHINESE;FREQ=WEEKLY;BYMONTH=5L;BYDAY=MO,TU,WE,TH,FR,SA,SU;BYSETPOS=99',
+    'FREQ=SECONDLY;BYMONTH=2;BYMONTHDAY=30',
+  ])('never holds the page up: %s', recurrence => {
+    for (const allDay of [false, true]) {
+      const before = performance.now()
+      occurrences({ start: '1900-01-11T09:00:00+01:00', recurrence, timeZone: BRUSSELS, allDay }, between('2027-01-01T00:00:00Z', '2027-02-01T00:00:00Z'))
+      expect(performance.now() - before).toBeLessThan(2000)
+    }
+  })
+
+  it('still counts a daily event of many years', () => {
+    expect(startsOf({ start: '2005-01-01T09:00:00+01:00', recurrence: 'FREQ=DAILY;COUNT=9000', timeZone: BRUSSELS }, '2027-01-12T00:00:00Z', '2027-01-13T00:00:00Z')).toEqual(['2027-01-12T09:00:00+01:00'])
+  })
+
+  it('does not throw for a date no calendar shows', () => {
+    const range = between('2027-01-01T00:00:00Z', '2027-02-01T00:00:00Z')
+    const at = '2027-01-12T09:00:00+01:00'
+    for (const allDay of [false, true]) {
+      expect(occurrences({ start: at, end: '+275760-09-13T00:00:00Z', timeZone: BRUSSELS, allDay }, range)).toHaveLength(1)
+      expect(occurrences({ start: '+275760-09-13T00:00:00Z', timeZone: BRUSSELS, allDay }, range)).toEqual([])
+      expect(occurrences({ start: at, recurrence: 'FREQ=DAILY;UNTIL=20279999T999999', timeZone: BRUSSELS, allDay }, range).length).toBeGreaterThan(0)
+      expect(occurrences({ start: at, timeZone: BRUSSELS, allDay }, { from: new Date(-8.64e15), to: new Date(8.64e15) })).toHaveLength(1)
+    }
   })
 
   it('ends for a day that never comes', () => {
