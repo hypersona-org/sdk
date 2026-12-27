@@ -70,7 +70,7 @@ const saved = () => documents().map(([, resource]) => (JSON.parse(resource.body)
 const names = (synced: Synced<Todo>) => [...synced.rows.values()].map(row => row.data.name).sort()
 const refusedKeys = () => [...device.values.keys()].filter(key => key.endsWith(' refused'))
 /** Refuses every request of this method, until `allow()`. */
-let refusal: { method: string, detail: string } | undefined
+let refusal: { method: string, detail: string, status?: number } | undefined
 const refuse = (method: string, detail = TOO_LONG) => {
   refusal = { method, detail }
 }
@@ -118,7 +118,7 @@ beforeEach(() => {
       throw new TypeError('the answer was lost')
     }
     if (fake.offline || refusal === undefined || init?.method !== refusal.method || searches) return fake.fetch(input, init)
-    return new Response(JSON.stringify({ status: 422, detail: refusal.detail }), { status: 422, headers: { 'Content-Type': 'application/problem+json' } })
+    return new Response(JSON.stringify({ status: refusal.status ?? 422, detail: refusal.detail }), { status: refusal.status ?? 422, headers: { 'Content-Type': 'application/problem+json' } })
   } })
   device = new MemoryStore()
   outbox = new MemoryStore()
@@ -1197,5 +1197,186 @@ describe('refused changes of an app that moved to another version of its kind', 
     await after.disconnect()
     await pause(300)
     expect([...device.values.keys()]).toEqual([])
+  })
+})
+
+describe('a removal that waits while someone else changes the row (THU-1338)', () => {
+  /** Answers 503 to every request of this method until `free()`, as a server that is busy for a moment does. */
+  const busy = (method: string) => {
+    refusal = { method, detail: 'Busy', status: 503 }
+    return allow
+  }
+  const waiting = (synced: Synced<Todo>, key: string) => until(() => synced.status(key) === 'waiting', 'the write to wait')
+  const settled = async (synced: Synced<Todo>) => {
+    await until(() => synced.pending() === 0, 'every write to end')
+    await synced.flush()
+  }
+  /** An app on another device changes the row, without this device being told. */
+  const changedElsewhere = (resource: string, changes: Partial<Todo> & Record<string, unknown>) => {
+    fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body) as Todo, ...changes }))
+  }
+
+  it.each([[true], [false]])('keeps the newer row and lets the person decide, when this tab read it: %s', async (reads) => {
+    const { synced, key } = await withRow()
+    const free = busy('DELETE')
+    synced.remove(key)
+    await waiting(synced, key)
+    changedElsewhere(synced.rows.get(key)?.resource ?? documents()[0]![0], { name: 'Buy oat milk' })
+    if (reads) await synced.refresh()
+    free()
+    synced.retryNow()
+    await settled(synced)
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(synced.conflict(key)?.kind).toBe('delete')
+    expect(names(synced)).toEqual(['Buy oat milk'])
+
+    synced.useMine(key)
+    await settled(synced)
+    expect(saved()).toEqual([])
+    expect(synced.status(key)).toBe('synced')
+  })
+
+  it('keeps a row whose newer change is one that this app does not show', async () => {
+    const { synced, key } = await withRow()
+    const free = busy('DELETE')
+    synced.remove(key)
+    await waiting(synced, key)
+    changedElsewhere(documents()[0]![0], { 'https://example.org/colour': 'red' })
+    free()
+    synced.retryNow()
+    await settled(synced)
+    expect(documents()).toHaveLength(1)
+    expect(synced.conflict(key)?.kind).toBe('delete')
+  })
+
+  it('keeps the newer row also when the page was opened again in between', async () => {
+    const { synced, key } = await withRow()
+    fake.offline = true
+    synced.remove(key)
+    await waiting(synced, key)
+    changedElsewhere(documents()[0]![0], { name: 'Buy oat milk' })
+    await pause(250)
+    synced.close()
+    await pause(30)
+    const after = tab()
+    fake.offline = false
+    await after.ready
+    await after.refresh()
+    after.retryNow()
+    await settled(after)
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(after.conflict(key)?.kind).toBe('delete')
+  })
+
+  it('keeps an original that changed while Try again of its move waits', async () => {
+    const { synced, key } = await withRow({ folders: true })
+    const folder = synced.addFolder('Groceries')
+    await isSynced(synced, folder.key)
+    const resource = synced.rows.get(key)!.resource!
+    refuse('POST')
+    let copy = ''
+    synced.batch(() => {
+      copy = synced.insert(milk, { folder: folder.key }).key
+      synced.remove(key)
+    })
+    await failed(synced, copy)
+    allow()
+    const free = busy('POST')
+    synced.retry(copy)
+    await waiting(synced, copy)
+    changedElsewhere(resource, { name: 'Buy oat milk' })
+    await synced.refresh()
+    free()
+    synced.retryNow()
+    await settled(synced)
+    expect(saved()).toEqual(['Buy milk', 'Buy oat milk'])
+    expect(synced.conflict(key)?.kind).toBe('delete')
+  })
+
+  describe('after a change of this device that is refused', () => {
+    /** The row is changed and then removed while the device is offline, and the server refuses the change. */
+    const changedAndRemoved = async (change: (synced: Synced<Todo>, key: string) => void) => {
+      const { synced, key } = await withRow()
+      const resource = synced.rows.get(key)!.resource!
+      fake.offline = true
+      change(synced, key)
+      synced.remove(key)
+      await waiting(synced, key)
+      refuse('PUT')
+      return { synced, key, resource }
+    }
+
+    it.each([
+      ['one change', (synced: Synced<Todo>, key: string) => synced.update(key, { name: 'x'.repeat(300) })],
+      ['two changes', (synced: Synced<Todo>, key: string) => {
+        synced.update(key, { name: 'x'.repeat(300) })
+        synced.update(key, { name: 'y'.repeat(300), actionStatus: 'CompletedActionStatus' })
+      }],
+      ['a change in the same batch', (synced: Synced<Todo>, key: string) => synced.batch(() => {
+        synced.update(key, { name: 'x'.repeat(300) })
+        synced.remove(key)
+        // Removed here already.
+        synced.remove = () => undefined
+      })],
+    ])('removes the row, for nobody else changed it: %s', async (_, change) => {
+      const { synced, key } = await changedAndRemoved(change)
+      fake.offline = false
+      synced.retryNow()
+      await settled(synced)
+      expect(saved()).toEqual([])
+      expect(synced.conflict(key)).toBeUndefined()
+    })
+
+    it('removes the row also when another page sends both', async () => {
+      const { synced, key } = await changedAndRemoved((one, row) => one.update(row, { name: 'x'.repeat(300) }))
+      const after = await reload(synced)
+      fake.offline = false
+      after.retryNow()
+      await settled(after)
+      expect(saved()).toEqual([])
+      expect(after.conflict(key)).toBeUndefined()
+    })
+
+    it('removes a new row whose later change was refused', async () => {
+      const synced = tab()
+      await synced.ready
+      fake.offline = true
+      const row = synced.insert(milk)
+      synced.update(row.key, { name: 'x'.repeat(300) })
+      synced.remove(row.key)
+      await waiting(synced, row.key)
+      refuse('PUT')
+      fake.offline = false
+      synced.retryNow()
+      await settled(synced)
+      expect(saved()).toEqual([])
+      expect(synced.conflict(row.key)).toBeUndefined()
+    })
+
+    it.each([[{ name: 'Written elsewhere' }], [{ endTime: '2026-11-18T16:00:00.000Z' }]])('keeps the row when someone else changed it: %o', async (changes) => {
+      const { synced, key, resource } = await changedAndRemoved((one, row) => one.update(row, { name: 'x'.repeat(300) }))
+      changedElsewhere(resource, changes)
+      fake.offline = false
+      await synced.refresh()
+      synced.retryNow()
+      await settled(synced)
+      expect(documents()).toHaveLength(1)
+      expect(synced.conflict(key)?.kind).toBe('delete')
+    })
+  })
+
+  it('keeps the row when a change of this device lost to a newer one just before', async () => {
+    const { synced, key } = await withRow()
+    const resource = synced.rows.get(key)!.resource!
+    fake.offline = true
+    synced.update(key, { name: 'Buy soy milk' })
+    synced.remove(key)
+    await waiting(synced, key)
+    changedElsewhere(resource, { name: 'Buy oat milk' })
+    fake.offline = false
+    synced.retryNow()
+    await settled(synced)
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(synced.status(key)).toBe('conflict')
   })
 })
