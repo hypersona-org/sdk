@@ -970,13 +970,16 @@ export class OAuthSession extends EventTarget implements TokenSource {
    */
   visit(storage: string): Required<TokenSource> {
     const resource = requireUrl(storage, 'storage').href
-    let held: Token | undefined
+    // Good only for the token it was traded for: signing out, or a connection of someone else, ends the visit at once.
+    let held: { own: Token, visit: Token } | undefined
     let trading: Promise<string | undefined> | undefined
-    const usable = () => held !== undefined && !this.expiresSoonBy(held, VISIT_AHEAD_MS) ? held.accessToken : undefined
+    const usable = () => held !== undefined && held.own === this.current && !this.expiresSoonBy(held.visit, VISIT_AHEAD_MS)
+      ? held.visit.accessToken
+      : undefined
     const trade = async (): Promise<string | undefined> => {
       const own = await this.fresh()
-      const issuer = this.issuer
-      if (own === undefined || issuer === undefined) return undefined
+      const { issuer, current } = this
+      if (own === undefined || issuer === undefined || current === undefined) return undefined
       const body = new URLSearchParams({
         grant_type: TOKEN_EXCHANGE,
         subject_token: own,
@@ -985,8 +988,11 @@ export class OAuthSession extends EventTarget implements TokenSource {
         client_id: this.options.clientId,
       })
       const doFetch = this.options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
-      held = tokenFrom(await postToken(issuer.tokenEndpoint, body, doFetch, this.options.timeoutMs), this.options.now ?? Date.now)
-      return held.accessToken
+      const visit = tokenFrom(await postToken(issuer.tokenEndpoint, body, doFetch, this.options.timeoutMs), this.options.now ?? Date.now)
+      // Signed out, connected again or refreshed while this was on its way: ask for whoever is connected now.
+      if (this.current !== current) return trade()
+      held = { own: current, visit }
+      return visit.accessToken
     }
     return {
       token: usable,

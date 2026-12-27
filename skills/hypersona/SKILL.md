@@ -374,27 +374,36 @@ import { findHandle, shareOutcome } from '@hypersona-org/sdk'
 // As the person types: say whether the handle exists. One answer for every miss, so say "No one uses @x".
 const found = await findHandle(typed, { issuer: '{base}' })
 
-// On Share: keep a state of your own, then send the person to the page Hypersona answers.
+// On Share: keep a new state of your own (required), then send the person to the page Hypersona answers.
 const state = crypto.randomUUID()
 sessionStorage.setItem('share-state', state)
 const { approval } = await client.share({
   things: [{ collection: listAddress }], // or { item }, or { kinds: [shape IRIs] }
   to: found?.subject,                    // leave out to let the person type it there
-  change: false,                         // true suggests "Can change"; the person decides
+  change: false,                         // true suggests "Can change"; the person decides, and the page may offer looking only
   returnTo: '{one of your registered redirect addresses}',
   state,
 })
 location.assign(approval)
 
-// Back at returnTo: read only the outcome, then remove it from the address bar.
-const back = shareOutcome(location.href, { issuer: '{base}', state: sessionStorage.getItem('share-state') ?? undefined })
-if (back?.outcome === 'sent') showToast('Shared. They see it once they accept.')
+// Back at returnTo: use the state up and clear the address bar before reading, so a reload says nothing again.
+const back = new URL(location.href)
+if (back.searchParams.has('outcome')) {
+  const state = sessionStorage.getItem('share-state')
+  sessionStorage.removeItem('share-state')
+  history.replaceState(null, '', back.pathname)
+  try {
+    if (shareOutcome(back.href, { issuer: '{base}', state })?.outcome === 'sent') showToast('Shared. They see it once they accept.')
+  } catch {
+    // Another server, another state or none kept: not this person's answer. Say nothing.
+  }
+}
 ```
 
 - Name only what the app's own grant reads; anything else refuses the whole ask with a plain 404. At most 20 things, 5 asks waiting and 30 an hour (429 with `retryAfter`).
 - Never take an email address: Hypersona writes to nobody an app picks. The way back says only `sent` or `cancelled`, never who or what.
-- What the app shared: `await client.sharedByMe()` lists the shares it started (`to` only when the person kept the handle; no accepted state, gone after 44 days). What others share with the person: `await client.sharedWithMe()` answers `{ permission, shared: [{ storage, from: { handle }, things }] }`; a collection or item may carry the sharer's `title` (show it as text, and have a fallback when it is absent). `permission` is false until the person lets the app see it; show "Turn on in Hypersona" then.
-- To open a shared storage, give it a visit token: `createClient({ storage, auth: session.visit(storage) })`. Reads, and changes where the sharer allowed them, go through it; a stopped share closes the next read with a 404.
+- What the app shared: `await client.sharedByMe()` lists the shares it started, read again each time (`to` only when the person kept the handle, so say "Shared with someone else" without it; `rights` are `look`, `change`, `add`, `remove`; no accepted state, gone after 44 days). What others share with the person: `await client.sharedWithMe()` answers `{ permission, shared: [{ storage, from: { handle }, things }] }` (handles in the two lists come without `@`, `findHandle` answers them with it); a collection or item may carry the sharer's `title` (show it as text, and have a fallback when it is absent). `permission` is false until the person lets the app see it; show "Turn on in Hypersona" then.
+- To open a shared storage, give it a visit token: `const other = createClient({ storage, auth: session.visit(storage) })`. Reads, and changes where the sharer allowed them, go through it; a stopped share closes the next read with a 404, and signing out ends the visit. Read a shared list with `other.shape(Todo, { anywhere: true }).in(collection)`: a plain `other.shape(Todo)` looks for a home folder on their storage and answers 404.
 
 ## Check your work
 

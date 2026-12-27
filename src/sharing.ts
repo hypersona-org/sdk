@@ -125,12 +125,18 @@ export interface ShareOptions {
    * the person type it on the confirm page. Never an email address: Hypersona writes to nobody an app picks.
    */
   to?: string
-  /** Suggests that they may change what they see; the person decides on the confirm page. Adding and removing only the person switches on. */
+  /**
+   * Suggests that they may change what they see; the person decides on the confirm page, which may offer looking only
+   * (then everything is shared to look at). Adding and removing only the person switches on.
+   */
   change?: boolean
   /** Where the person comes back to after Share or Cancel: one of the app's registered redirect addresses, spelled exactly so. */
   returnTo: string
-  /** The app's own value, given back on the way back. At most 500 characters. Use it to check the way back is yours. */
-  state?: string
+  /**
+   * The app's own value, 1 to 500 characters, given back on the way back. Required: `shareOutcome` takes no way back
+   * without it, so a link someone made up is never taken for the person's answer. Use a new random value per share.
+   */
+  state: string
   /** The domain in handles, when it is not the server's host without `app.` (see `findHandle`). */
   domain?: string
 }
@@ -152,7 +158,7 @@ export interface StartedShare {
 export function shareRequest(storage: string, root: string, options: ShareOptions): Record<string, unknown> {
   const { things } = options
   if (things.length < 1 || things.length > MOST_THINGS) throw new RangeError(`A share names 1 to ${MOST_THINGS} things`)
-  if (options.state !== undefined && options.state.length > MOST_STATE) throw new RangeError(`state holds at most ${MOST_STATE} characters`)
+  if (typeof options.state !== 'string' || options.state === '' || options.state.length > MOST_STATE) throw new RangeError(`state holds 1 to ${MOST_STATE} characters`)
   requireHttp(options.returnTo, 'returnTo')
   const assignee = options.to === undefined ? undefined : assigneeOf(options.to, storage, options.domain)
   const action = options.change === true ? ['read', 'modify'] : ['read']
@@ -166,7 +172,7 @@ export function shareRequest(storage: string, root: string, options: ShareOption
     'type': ['AccessRequest'],
     'storage': storage,
     'returnTo': options.returnTo,
-    ...(options.state === undefined ? {} : { state: options.state }),
+    'state': options.state,
     'access': [{ type: ['Request'], profile: ODRL_PROFILE, permission }],
   }
 }
@@ -185,6 +191,7 @@ function targetOf(thing: ShareThing, root: string): Record<string, unknown> {
   }
   if ('collection' in thing) {
     requireHttp(thing.collection, 'collection')
+    if (thing.kinds?.length === 0) throw new RangeError('Name at least one kind, or leave kinds out to share the whole collection')
     return { type: 'AssetCollection', source: thing.collection, ...refinement(thing.kinds) }
   }
   if (thing.kinds.length === 0) throw new RangeError('Name at least one kind: the whole persona cannot be shared')
@@ -235,7 +242,7 @@ export async function postShare(doFetch: typeof fetch, base: string, persona: st
 /** Where the person landed after the confirm page: they shared it, or cancelled. */
 export interface ShareOutcome {
   outcome: 'sent' | 'cancelled'
-  state?: string
+  state: string
 }
 
 /**
@@ -244,15 +251,16 @@ export interface ShareOutcome {
  * sent, so a way back made up by another page is never taken for the person's answer. The way back says only the
  * outcome: who it went to and what was shared stay on Hypersona.
  */
-export function shareOutcome(url: string, expected: { issuer: string, state?: string }): ShareOutcome | undefined {
+export function shareOutcome(url: string, expected: { issuer: string, state: string | null | undefined }): ShareOutcome | undefined {
   const params = new URL(url).searchParams
   const outcome = params.get('outcome')
   if (outcome !== 'sent' && outcome !== 'cancelled') return undefined
   const iss = params.get('iss')
   if (iss === null || trimSlash(iss) !== trimSlash(expected.issuer)) throw new TypeError('The way back names another server')
-  const state = params.get('state') ?? undefined
-  if (state !== expected.state) throw new TypeError('The way back carries another state')
-  return { outcome, ...(state === undefined ? {} : { state }) }
+  const state = params.get('state')
+  // Without a state of the app's own nothing tells the person's answer from a link somebody made up.
+  if (state === null || state === '' || state !== expected.state) throw new TypeError('The way back carries another state')
+  return { outcome, state }
 }
 
 /**
@@ -300,7 +308,7 @@ function sharedStorage(value: unknown): SharedStorage[] {
 function sharedThing(value: unknown): SharedThing[] {
   const thing = value as { scope?: unknown, kinds?: unknown, collection?: unknown, item?: unknown, title?: unknown }
   const kinds = Array.isArray(thing?.kinds) ? thing.kinds.filter((kind): kind is string => typeof kind === 'string') : undefined
-  const titled = typeof thing?.title === 'string' && thing.title.trim() !== '' ? { title: thing.title.slice(0, MOST_TITLE) } : {}
+  const titled = typeof thing?.title === 'string' && thing.title.trim() !== '' ? { title: [...thing.title].slice(0, MOST_TITLE).join('') } : {}
   if (thing?.scope === 'item' && typeof thing.item === 'string') return [{ scope: 'item', item: thing.item, ...(kinds === undefined ? {} : { kinds }), ...titled }]
   if (thing?.scope === 'collection' && typeof thing.collection === 'string') {
     return [{ scope: 'collection', collection: thing.collection, ...(kinds === undefined ? {} : { kinds }), ...titled }]
@@ -309,11 +317,16 @@ function sharedThing(value: unknown): SharedThing[] {
   return []
 }
 
+/** What the other person may do with a shared thing: `add` and `remove` only in a collection shared whole. */
+export type ShareRight = 'look' | 'change' | 'add' | 'remove'
+
+const RIGHTS: readonly unknown[] = ['look', 'change', 'add', 'remove'] satisfies ShareRight[]
+
 /** One share the app started, as far as its grant still reads what it shares. */
 export interface SharedByMe {
   /** The handle the person shared with: present only when they kept the one the app filled in. */
   to?: { handle: string }
-  things: (SharedThing & { rights: ('look' | 'change')[] })[]
+  things: (SharedThing & { rights: ShareRight[] })[]
 }
 
 /**
@@ -332,7 +345,7 @@ function startedShare(value: unknown): SharedByMe[] {
   if (entry === null || typeof entry !== 'object') return []
   const things = Array.isArray(entry.things)
     ? entry.things.flatMap((thing: { rights?: unknown }) => {
-        const rights = Array.isArray(thing?.rights) ? thing.rights.filter((right): right is 'look' | 'change' => right === 'look' || right === 'change') : []
+        const rights = Array.isArray(thing?.rights) ? thing.rights.filter((right): right is ShareRight => RIGHTS.includes(right)) : []
         return sharedThing(thing).map(read => ({ ...read, rights }))
       })
     : []

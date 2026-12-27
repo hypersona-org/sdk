@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { APPROVAL_RELATION, LwsError, OAuthError, OAuthSession, createClient, findHandle, handleParts, linkWith, shareOutcome, shareRequest } from '../src/index.js'
+import { APPROVAL_RELATION, LwsError, OAuthError, OAuthSession, bearerFetch, createClient, findHandle, handleParts, linkWith, shareOutcome, shareRequest } from '../src/index.js'
 import { BASE, PERSONA } from './fake-hypersona.js'
 import { CLIENT_ID, FakeOp, REDIRECT_URI, RESOURCE } from './fake-op.js'
 
@@ -133,18 +133,21 @@ describe('shareRequest', () => {
   })
 
   it('suggests change with read and modify, and leaves the assignee out when no one is named', () => {
-    const body = shareRequest(STORAGE, ROOT, { things: [{ item: `${ROOT}/a` }], change: true, returnTo: RETURN }) as { access: [{ permission: Record<string, unknown>[] }], state?: string }
+    const body = shareRequest(STORAGE, ROOT, { things: [{ item: `${ROOT}/a` }], change: true, returnTo: RETURN, state: 's' }) as { access: [{ permission: Record<string, unknown>[] }] }
     expect(body.access[0].permission).toEqual([{ action: ['read', 'modify'], target: { type: 'Asset', uid: `${ROOT}/a` } }])
-    expect(body.state).toBeUndefined()
   })
 
   it('refuses what the server would refuse, before asking', () => {
-    const ask = (over: Partial<Parameters<typeof shareRequest>[2]>) => () => shareRequest(STORAGE, ROOT, { things: [{ item: `${ROOT}/a` }], returnTo: RETURN, ...over })
+    const ask = (over: Partial<Parameters<typeof shareRequest>[2]>) => () => shareRequest(STORAGE, ROOT, { things: [{ item: `${ROOT}/a` }], returnTo: RETURN, state: 's', ...over })
     expect(ask({ things: [] })).toThrow(RangeError)
     expect(ask({ things: Array.from({ length: 21 }, (_, i) => ({ item: `${ROOT}/${i}` })) })).toThrow(RangeError)
     expect(ask({ things: [{ kinds: [] }] })).toThrow(RangeError)
     expect(ask({ things: [{ kinds: Array.from({ length: 21 }, (_, i) => `${TODO}${i}`) }] })).toThrow(RangeError)
     expect(ask({ state: 'x'.repeat(501) })).toThrow(RangeError)
+    expect(ask({ state: '' })).toThrow(RangeError)
+    expect(ask({ state: undefined })).toThrow(RangeError)
+    // An app that filters its kinds down to none must not ask for the whole collection.
+    expect(ask({ things: [{ collection: `${ROOT}/x/`, kinds: [] }] })).toThrow(RangeError)
     expect(ask({ returnTo: '/back' })).toThrow(TypeError)
     expect(ask({ things: [{ item: 'javascript:alert(1)' }] })).toThrow(TypeError)
     expect(ask({ to: 'noor@example.com mailto' })).toThrow(TypeError)
@@ -173,13 +176,13 @@ describe('client.share', () => {
   it('refuses an approval page on another server', async () => {
     const { fetch } = answered(201, { Link: `<https://evil.example/approve>; rel="${APPROVAL_RELATION}"` })
     const client = createClient({ base: BASE, persona: PERSONA, fetch })
-    expect((await refused(client.share({ things: [{ item: `${ROOT}/a` }], returnTo: RETURN }))).problem.status).toBe(201)
+    expect((await refused(client.share({ things: [{ item: `${ROOT}/a` }], returnTo: RETURN, state: 's' }))).problem.status).toBe(201)
   })
 
   it('throws the server refusal with its code and wait', async () => {
     const { fetch } = answered(429, { 'Retry-After': '60' }, { code: 'too_many_requests', detail: 'Wait a minute' })
     const client = createClient({ base: BASE, persona: PERSONA, fetch })
-    const error = await refused(client.share({ things: [{ item: `${ROOT}/a` }], returnTo: RETURN }))
+    const error = await refused(client.share({ things: [{ item: `${ROOT}/a` }], returnTo: RETURN, state: 's' }))
     expect(error.problem).toMatchObject({ status: 429, retryAfter: 60, code: 'too_many_requests', detail: 'Wait a minute' })
   })
 })
@@ -187,18 +190,25 @@ describe('client.share', () => {
 describe('shareOutcome', () => {
   it('reads sent and cancelled, with the state the app sent', () => {
     expect(shareOutcome(`${RETURN}?outcome=sent&state=s1&iss=${encodeURIComponent(ISSUER)}`, { issuer: ISSUER, state: 's1' })).toEqual({ outcome: 'sent', state: 's1' })
-    expect(shareOutcome(`${RETURN}?outcome=cancelled&iss=${encodeURIComponent(`${ISSUER}/`)}`, { issuer: ISSUER })).toEqual({ outcome: 'cancelled' })
+    expect(shareOutcome(`${RETURN}?outcome=cancelled&state=s2&iss=${encodeURIComponent(`${ISSUER}/`)}`, { issuer: ISSUER, state: 's2' })).toEqual({ outcome: 'cancelled', state: 's2' })
   })
 
   it('answers undefined for an address that is no way back', () => {
-    expect(shareOutcome(`${RETURN}?code=x`, { issuer: ISSUER })).toBeUndefined()
-    expect(shareOutcome(`${RETURN}?outcome=accepted&iss=${ISSUER}`, { issuer: ISSUER })).toBeUndefined()
+    expect(shareOutcome(`${RETURN}?code=x`, { issuer: ISSUER, state: 's1' })).toBeUndefined()
+    expect(shareOutcome(`${RETURN}?outcome=accepted&iss=${ISSUER}`, { issuer: ISSUER, state: 's1' })).toBeUndefined()
   })
 
   it('throws on another server or another state', () => {
-    expect(() => shareOutcome(`${RETURN}?outcome=sent&iss=https://evil.example`, { issuer: ISSUER })).toThrow(TypeError)
+    expect(() => shareOutcome(`${RETURN}?outcome=sent&state=s1&iss=https://evil.example`, { issuer: ISSUER, state: 's1' })).toThrow(TypeError)
     expect(() => shareOutcome(`${RETURN}?outcome=sent&iss=${ISSUER}&state=other`, { issuer: ISSUER, state: 's1' })).toThrow(TypeError)
     expect(() => shareOutcome(`${RETURN}?outcome=sent&iss=${ISSUER}`, { issuer: ISSUER, state: 's1' })).toThrow(TypeError)
+  })
+
+  it('takes no way back while no share is going on, so a made-up link is never the person answer', () => {
+    for (const state of [undefined, null, '']) {
+      expect(() => shareOutcome(`${RETURN}?outcome=sent&iss=${ISSUER}`, { issuer: ISSUER, state })).toThrow(TypeError)
+      expect(() => shareOutcome(`${RETURN}?outcome=sent&state=&iss=${ISSUER}`, { issuer: ISSUER, state })).toThrow(TypeError)
+    }
   })
 })
 
@@ -253,17 +263,26 @@ describe('client.sharedWithMe', () => {
   })
 })
 
+describe('titles', () => {
+  it('cuts a long title at 200 characters, never inside one', async () => {
+    const title = `${'x'.repeat(199)}🎄 and more`
+    const { fetch } = recording(() => new Response(JSON.stringify({ permission: true, shared: [{ storage: `${BASE}/p/other/storage`, things: [{ scope: 'item', item: `${BASE}/p/other/r/a`, title }] }] }), { status: 200 }))
+    const read = await createClient({ base: BASE, persona: PERSONA, fetch }).sharedWithMe()
+    expect((read.shared[0]!.things[0] as { title: string }).title).toBe(`${'x'.repeat(199)}🎄`)
+  })
+})
+
 describe('client.sharedByMe', () => {
   it('reads the shares the app started, with rights, and the handle only when given', async () => {
     const { fetch, sent } = recording(() => new Response(JSON.stringify({
       shared: [
-        { to: { handle: 'sam' }, things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change', 'own'] }] },
+        { to: { handle: 'sam' }, things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change', 'add', 'remove', 'own'] }] },
         { things: [{ scope: 'item', item: `${ROOT}/a`, rights: ['look'] }, { scope: 'nope' }] },
         7,
       ],
     }), { status: 200 }))
     expect(await createClient({ base: BASE, persona: PERSONA, fetch }).sharedByMe()).toEqual([
-      { to: { handle: 'sam' }, things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change'] }] },
+      { to: { handle: 'sam' }, things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change', 'add', 'remove'] }] },
       { things: [{ scope: 'item', item: `${ROOT}/a`, rights: ['look'] }] },
     ])
     expect(sent[0]!.url).toBe(`${BASE}/p/${PERSONA}/shared-by-me`)
@@ -325,5 +344,48 @@ describe('session.visit (fake OP)', () => {
   it('refuses an address that is no URL', async () => {
     const { session } = await connected()
     expect(() => session.visit('not a url')).toThrow()
+  })
+
+  it('ends with signing out: no token is answered or sent', async () => {
+    const { session } = await connected()
+    const visit = session.visit(OTHER)
+    await visit.fresh()
+    session.disconnect()
+    const sent: (string | null)[] = []
+    await bearerFetch(visit, BASE, async (_url, init) => {
+      sent.push(new Headers(init?.headers).get('Authorization'))
+      return new Response('')
+    })(`${BASE}/p/other/r/x`)
+    expect({ token: visit.token(), fresh: await visit.fresh(), sent }).toEqual({ token: undefined, fresh: undefined, sent: [null] })
+  })
+
+  it('keeps nothing of a trade that was on its way when the person signed out', async () => {
+    const op = new FakeOp()
+    let release = () => {}
+    const gate = new Promise<void>((resolve) => { release = resolve })
+    const session = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, resource: RESOURCE, fetch: async (input, init) => {
+      if (String(init?.body ?? '').includes('token-exchange')) await gate
+      return op.fetch(input, init)
+    } })
+    await session.complete(op.authorize((await session.start()).href))
+    const visit = session.visit(OTHER)
+    const going = visit.fresh()
+    await new Promise(resolve => setTimeout(resolve, 5))
+    session.disconnect()
+    release()
+    expect(await going).toBeUndefined()
+    expect(visit.token()).toBeUndefined()
+  })
+
+  it('never serves the visit of the person before to whoever connects next on the same session', async () => {
+    const { op, session } = await connected()
+    const visit = session.visit(OTHER)
+    const first = await visit.fresh()
+    session.disconnect()
+    await session.complete(op.authorize((await session.start()).href))
+    expect(visit.token()).toBeUndefined()
+    const second = await visit.fresh()
+    expect(second).toBeDefined()
+    expect(second).not.toBe(first)
   })
 })
