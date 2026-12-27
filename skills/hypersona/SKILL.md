@@ -122,7 +122,7 @@ Hypersona knows an app by its client ID, the address of a client metadata docume
 | `localhost`, or a host only reachable inside a network | **Hypersona hosts the client ID document.** The person fills in a name, an app link name and the redirect URIs, such as `http://localhost:5173/`. The client ID is `{base}/clients/{developer name}/{app link name}`. Hypersona cannot fetch a document from `localhost`, so a `client.json` served by a local dev server does not work. |
 | A public `https` host | **The app serves its own document**, `https://app.example/client.json`, and the person registers that address. |
 
-Read the client ID from configuration, so the same code runs in both places, for example `` import.meta.env.VITE_CLIENT_ID ?? `${location.origin}/client.json` ``. A deployed app's own document looks like this:
+Read the client ID from configuration, so the same code runs in both places, as step 5 shows. In a Vite app, put `VITE_CLIENT_ID` in `.env.development`, not in `.env`: Vite builds `.env` into the deployed app, which then sends the `localhost` client ID and cannot connect. The code uses the app's base path, because a host such as GitHub Pages serves the app from a folder. A deployed app's own document looks like this:
 
 ```json
 {
@@ -137,7 +137,7 @@ Read the client ID from configuration, so the same code runs in both places, for
 }
 ```
 
-Until Hypersona reviews the app, only the account that registered it can connect it. Other accounts see a Hypersona page that says the app is not reviewed yet, and are not sent back to the app. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
+Until Hypersona reviews the app, only the account that registered it and the people it invites by email can connect it: on the app's page in the developer area, **People you invite** under Who can use it. Other accounts see a Hypersona page that says the app is not reviewed yet, and are not sent back to the app. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
 
 ## 4. Discover the server
 
@@ -156,12 +156,13 @@ Put one **Connect with Hypersona** button where the person chooses to keep their
 import { OAuthSession } from '@hypersona-org/sdk/oauth'
 import '@hypersona-org/sdk/connect'
 
-const CLIENT_ID = import.meta.env.VITE_CLIENT_ID ?? `${location.origin}/client.json`   // step 3
+const ROOT = new URL(import.meta.env.BASE_URL, location.origin)   // where the app is served, such as https://ada.github.io/chores/
+const CLIENT_ID = import.meta.env.VITE_CLIENT_ID ?? new URL('client.json', ROOT).href   // step 3
 
 const session = new OAuthSession({
   issuer: BASE,                                  // {base}
   clientId: CLIENT_ID,
-  redirectUri: `${location.origin}/`,
+  redirectUri: ROOT.href,
   store: localStorage,                           // the person comes back to a new page; stays connected after a restart
   access: {
     datatypes: ['https://shapehub.org/hypersona/todo@1.5.0#Todo'],   // the shape you picked in step 1
@@ -186,7 +187,7 @@ Keep `await` inside a function, as `start` does. A bundler's default build, such
 
 On press the element fires `hypersona-connect` (cancelable), shows its waiting state, calls `session.start()` and sends the person to Hypersona. If `start` fails it fires `hypersona-connect-error` with `detail.error` and `detail.problem`, can be pressed again, and shows one line under the button: what failed, this page's address, and a link to the developer area where the app's redirect URIs are registered (cancel the event to show your own). A dead Connect in development usually means the page's address is not a redirect URI of the app yet. The person signs in, picks a persona and approves on the consent screen, then comes back to `redirectUri`.
 
-After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the persona's identifier, its storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier, and do not read `name` from the ID token yourself: there it can be the name of the person, not of the persona. Pass `storage` to `createClient` as it is; never cut the persona id out of the address:
+After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the identifier the person signed in as, the persona's storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier, and do not read `name` from the ID token yourself: there it can be the name of the person, not of the persona. Pass `storage` to `createClient` as it is; never cut the persona id out of the address:
 
 ```js
 const connection = session.connection()        // undefined until complete() has run
@@ -195,13 +196,13 @@ const { storage, name } = connection
 const client = createClient({ storage, auth: session })   // takes the server and the persona from storage
 ```
 
-The session remembers that persona and names it (`login_hint`) the next time `start` runs, so a person whose token expired comes back to the same persona. For a switch persona button call `session.start({ persona: 'ask' })`, or put `persona="ask"` on a second `<hypersona-connect>`. When the person picks another persona, the session fires `persona-changed`; drop what you kept from the old storage there. Key anything you keep per persona by `connection.storage`, never by `subject`: one identifier can connect several storages:
+The session remembers that persona and names its storage (`login_hint`) the next time `start` runs, so a person whose token expired comes back to the same persona. For a switch persona button call `session.start({ persona: 'ask' })`, or put `persona="ask"` on a second `<hypersona-connect>`. When the person picks another persona, the session fires `persona-changed`; drop what you kept from the old storage there. Key anything you keep per persona by `connection.storage`, never by `subject`: one identifier can connect several storages:
 
 ```js
 session.addEventListener('persona-changed', () => { /* clear lists and caches of the old persona */ })
 ```
 
-Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (shared devices). `start({ review: true })` lets the person change what the app may do. `disconnect()` signs out at once, asks the server in the background to revoke the tokens, and forgets the persona too; after a lost connection use `disconnect({ keepPersona: true })` so the person comes back to the same persona.
+Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (shared devices). `start({ review: true })` lets the person change what the app may do. `disconnect()` signs out at once, asks the server in the background to revoke the tokens, and forgets the persona too, also when a refresh or `complete()` is still waiting (that `complete()` rejects with `no_pending_authorization`); after a lost connection use `disconnect({ keepPersona: true })` so the person comes back to the same persona.
 
 `examples/connect.html`, next to this file, is a complete page: https://developer.hypersona.org/skill/examples/connect.html, or `node_modules/@hypersona-org/sdk/skills/hypersona/examples/connect.html` once the SDK is installed. `examples/client.json` beside it (https://developer.hypersona.org/skill/examples/client.json) is a client metadata document.
 
@@ -233,7 +234,7 @@ await groceries.create({ name: 'Buy oat milk', actionStatus: 'PotentialActionSta
 const mine = await groceries.list()               // only this folder's to-dos
 ```
 
-**Who wrote it.** When several apps and agents write the same kind, `client.authors(resource)` says who created a record and who changed it last, each as the person (`person`, their persona's identifier) and the app or agent it went through (`app`, its client id, absent when the person wrote it directly). Either is absent when the server names no writer, for example for a record older than 22 Nov 2026.
+**Who wrote it.** When several apps and agents write the same kind, `client.authors(resource)` says who created a record and who changed it last, each as the person (`person`, their identifier, or that of the persona the write was made in) and the app or agent it went through (`app`, its client id, absent when the person wrote it directly). Either is absent when the server names no writer, for example for a record older than 22 Nov 2026.
 
 ```js
 const [todo] = await todos.list()
@@ -249,16 +250,17 @@ Typegen refuses shape features it cannot map (an array of arrays, a `oneOf` that
 import { openSync } from '@hypersona-org/sdk/sync'
 
 const todos = openSync(client, todoShape, { container: 'To-dos' })
-await todos.ready                                // the device copy, or else the first read
+await todos.ready                                // all rows: the device copy, or else the first read
 const row = todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 todos.update(row.key, { starred: true })         // shown at once, stored in the background
 ```
 
-- `todos.rows` is a TanStack DB collection: render it with `useLiveQuery` or any other query. A row's `key` is its resource, the same on every device. A row added here is keyed by a `urn:uuid:` until it is stored; that key keeps working in every method, and `currentKey(key)` gives the new one: look rows up with `rows.get(todos.currentKey(key))`.
-- Writes wait in an outbox while the device is offline and are retried; a create never stores twice. Show `status(key)` (`synced`, `saving`, `waiting`, `failed`, `conflict`) where it helps the person.
-- When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail` and `code` (such as `quota_exceeded` when the storage is full): show it, then `retry(key)` or `dismiss(key)`.
+- `todos.rows` is a TanStack DB collection: render it with `useLiveQuery` or any other query. A row's `key` is its resource, the same on every device. A row added here is keyed by a `urn:uuid:` until it is stored and no other change is being sent; that key keeps working in every method, and `currentKey(key)` gives the new one: look rows up with `rows.get(todos.currentKey(key))`.
+- On a device with no copy yet, rows come in as they are read, the last changed first, before `ready` resolves. Draw `todos.rows` from the start, so a person with thousands of rows sees the first ones within moments; wait for `ready` only for what needs them all, such as an "it is empty" text or adding first rows.
+- Writes wait in an outbox while the device is offline and are retried, in every tab the app is open in; a create never stores twice. What a closed tab left is sent by another tab, or when the app opens again. That holds too when the app has moved to another version of the kind with the same first number: it takes the copy and the waiting writes along. Show `status(key)` (`synced`, `saving`, `waiting`, `failed`, `conflict`) where it helps the person. For one line such as "2 changes waiting", read `pending()` in an `onStatus` listener: the last call reads 0. While a write waits, what other apps store still shows; a row with the same values as the waiting one shows once the write is over.
+- When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail` and `code` (such as `quota_exceeded` when the storage is full): show it, then `retry(key)` or `dismiss(key)`. Refused writes and conflicts stay on the device until the person decides, also after a reload. A refused new row is in no row, so list `failures()` when the app opens and whenever `onStatus` tells: each has its `key`, the `detail` and the row as it was `wanted`.
 - Changes made elsewhere arrive on their own. When the token is no longer accepted, `onAuthRequired` is called and the writes wait: connect again, then call `retryNow()`.
-- On disconnect or a persona switch, call `todos.disconnect()`: it removes this device copy and its outbox. The copy holds the person's data, never a token.
+- On disconnect or a persona switch, call `todos.disconnect()`: it removes this device copy, its outbox and what was refused, also what an earlier version of the kind left. Another open tab goes on sending what it has, but keeps none of it on the device any more. It also works on a sync that was closed before. The copy holds the person's data, never a token.
 
 ## 7. Handle every refusal
 
@@ -286,11 +288,13 @@ Other answers:
 
 In the SDK: a non-OK storage answer is `LwsError` (`status`, `code`, and `problem` with `type`, `instance`, `retryAfter` and `detail`); a failed pre-check before sending is `ClientViolationError`; a stored document that does not fit the binding is `ShapeMismatchError`; an OAuth failure is `OAuthError` (`code`). None of their messages contain a token, code or verifier.
 
+A choice your generated type does not know, such as a status a newer version of the kind added, is no error. The item is read with the full address of that choice as its value, although the TypeScript type lists the short names only, and an update writes it back unchanged. So never index a table of labels with a choice without a fallback: show the item with the last part of the address (after `#` or `/`), and offer the choices you know. Run `npx hypersona pull` after moving to the newer version to get its choices.
+
 ## 8. Connect an agent over MCP
 
 The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Hypersona accepts these agents today, each by the client metadata document it publishes: Claude, Claude Code, ChatGPT, Codex, VS Code, Zed, goose, opencode and Cursor (in `mcp.json`, set `"auth": {"CLIENT_ID": "https://cursor.com/oauth/mcp-client.json"}`). Any other agent gets `invalid_client`; Gemini CLI cannot connect yet. The person connects, signs in, picks a persona and approves on the consent screen.
 
-- **Claude** (claude.ai or the desktop app): open https://claude.ai/directory/hypersona and choose Connect. Or Settings, Connectors, Add custom connector, name `Hypersona`, URL `{base}/mcp`, then Connect.
+- **Claude** (claude.ai or the desktop app): open https://claude.ai/directory/hypersona and choose Connect. Or Customize, Connectors, Add, Add custom connector, URL `{base}/mcp`, Continue, keep the sign-in it detected, Add, then Connect. On a Team or Enterprise plan an owner adds it first, under Organization settings, Connectors.
 - **Claude Code**:
 
   ```shell
@@ -303,7 +307,7 @@ The MCP server is at `{base}/mcp` (Streamable HTTP, OAuth). Hypersona accepts th
   { "mcpServers": { "hypersona": { "type": "http", "url": "{base}/mcp" } } }
   ```
 
-- **ChatGPT**: Settings, Apps and Connectors, Create (developer mode must be on). Name `Hypersona`, MCP server URL `{base}/mcp`, authentication OAuth.
+- **ChatGPT** (on the web): open https://chatgpt.com/plugins, press the plus button, Add custom MCP server. Name `Hypersona`, server URL `{base}/mcp`, authentication OAuth, accept the warning, Create as a plugin. Install it, then name it in a chat with `@`. OpenAI describes this for Business, Enterprise and Edu workspaces, where an admin may have to allow it.
 - **VS Code**: MCP: Add Server, HTTP, `{base}/mcp`, or `.vscode/mcp.json` with `{ "servers": { "hypersona": { "type": "http", "url": "{base}/mcp" } } }`.
 - **Zed**: Settings, AI, MCP Servers, Add Remote Server, URL `{base}/mcp`, no `Authorization` header.
 - **Codex, goose, opencode**: add `{base}/mcp` as a remote (Streamable HTTP) MCP server with OAuth.
@@ -331,9 +335,9 @@ A worked example, a reading log for developer name `noor`:
 @prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
 @prefix schema: <https://schema.org/> .
-@prefix log:    <{base}/shapes/noor/reading-log/1.0.0#> .
+@prefix log:    <https://shapehub.org/noor/reading-log/1.0.0#> .
 
-<{base}/shapes/noor/reading-log> a hsd:Package ;
+<https://shapehub.org/noor/reading-log> a hsd:Package ;
     hsd:slug "reading-log" ;
     hsd:packageVersion "1.0.0" ;
     rdfs:label "Reading log" ;
@@ -358,7 +362,7 @@ log:Reading-finished a hsd:Property ;
     hsd:maxCount 1 .
 ```
 
-Then `create_resource` with `shape` `{base}/shapes/noor/reading-log@1.0.0#Reading`, `mediaType` `text/turtle` and content `<> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .` (`<>` is the new resource itself)
+Then `create_resource` with `shape` `https://shapehub.org/noor/reading-log@1.0.0#Reading`, `mediaType` `text/turtle` and content `<> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .` (`<>` is the new resource itself)
 
 ## 10. Share with someone
 

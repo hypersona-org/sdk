@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Hypersona to-do sample</string>
+    <string name="connect">Connect with Hypersona</string>
+    <string name="add">Add “Water the plants”</string>
+    <string name="done">Mark it done</string>
+    <string name="delete">Delete it</string>
+    <string name="connected">Connected to %1$s</string>
+    <string name="state_open">%1$s: open</string>
+    <string name="state_done">%1$s: done</string>
+    <string name="deleted">Deleted</string>
+    <string name="plants">Water the plants</string>
+</resources>

@@ -16,6 +16,8 @@ Guidance for coding agents (Claude Code reads it through `CLAUDE.md`) and for pe
 
 The demo apps (Folio, Chronicle, Recall, Pulse, the to-do and cookbook demos) and the coding-agent plugin live in other hypersona-org repositories and install this package from npm.
 
+`kotlin/` holds the Kotlin client for Android and iPhone, with its own version, commands and CI: see [kotlin/README.md](kotlin/README.md). It is not published, and it is not part of the npm package.
+
 ## Commands
 
 ```bash

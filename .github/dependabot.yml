@@ -17,6 +17,15 @@ updates:
       # typescript-eslint release that supports 7, as in the demo repositories.
       - dependency-name: typescript
         versions: [">=7"]
+  - package-ecosystem: gradle
+    directory: /kotlin
+    schedule:
+      interval: weekly
+    commit-message:
+      prefix: chore(deps)
+    groups:
+      gradle-minor-and-patch:
+        update-types: [minor, patch]
   - package-ecosystem: github-actions
     directory: /
     schedule:

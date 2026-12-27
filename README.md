@@ -58,7 +58,7 @@ This page shows the Connect with Hypersona button, and once the person has conne
 
 Load it through a bundler such as Vite: the main entry depends on `jsonld` and `n3`. The `await`s sit in a function because a bundler's default build, such as Vite's, refuses `await` at the top level of a module. Hypersona checks the to-do against the shared `todo` shape before it stores it, and the person sees your app's write in their activity.
 
-When Connect cannot start, for example because this page's address is not one of the app's redirect URIs, the element shows one line under the button that says what failed, names the page and links to your apps on Hypersona. Listen for `hypersona-connect-error` and call `preventDefault()` to show your own message instead; the event's `detail.problem` holds the same line.
+When Connect cannot start, for example because this page's address is not one of the app's redirect URIs, the element shows one line under the button that says what failed, names the page and links to your apps on Hypersona. Listen for `hypersona-connect-error` and call `preventDefault()` to show your own message instead; the event's `detail.problem.text` holds the same sentence.
 
 In TypeScript, importing `@hypersona-org/sdk/connect` also types the element: `document.querySelector('hypersona-connect')` gives a `HypersonaConnectElement`, whose `session` you set without a cast.
 
@@ -66,7 +66,7 @@ For a complete app, [Build a to-do app with no backend](https://developer.hypers
 
 ## Keep a copy on the device
 
-Most apps want their data to show at once and to work offline. `openSync` keeps one kind on the device: changes show immediately, are stored in the background, wait while the device is offline, and changes other apps and agents make arrive as they happen. It is built on TanStack DB, so install `@tanstack/db` and `@tanstack/offline-transactions` next to the SDK.
+Most apps want their data to show at once and to work offline. `openSync` keeps one kind on the device: changes show immediately, are stored in the background, wait while the device is offline, and changes other apps and agents make arrive as they happen. On a device with no copy yet, rows show as they are read, the last changed first, and `ready` resolves once all are there. It is built on TanStack DB, so install `@tanstack/db` and `@tanstack/offline-transactions` next to the SDK.
 
 ```js
 import { openSync } from '@hypersona-org/sdk/sync'
@@ -100,7 +100,7 @@ Next: import { eventShape } from './kinds/Event.js', then client.shape(eventShap
 
 In a terminal the same words come with colour, a spinner while it waits on ShapeHub, and a link to the docs page for the step. In CI, in a pipe or when a coding agent runs it, the output is plain; `--plain`, `--no-color` (or `NO_COLOR`) and `--quiet` choose that yourself, and `--json` prints one JSON object. Run in a terminal with no flags, `init` asks whether you publish a package of your own.
 
-The same command line checks and publishes a shape package of your own. In a build, the [ShapeHub GitHub Action](https://github.com/hypersona-org/shapehub-action) runs it for you. `npx hypersona help` lists every command, and `npx hypersona help <command>` explains one.
+The same command line checks and publishes a shape package of your own, with a publish key you make at `/admin/developer/publish-keys` on Hypersona. In a build, the [ShapeHub GitHub Action](https://github.com/hypersona-org/shapehub-action) runs it for you. `npx hypersona help` lists every command, and `npx hypersona help <command>` explains one.
 
 ## Share with someone
 
@@ -119,6 +119,10 @@ The package ships two agent skills. `skills/hypersona/` teaches a coding agent s
 ## Documentation
 
 [developer.hypersona.org](https://developer.hypersona.org/) has the rest: [How Hypersona works](https://developer.hypersona.org/how-it-works/) for the model, the guides under TypeScript SDK for each part above, and the [TypeScript SDK reference](https://developer.hypersona.org/reference/typescript-sdk/) and [TypeScript API](https://developer.hypersona.org/reference/api/) for every option, error and limit.
+
+## Phone apps
+
+A Kotlin client for Android and iPhone is being built in [`kotlin/`](https://github.com/hypersona-org/sdk/tree/main/kotlin). It is not published yet.
 
 ## Support and changes
 

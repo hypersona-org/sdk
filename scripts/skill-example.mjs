@@ -4,6 +4,8 @@
 
 /** Where ShapeHub answers the newest version of `todo` 1.x, with `302 Found` to its address. */
 export const NEWEST_TODO = 'https://shapehub.org/hypersona/todo@1'
+/** How long the check waits for ShapeHub. */
+export const TIMEOUT_MS = 15_000
 
 const VERSION = String.raw`(\d+\.\d+\.\d+)`
 
@@ -41,12 +43,14 @@ export function exampleProblems(skill, newest) {
 }
 
 /**
- * The newest `todo` 1.x version ShapeHub serves, from the address its range redirects to.
+ * The newest `todo` 1.x version ShapeHub serves, from the address its range redirects to. Gives up after `wait`
+ * milliseconds, so a ShapeHub that does not answer fails the check instead of holding the publish.
  * @param {typeof fetch} get
+ * @param {number} wait
  * @returns {Promise<string>}
  */
-export async function newestTodo(get = fetch) {
-  const answer = await get(NEWEST_TODO, { redirect: 'manual' })
+export async function newestTodo(get = fetch, wait = TIMEOUT_MS) {
+  const answer = await get(NEWEST_TODO, { redirect: 'manual', signal: AbortSignal.timeout(wait) })
   const location = answer.headers.get('location') ?? ''
   const match = new RegExp(String.raw`/hypersona/todo@${VERSION}$`).exec(location)
   if (answer.status !== 302 || !match) {

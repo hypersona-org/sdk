@@ -1,0 +1,65 @@
+name: Kotlin
+
+# The Kotlin client in kotlin/, on both platforms: its tests on an Android device and on the iPhone simulator, and the
+# two samples. It runs only when something under kotlin/ or this file changes. Nothing is published. GitHub-hosted
+# runners: this repository is public, so they cost nothing and a fork's code never reaches our own machines.
+
+on:
+  pull_request:
+    paths: ['kotlin/**', '.github/workflows/kotlin.yml']
+  push:
+    branches: [main]
+    paths: ['kotlin/**', '.github/workflows/kotlin.yml']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: kotlin-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+defaults:
+  run:
+    working-directory: kotlin
+
+jobs:
+  android:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Sample app and its size
+        run: |
+          ./gradlew :sample-android:assembleRelease
+          ls -l sample-android/build/outputs/apk/release/*.apk
+      - name: Let the emulator use hardware virtualization
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' | sudo tee /etc/udev/rules.d/99-kvm.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+      - name: Tests on an Android device
+        run: ./gradlew :client:phoneAndroidDeviceTest -Pandroid.testoptions.manageddevices.emulator.gpu=swiftshader_indirect
+
+  iphone:
+    runs-on: macos-26
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+          cache: gradle
+      - name: Tests on the iPhone simulator
+        run: ./gradlew :client:iosSimulatorArm64Test
+      - name: Swift sample, its size, and Swift await on the simulator
+        run: sample-ios/check.sh

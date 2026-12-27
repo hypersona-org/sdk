@@ -661,11 +661,11 @@ describe('choosing a persona (fake OP)', () => {
     expect(params(await s.start()).has('login_hint')).toBe(false)
     await connect(op, s)
     const next = params(await s.start())
-    expect(next.get('login_hint')).toBe(SUBJECT)
+    expect(next.get('login_hint')).toBe(STORAGE)
     expect(next.has('prompt')).toBe(false)
     s.disconnect({ keepPersona: true })
     expect(s.token()).toBeUndefined()
-    expect(params(await s.start()).get('login_hint')).toBe(SUBJECT)
+    expect(params(await s.start()).get('login_hint')).toBe(STORAGE)
     s.disconnect()
     expect(params(await s.start()).has('login_hint')).toBe(false)
   })
@@ -679,7 +679,7 @@ describe('choosing a persona (fake OP)', () => {
     time += 3_600_001
     const later = blind(op, { store, now: () => time })
     expect(later.token()).toBeUndefined()
-    expect(params(await later.start()).get('login_hint')).toBe(SUBJECT)
+    expect(params(await later.start()).get('login_hint')).toBe(STORAGE)
   })
 
   it('drops a kept persona that is not a hint', async () => {
@@ -700,7 +700,7 @@ describe('choosing a persona (fake OP)', () => {
     await connect(op, s)
     const sw = params(await s.start({ persona: 'ask' }))
     expect(sw.get('prompt')).toBe('select_account')
-    expect(sw.get('login_hint')).toBe(SUBJECT)
+    expect(sw.get('login_hint')).toBe(STORAGE)
     expect(params(await s.start({ review: true })).get('prompt')).toBe('consent')
     expect(params(await s.start({ loginHint: WORK })).get('login_hint')).toBe(WORK)
   })
@@ -745,7 +745,7 @@ describe('choosing a persona (fake OP)', () => {
     const request = await s.start({ persona: 'ask' })
     expect(params(request).has('login_hint')).toBe(false)
     const pushed = op.pushed.get(params(request).get('request_uri') ?? '')
-    expect(pushed?.get('login_hint')).toBe(SUBJECT)
+    expect(pushed?.get('login_hint')).toBe(STORAGE)
     expect(pushed?.get('prompt')).toBe('select_account')
   })
 
@@ -768,7 +768,7 @@ describe('choosing a persona (fake OP)', () => {
     const connection = { subject: WORK, storage: `${BASE}/p/0b6f2c1e-5a3d-4f7e-9c21-8d4e6a1b2c3f/storage`, name: 'Work' }
     expect(changes).toEqual([{ previous: SUBJECT, previousStorage: STORAGE, connection }])
     expect(s.connection()).toEqual(connection)
-    expect(params(await s.start()).get('login_hint')).toBe(WORK)
+    expect(params(await s.start()).get('login_hint')).toBe(connection.storage)
   })
 })
 
@@ -800,6 +800,36 @@ describe('one identifier, several storages (fake OP)', () => {
     const connection = { subject: SUBJECT, storage: `${other}storage` }
     expect(changes).toEqual([{ previous: SUBJECT, previousStorage: STORAGE, connection }])
     expect(s.connection()).toEqual(connection)
+  })
+
+  it('names the storage in use on a reconnect and on a switch, since the identifier names no persona', async () => {
+    const store = memory()
+    const op = new FakeOp({ details: [{ type: data, locations: [other] }] })
+    const s = session(op, store, [])
+    await connectTo(op, s)
+    expect(s.connection()?.subject).toBe(SUBJECT)
+    const hint = async (from: OAuthSession, options = {}) => new URL((await from.start(options)).href).searchParams.get('login_hint')
+    expect(await hint(s)).toBe(`${other}storage`)
+    expect(await hint(s, { persona: 'ask' })).toBe(`${other}storage`)
+    // Another page of the app, and a session that lost its access.
+    const later = session(op, store, [])
+    expect(await hint(later)).toBe(`${other}storage`)
+    later.disconnect({ keepPersona: true })
+    expect(await hint(later, { persona: 'ask' })).toBe(`${other}storage`)
+    expect(await hint(later, { loginHint: SUBJECT })).toBe(SUBJECT)
+  })
+
+  it('names the identifier when the record of an older version holds no storage', async () => {
+    const items = new Map<string, string>()
+    const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+    const op = new FakeOp({})
+    await session(op, store, []).start()
+    const [key] = [...items.keys()]
+    for (const storage of [undefined, 'two words', 'x'.repeat(601)]) {
+      items.set(key!, JSON.stringify({ persona: SUBJECT, storage }))
+      const request = await session(op, store, []).start()
+      expect(new URL(request.href).searchParams.get('login_hint')).toBe(SUBJECT)
+    }
   })
 
   it('still knows the storage before after a disconnect that keeps the persona', async () => {
@@ -1332,7 +1362,7 @@ describe('disconnect revokes the tokens (fake OP, RFC 7009)', () => {
     expect(sent[0]!.headers.has('Authorization')).toBe(false)
     const init = inits.find(i => i.url === `${BASE}/revoke`)!.init
     expect(init).toMatchObject({ method: 'POST', credentials: 'omit', redirect: 'error', keepalive: true, cache: 'no-store' })
-    expect(op.revoked).toBe(true)
+    expect(op.ended(refreshToken)).toBe(true)
   })
 
   it('sends the access token when the connection has no refresh token', async () => {
@@ -1411,5 +1441,365 @@ describe('disconnect revokes the tokens (fake OP, RFC 7009)', () => {
     await settled()
     expect(revocations(op)).toHaveLength(1)
     expect(op.requests.some(r => r.url.startsWith('https://attacker.example'))).toBe(false)
+  })
+})
+
+describe('signing out while an answer is on its way (fake OP)', () => {
+  const memory = () => {
+    const items = new Map<string, string>()
+    return { items, getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+  }
+  const settled = () => new Promise(resolve => setTimeout(resolve, 0))
+  const revoked = (op: FakeOp) => op.requests.filter(r => r.url === `${BASE}/revoke`).map(r => new URLSearchParams(r.body).get('token'))
+
+  /** Holds the answers to one address back until `release`, after the server has already given them. */
+  const held = (op: FakeOp) => {
+    let release = () => {}
+    let arrived = () => {}
+    let address: string | undefined
+    let gate: Promise<void> = Promise.resolve()
+    let answered: Promise<void> = Promise.resolve()
+    const hold = (url: string) => {
+      address = url
+      gate = new Promise(resolve => { release = resolve })
+      answered = new Promise(resolve => { arrived = resolve })
+    }
+    const doFetch: typeof fetch = async (input, init) => {
+      const wait = gate
+      const response = await op.fetch(input, init)
+      if (String(input) === address) {
+        address = undefined
+        arrived()
+        await wait
+      }
+      return response
+    }
+    return { fetch: doFetch, hold, answered: () => answered, release: () => release() }
+  }
+
+  const setup = (options: { resource?: string } = {}) => {
+    const clock = { time: 1_000 }
+    const op = new FakeOp({ refresh: true, revocation: true, now: () => clock.time })
+    const store = memory()
+    const wire = held(op)
+    const session = () => new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, ...options, fetch: wire.fetch, store, now: () => clock.time })
+    return { op, store, wire, clock, session }
+  }
+  const lastRefreshToken = (op: FakeOp) => [...op.refreshTokens.keys()].at(-1)
+
+  afterEach(() => {
+    vi.unstubAllGlobals()
+  })
+
+  it('stays signed out when the refresh answers after disconnect, and revokes the late tokens', async () => {
+    const { op, store, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const before = lastRefreshToken(op)
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    s.disconnect()
+    wire.release()
+    expect(await refreshing).toBeUndefined()
+    await settled()
+    expect(s.token()).toBeUndefined()
+    expect(s.connection()).toBeUndefined()
+    expect(store.items.size).toBe(0)
+    expect(lastRefreshToken(op)).not.toBe(before)
+    expect(revoked(op)).toEqual([before, lastRefreshToken(op)])
+    expect(session().connection()).toBeUndefined()
+  })
+
+  it('stays signed out when another tab signed out during the refresh', async () => {
+    const { op, store, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const other = session()
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    other.disconnect()
+    wire.release()
+    expect(await refreshing).toBeUndefined()
+    await settled()
+    expect(s.connection()).toBeUndefined()
+    expect(store.items.size).toBe(0)
+    expect(revoked(op)).toContain(lastRefreshToken(op))
+  })
+
+  it.each(['here', 'in another tab'])('keeps a connection made %s after signing out during the refresh', async (where) => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    const late = lastRefreshToken(op)
+    const next = where === 'here' ? s : session()
+    next.disconnect()
+    await settled()
+    await connect(op, next)
+    const kept = lastRefreshToken(op)
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+    expect(op.ended(late)).toBe(true)
+    expect(op.ended(kept)).toBe(false)
+    clock.time += 3_600_001
+    expect(await session().fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps both tabs connected when they refresh at the same moment without Web Locks', async () => {
+    // Node 24 has Web Locks of its own.
+    vi.stubGlobal('navigator', {})
+    const { op, clock, session } = setup()
+    const first = session()
+    await connect(op, first)
+    const second = session()
+    clock.time += 3_600_001
+    expect(await Promise.all([first.fresh(), second.fresh()])).toEqual([ACCESS_TOKEN, ACCESS_TOKEN])
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await first.fresh()).toBe(ACCESS_TOKEN)
+    expect(await second.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps both tabs connected when one refreshes while the answer to the other is slow, without Web Locks', async () => {
+    // Node 24 has Web Locks of its own.
+    vi.stubGlobal('navigator', {})
+    const { op, wire, clock, session } = setup()
+    const slow = session()
+    await connect(op, slow)
+    const quick = session()
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = slow.fresh()
+    await wire.answered()
+    expect(await quick.fresh()).toBe(ACCESS_TOKEN)
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await slow.fresh()).toBe(ACCESS_TOKEN)
+    expect(await quick.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('revokes the tokens of a connection whose identifier document names no storage', async () => {
+    const clock = () => 1_000
+    const op = new FakeOp({ refresh: true, revocation: true, cid: {}, now: clock })
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, now: clock })
+    await failure(connect(op, s))
+    await settled()
+    expect(s.connection()).toBeUndefined()
+    expect(op.ended(lastRefreshToken(op))).toBe(true)
+  })
+
+  it('does not drop a new connection when the refresh of the old one is refused', async () => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    clock.time += 3_600_001
+    op.revoked = true
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    s.disconnect()
+    await settled()
+    op.revoked = false
+    await connect(op, s)
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    expect(session().connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+  })
+
+  it.each([
+    ['the code exchange', {}, `${BASE}/token`],
+    ['the code exchange for a named storage', { resource: RESOURCE }, `${BASE}/token`],
+    ['the identifier document', {}, SUBJECT],
+  ])('connects nothing when disconnect runs while complete() waits for %s', async (_, options, address) => {
+    const { op, store, wire, session } = setup(options)
+    const s = session()
+    const changed = vi.fn()
+    s.addEventListener('persona-changed', changed)
+    const request = await s.start()
+    wire.hold(address)
+    const completing = failure(s.complete(op.authorize(request.href)))
+    await wire.answered()
+    s.disconnect()
+    wire.release()
+    expect((await completing).code).toBe('no_pending_authorization')
+    await settled()
+    expect(s.token()).toBeUndefined()
+    expect(s.connection()).toBeUndefined()
+    expect(store.items.size).toBe(0)
+    expect(revoked(op)).toEqual([lastRefreshToken(op)])
+    expect(changed).not.toHaveBeenCalled()
+  })
+
+  it.each(['start', 'complete'])('does not put spent tokens back when %s runs in a tab that sat idle', async (step) => {
+    const { op, clock, session } = setup()
+    const active = session()
+    await connect(op, active)
+    const idle = session()
+    const early = step === 'complete' ? await idle.start() : undefined
+    clock.time += 3_600_001
+    expect(await active.fresh()).toBe(ACCESS_TOKEN)
+    if (early === undefined) await idle.start()
+    else await failure(idle.complete(op.authorize(early.href).replace('code=', 'code=wrong-')))
+    clock.time += 3_600_001
+    expect(await active.fresh()).toBe(ACCESS_TOKEN)
+    expect(await session().fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps a renewal that another tab wrote while start() waited for the server', async () => {
+    const { op, wire, clock, session } = setup()
+    const active = session()
+    await connect(op, active)
+    const idle = session()
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/.well-known/oauth-authorization-server`)
+    const starting = idle.start()
+    await wire.answered()
+    expect(await active.fresh()).toBe(ACCESS_TOKEN)
+    wire.release()
+    await starting
+    clock.time += 3_600_001
+    expect(await active.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('does not bring back a connection or name a persona that another tab signed out of when start() runs', async () => {
+    const { op, session } = setup()
+    const active = session()
+    await connect(op, active)
+    const idle = session()
+    active.disconnect()
+    const request = await idle.start()
+    expect(new URL(request.href).searchParams.has('login_hint')).toBe(false)
+    expect(session().connection()).toBeUndefined()
+  })
+
+  it.each([
+    ['refuses writes', { getItem: () => null, setItem: () => { throw new Error('quota') }, removeItem: () => {} }],
+    ['refuses everything', { getItem: () => { throw new Error('denied') }, setItem: () => { throw new Error('denied') }, removeItem: () => { throw new Error('denied') } }],
+  ])('keeps its connection through start() when the store %s', async (_, store) => {
+    const op = new FakeOp({ refresh: true })
+    const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store })
+    await connect(op, s)
+    await s.start()
+    expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+  })
+
+  it.each([
+    ['start() runs', async (s: OAuthSession) => { await s.start() }],
+    ['a refused connection returns', async (s: OAuthSession, state: string) => {
+      const answer = await failure(s.complete(`${REDIRECT_URI}?error=access_denied&state=${state}`))
+      expect(answer.code).toBe('access_denied')
+    }],
+  ])('keeps the connection when %s in the page while it refreshes', async (what, step) => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const state = what === 'start() runs' ? '' : (await s.start()).state
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    await step(s, state)
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await s.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps the connection when a refresh begins while start() waits, and the request still completes', async () => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/.well-known/oauth-authorization-server`)
+    const starting = s.start()
+    await wire.answered()
+    wire.release()
+    const [request, token] = await Promise.all([starting, s.fresh()])
+    expect(token).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await s.fresh()).toBe(ACCESS_TOKEN)
+    await s.complete(op.authorize(request.href))
+    expect(s.token()).toBe(ACCESS_TOKEN)
+  })
+
+  it('keeps both tabs connected when start() runs during a refresh that another tab did too, without Web Locks', async () => {
+    vi.stubGlobal('navigator', {})
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const other = session()
+    clock.time += 3_600_001
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    expect(await other.fresh()).toBe(ACCESS_TOKEN)
+    await s.start()
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    await settled()
+    expect(revoked(op)).toEqual([])
+    clock.time += 3_600_001
+    expect(await s.fresh()).toBe(ACCESS_TOKEN)
+    expect(await other.fresh()).toBe(ACCESS_TOKEN)
+  })
+
+  it.each([false, true])('does not drop a request another tab started during a refresh (tab that sat idle: %s)', async (idled) => {
+    const { op, wire, clock, session } = setup()
+    const s = session()
+    await connect(op, s)
+    const other = session()
+    clock.time += 3_600_001
+    if (idled) {
+      expect(await s.fresh()).toBe(ACCESS_TOKEN)
+      clock.time += 3_600_001
+    }
+    wire.hold(`${BASE}/token`)
+    const refreshing = s.fresh()
+    await wire.answered()
+    const request = await other.start()
+    wire.release()
+    expect(await refreshing).toBe(ACCESS_TOKEN)
+    const returned = session()
+    await returned.complete(op.authorize(request.href))
+    expect(returned.token()).toBe(ACCESS_TOKEN)
+  })
+
+  it('tells an open page that the persona changed when another tab had already switched to it', async () => {
+    const store = memory()
+    const as = (id: string) => {
+      const op = new FakeOp({ refresh: true, subject: id })
+      return { op, session: new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, store }) }
+    }
+    const two = `${BASE}/cid/44444444-4444-4444-8444-444444444444`
+    const first = as(SUBJECT)
+    await connect(first.op, first.session)
+    // The open page of persona one: the server now signs in persona two, here and in the other tab.
+    const other = as(two)
+    const open = as(two)
+    const changed = vi.fn()
+    // Both tabs opened while persona one was connected.
+    expect(open.session.connection()?.subject).toBe(SUBJECT)
+    open.session.addEventListener('persona-changed', event => changed((event as CustomEvent<{ previous: string, connection: { subject: string } }>).detail))
+    await connect(other.op, other.session)
+    await connect(open.op, open.session)
+    expect(changed).toHaveBeenCalledTimes(1)
+    expect(changed.mock.calls[0]![0]).toMatchObject({ previous: SUBJECT, connection: { subject: two } })
   })
 })

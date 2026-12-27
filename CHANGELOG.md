@@ -2,6 +2,86 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.15.0](https://github.com/hypersona-org/sdk/compare/v0.14.1...v0.15.0) (2026-12-25)
+
+
+### Features
+
+* **client:** keep an item whose choice the binding does not know (THU-478) ([#72](https://github.com/hypersona-org/sdk/issues/72)) ([08567a7](https://github.com/hypersona-org/sdk/commit/08567a77dfc964535667cb611727c71d3d7c46f4))
+* **sync:** keep refused changes and conflicts after a reload (THU-848) ([#70](https://github.com/hypersona-org/sdk/issues/70)) ([227d285](https://github.com/hypersona-org/sdk/commit/227d285d1be163cc429ab8d857f6c27cabe8470d))
+
+
+### Bug Fixes
+
+* **cli:** print a version's address in the @ form, as the docs write it ([#74](https://github.com/hypersona-org/sdk/issues/74)) ([49bd491](https://github.com/hypersona-org/sdk/commit/49bd491d57eacfc57f6eb3c521619cc46822db32))
+* **oauth:** name the persona in use by its storage when an app connects again (THU-1298) ([#79](https://github.com/hypersona-org/sdk/issues/79)) ([09561d3](https://github.com/hypersona-org/sdk/commit/09561d3462c6bb4aaed53fe2b2479fff921b1697))
+* **sync:** keep a change made just before the app closes its sync (THU-1301) ([#83](https://github.com/hypersona-org/sdk/issues/83)) ([630625e](https://github.com/hypersona-org/sdk/commit/630625ef339fc2a7e7840b6b34b71ff0f4cf4ea0))
+* **sync:** keep a change to a new row whose page closes while the row is stored (THU-1225) ([#76](https://github.com/hypersona-org/sdk/issues/76)) ([8ea777c](https://github.com/hypersona-org/sdk/commit/8ea777cefd67536c5371f768239fbdd9f510ffaf))
+* **sync:** keep a new row that is edited at once when the page opens offline (THU-1278) ([#81](https://github.com/hypersona-org/sdk/issues/81)) ([24c25a2](https://github.com/hypersona-org/sdk/commit/24c25a27c5728f378dc0f3555efaacc0c052b0f0))
+* **sync:** keep an edit of a new row when pages open and close while it is stored (THU-1281) ([#82](https://github.com/hypersona-org/sdk/issues/82)) ([3801e90](https://github.com/hypersona-org/sdk/commit/3801e9033dbe4226d44eaee26d1fbeeaf3f794e6))
+* **sync:** leave a closed page's outbox to the page that has it now (THU-1225) ([#77](https://github.com/hypersona-org/sdk/issues/77)) ([8851daa](https://github.com/hypersona-org/sdk/commit/8851daa2b86d0705b5728da4bb3e11dc69365283))
+* **sync:** leave nothing of a closing page on the device after a disconnect (THU-1303) ([#84](https://github.com/hypersona-org/sdk/issues/84)) ([8451c1b](https://github.com/hypersona-org/sdk/commit/8451c1b4f719811cacacdf35c87368a9a449f32a))
+* **sync:** show a new row once while a change of an earlier page waits (THU-1225) ([#78](https://github.com/hypersona-org/sdk/issues/78)) ([a0e5995](https://github.com/hypersona-org/sdk/commit/a0e59952b51bda351c68266dea33c20453323930))
+
+
+### Documentation
+
+* **skills:** give a choice an address that no version changes (THU-1241) ([#75](https://github.com/hypersona-org/sdk/issues/75)) ([fcf1f51](https://github.com/hypersona-org/sdk/commit/fcf1f514ca997ee226551217e712db716c3f37b7))
+* **skills:** name the stage People you invite (THU-1064) ([#55](https://github.com/hypersona-org/sdk/issues/55)) ([5e63e00](https://github.com/hypersona-org/sdk/commit/5e63e0060bb0fdbca334857d08a56db14032fd01))
+
+## [0.14.1](https://github.com/hypersona-org/sdk/compare/v0.14.0...v0.14.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* **client:** keep an item whose choice was saved with an earlier version (THU-1241) ([#67](https://github.com/hypersona-org/sdk/issues/67)) ([5a72417](https://github.com/hypersona-org/sdk/commit/5a724179b4d837138a0dfe7740218777133e53f7))
+* **cli:** send check and publish to the hosted service, and name the publish key first ([#61](https://github.com/hypersona-org/sdk/issues/61)) ([5a5d5cc](https://github.com/hypersona-org/sdk/commit/5a5d5cc6d4163a53a6543eda15947a5210a6b08d))
+* **sync:** carry a choice list in a file's details (THU-1210) ([#59](https://github.com/hypersona-org/sdk/issues/59)) ([c0dc0b8](https://github.com/hypersona-org/sdk/commit/c0dc0b8d677bcecf38b44fd1c822af52bc28e8a1))
+* **sync:** keep a row removed that another tab removed before an app moved (THU-1246) ([#66](https://github.com/hypersona-org/sdk/issues/66)) ([26cd3ac](https://github.com/hypersona-org/sdk/commit/26cd3acfe7f57255a7d00ee061d5a22eded2167a))
+* **sync:** let a row be changed while another tab renames it, and a disconnect stay complete ([#58](https://github.com/hypersona-org/sdk/issues/58)) ([5f6daaf](https://github.com/hypersona-org/sdk/commit/5f6daafcbdfbad063209b402d422476b576f0615))
+* **sync:** read a row again when its create may have been sent before (THU-1244) ([#65](https://github.com/hypersona-org/sdk/issues/65)) ([b6a05ce](https://github.com/hypersona-org/sdk/commit/b6a05ce4d7353f45d9aba3655e84c63bb53b07aa))
+* **sync:** remove the device copy when an app closes before it disconnects ([#57](https://github.com/hypersona-org/sdk/issues/57)) ([5099b2a](https://github.com/hypersona-org/sdk/commit/5099b2a75e4b00372313888bd91db27b6939b649))
+* **sync:** send changes of one millisecond in the order they were made (THU-1242) ([#63](https://github.com/hypersona-org/sdk/issues/63)) ([978a203](https://github.com/hypersona-org/sdk/commit/978a203839ad8575f2a21370cc52f99bf86e261c))
+* **sync:** send what was left unsent when an app moves to another version of a kind (THU-1239) ([#62](https://github.com/hypersona-org/sdk/issues/62)) ([a99813d](https://github.com/hypersona-org/sdk/commit/a99813d1e361118c6a6df171b627e73938792954))
+* **sync:** stop pages from pushing each other out of live updates for good (THU-1250) ([#69](https://github.com/hypersona-org/sdk/issues/69)) ([ea57244](https://github.com/hypersona-org/sdk/commit/ea572444b7326cbfb0b4467940b9098379c17965))
+* **sync:** try again when another page took the place made for live updates (THU-1232) ([#68](https://github.com/hypersona-org/sdk/issues/68)) ([1cb4c4f](https://github.com/hypersona-org/sdk/commit/1cb4c4f12a6f28e28fb560da4e561e746b5072c6))
+
+## [0.14.0](https://github.com/hypersona-org/sdk/compare/v0.13.1...v0.14.0) (2026-12-22)
+
+
+### ⚠ BREAKING CHANGES
+
+* **deps:** require @tanstack/db 1.0.0-rc.1.10 as the sync peer ([#47](https://github.com/hypersona-org/sdk/issues/47))
+
+### Features
+
+* **sync:** show rows as they arrive on a first load ([#50](https://github.com/hypersona-org/sdk/issues/50)) ([f388fe6](https://github.com/hypersona-org/sdk/commit/f388fe6d73f181f914ebec46772f5940b1e7ff2e))
+
+
+### Bug Fixes
+
+* **deps:** require @tanstack/db 1.0.0-rc.1.10 as the sync peer ([#47](https://github.com/hypersona-org/sdk/issues/47)) ([c5e0448](https://github.com/hypersona-org/sdk/commit/c5e0448917da5bd0380df52cf5e02d9b4bb2b95d))
+* **sync:** keep a change made offline in every tab ([#53](https://github.com/hypersona-org/sdk/issues/53)) ([03f8b14](https://github.com/hypersona-org/sdk/commit/03f8b14d63c010beeaaec070d7b05c97f48a97aa))
+* **sync:** show what others stored while a write waits, and end the count of waiting changes at 0 ([#56](https://github.com/hypersona-org/sdk/issues/56)) ([ee61610](https://github.com/hypersona-org/sdk/commit/ee61610187a2f9fedb1e7593cdd808090d3f155a))
+
+## [0.13.1](https://github.com/hypersona-org/sdk/compare/v0.13.0...v0.13.1) (2026-12-22)
+
+
+### Bug Fixes
+
+* **oauth:** read the shared store before start() writes to it ([#49](https://github.com/hypersona-org/sdk/issues/49)) ([629095c](https://github.com/hypersona-org/sdk/commit/629095c8b054c59a016dea55bd716aeb185d87e3))
+* **oauth:** stay signed out when disconnect meets a waiting answer ([#48](https://github.com/hypersona-org/sdk/issues/48)) ([442be81](https://github.com/hypersona-org/sdk/commit/442be81692bf561463dfc67058c9f09945cba79b))
+* **sync:** keep what a tab wrote when it takes over an older copy ([#52](https://github.com/hypersona-org/sdk/issues/52)) ([77eb8cc](https://github.com/hypersona-org/sdk/commit/77eb8cca1de0a26059ad30309a9900c74a3c856e))
+* **sync:** let a row that was just stored be changed while another write is sent ([#51](https://github.com/hypersona-org/sdk/issues/51)) ([9283be6](https://github.com/hypersona-org/sdk/commit/9283be639cedc3e0cc086201329e43eec0af8bae))
+* **sync:** look up references once per change, not once per row ([#43](https://github.com/hypersona-org/sdk/issues/43)) ([cce05e2](https://github.com/hypersona-org/sdk/commit/cce05e2cc28518a15dc739d4bd396f02fbb952ac))
+* **typegen:** bind a field the context types as xsd:date as a date (THU-1195) ([#41](https://github.com/hypersona-org/sdk/issues/41)) ([375df82](https://github.com/hypersona-org/sdk/commit/375df82ca9861d4499b45bb0fadf44c44cbc13ff))
+
+
+### Documentation
+
+* **readme:** the Connect sentence is detail.problem.text ([#44](https://github.com/hypersona-org/sdk/issues/44)) ([2da3152](https://github.com/hypersona-org/sdk/commit/2da315241231b1d7e368f78fcaed25c5bbd8621e))
+* **skill:** current Claude and ChatGPT steps, the circle, and a base path ([#39](https://github.com/hypersona-org/sdk/issues/39)) ([b19fcc6](https://github.com/hypersona-org/sdk/commit/b19fcc63eb08a0600b287bfeb27382361313e680))
+
 ## [0.13.0](https://github.com/hypersona-org/sdk/compare/v0.12.0...v0.13.0) (2026-12-20)
 
 

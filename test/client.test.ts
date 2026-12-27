@@ -1,5 +1,5 @@
 import { beforeEach, describe, expect, it } from 'vitest'
-import { createClient, ClientViolationError, inParallel, LwsError, ShapeMismatchError } from '../src/index.js'
+import { createClient, ClientViolationError, inParallel, LwsError } from '../src/index.js'
 import type { Collection } from '../src/client.js'
 import type { ShapeBinding } from '../src/shape.js'
 import type { Todo } from '../src/generated/todo.js'
@@ -159,17 +159,47 @@ describe('typed Todo collection (fixture server)', () => {
     })
   })
 
-  it('maps a status outside the enumeration to a named failure', async () => {
-    const created = await todos.create(open)
-    fake.update(created.resource, JSON.stringify({ ...JSON.parse(created.raw.text), actionStatus: 'ActiveActionStatus' }))
-    await expect(todos.read(created.resource)).rejects.toMatchObject({ code: 'outside-enumeration' })
-    await expect(todos.read(created.resource)).rejects.toBeInstanceOf(ShapeMismatchError)
-  })
+  describe('a choice the binding does not know', () => {
+    const NEWER = 'https://shapehub.org/noor/todo/1.9.0#Waiting'
+    const validated = () => createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch }).shape(todoShape, { container: 'Todos', validate: compileValidator(JSON.parse(readFileSync(new URL('../fixtures/todo-1.0.0/Todo.schema.json', import.meta.url), 'utf8')) as object) })
+    const stored = async (actionStatus: unknown) => {
+      const created = await todos.create(open)
+      fake.update(created.resource, JSON.stringify({ ...JSON.parse(created.raw.text), actionStatus }))
+      return created.resource
+    }
 
-  it('lists a stored todo outside the enumeration as an error instead of dropping it', async () => {
-    const created = await todos.create(open)
-    fake.update(created.resource, JSON.stringify({ ...JSON.parse(created.raw.text), actionStatus: 'ActiveActionStatus' }))
-    await expect(todos.list()).rejects.toMatchObject({ name: 'ShapeMismatchError', code: 'outside-enumeration' })
+    it('reads and lists as its address, next to the other items', async () => {
+      const resource = await stored(NEWER)
+      const other = await todos.create(open)
+      expect((await todos.read(resource)).data).toEqual({ ...open, actionStatus: NEWER })
+      expect((await todos.list()).map(entity => entity.data.actionStatus)).toEqual([NEWER, other.data.actionStatus])
+    })
+
+    it('is written back unchanged by an update, also with the schema check on', async () => {
+      const collection = await validated()
+      const read = await collection.read(await stored(NEWER))
+      const updated = await collection.update(read, { ...read.data, name: 'Water the cactus' })
+      const again = await collection.read(updated.resource)
+      expect(again.data).toEqual({ ...open, name: 'Water the cactus', actionStatus: NEWER })
+      const done = await collection.update(again, { ...again.data, actionStatus: 'CompletedActionStatus' })
+      expect((await collection.read(done.resource)).data.actionStatus).toBe('CompletedActionStatus')
+    })
+
+    it('is still refused by the schema check when the document did not hold it, and does not excuse another fault', async () => {
+      const collection = await validated()
+      const unknown = NEWER as Todo['actionStatus']
+      const created = await collection.create(open)
+      await expect(collection.create({ ...open, actionStatus: unknown })).rejects.toBeInstanceOf(ClientViolationError)
+      await expect(collection.update(created, { ...open, actionStatus: unknown })).rejects.toBeInstanceOf(ClientViolationError)
+      const read = await collection.read(await stored(NEWER))
+      await expect(collection.update(read, { ...read.data, dateCreated: 'yesterday' })).rejects.toThrow(/Schema: dateCreated ((?!actionStatus).)*$/)
+    })
+
+    it('fails by name when text stands where a choice belongs', async () => {
+      const resource = await stored({ '@value': 'waiting' })
+      await expect(todos.read(resource)).rejects.toMatchObject({ code: 'outside-enumeration' })
+      await expect(todos.list()).rejects.toMatchObject({ name: 'ShapeMismatchError', code: 'outside-enumeration' })
+    })
   })
 
   it('lists a stored todo missing a required value as an error', async () => {

@@ -136,7 +136,7 @@ export interface Token {
   tokenType: 'Bearer'
   /** Epoch milliseconds, absent when the server gave no `expires_in`. */
   expiresAt?: number
-  /** `sub` of the ID token, the address of the persona's identifier document. Present after an `openid` request. */
+  /** `sub` of the ID token: the identifier of the person, or of the persona from a server that names it there. Present after an `openid` request. */
   subject?: string
   /**
    * The persona's name, when the server gave one: the ID token's persona name claim, or its `name` from a server that
@@ -158,7 +158,8 @@ export interface Token {
 /** What a session that named no resource learns after sign-in. */
 export interface Connection {
   /**
-   * The ID token's `sub`: the identifier the connection signed in as. Today it names the persona. It is not the key
+   * The ID token's `sub`: the identifier of the person (`{issuer}/cid/o/{id}`), the same for each of their personas, or
+   * of the persona (`{issuer}/cid/{id}`) from a server that names it there. It is not the key
    * of the storage: compare `storage` to tell two connections apart.
    */
   subject: string
@@ -212,7 +213,7 @@ export function buildAuthorizationRequest(
     scope?: string
     /** Required when `scope` contains `openid`. Ignored otherwise. */
     nonce?: string
-    /** A persona the app wants, as the `sub` of an earlier ID token. The server uses it only for the signed-in person's own persona. */
+    /** A persona the app wants, as its storage or its own identifier (`{issuer}/cid/{id}`). A person's identifier names no persona, so the server ignores it. The server uses it only for the signed-in person's own persona. */
     loginHint?: string
     prompt?: Prompt[]
   },
@@ -267,7 +268,7 @@ export function buildAuthorizationRequest(
 
 function checkedLoginHint(value: string | undefined): string | undefined {
   if (value === undefined) return undefined
-  if (value === '' || value.length > MAX_LOGIN_HINT_LENGTH || /\s/u.test(value)) {
+  if (!hintable(value)) {
     throw new OAuthError('invalid_request', 'The login hint is malformed')
   }
   return value
@@ -473,10 +474,11 @@ async function postToken(endpoint: string, body: URLSearchParams, doFetch: typeo
 }
 
 /**
- * Finds a persona's storage from its identifier (the ID token's `sub`): fetches the identifier
+ * Finds a persona's storage from the persona's identifier (`{issuer}/cid/{id}`): fetches the identifier
  * document and takes the `serviceEndpoint` of its `lws#Storage` service. The identifier and the
  * storage must both be on the issuer's origin, so a token is never pointed at another party. Sends
- * no credentials. Any failure is a `discovery_failed` OAuthError.
+ * no credentials. A person's identifier (`{issuer}/cid/o/{id}`) names no storage: take `storage` from
+ * `OAuthSession.connection()` instead. Any failure is a `discovery_failed` OAuthError.
  */
 export async function findStorage(subject: string, options: { issuer: string, fetch?: typeof fetch, timeoutMs?: number }): Promise<Connection> {
   const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
@@ -584,7 +586,7 @@ export interface SessionOptions {
   store?: SessionStore
   /**
    * Which persona a new connection starts with, for a session that names no resource. `remember` (the default) keeps
-   * the persona of the last connection with the session record and names it as the `login_hint` of the next `start`:
+   * the persona of the last connection with the session record and names its storage as the `login_hint` of the next `start`:
    * after a token expires the person comes back to the same persona, with no question when it still allows the app.
    * `ask` keeps no persona and makes every `start` ask which one, for shared devices or apps where people switch often.
    */
@@ -600,7 +602,7 @@ export interface StartOptions {
   resourceMetadata?: string
   /** `ask` asks which persona this time (`prompt=select_account`): a switch persona button. The persona now in use is marked, not preselected. */
   persona?: 'ask'
-  /** A persona the app knows, as the `sub` of an earlier ID token. It replaces the remembered one for this start. */
+  /** A persona the app knows, as the `storage` of an earlier connection. It replaces the remembered one for this start. */
   loginHint?: string
   /** True shows the consent screen even when the app is already allowed (`prompt=consent`), so the person can change what it may do. */
   review?: boolean
@@ -634,7 +636,7 @@ interface Kept {
   pending?: { material: PkceMaterial, nonce?: string }
   current?: Token
   found?: Connection
-  /** The `sub` of the last connection's persona, under `persona: 'remember'`. */
+  /** The `sub` of the last connection, under `persona: 'remember'`. */
   persona?: string
   /** The storage of the last connection, kept with `persona`: the same `sub` can connect another storage. */
   storage?: string
@@ -655,6 +657,10 @@ export class OAuthSession extends EventTarget implements TokenSource {
   private remembered?: string
   private rememberedStorage?: string
   private refreshing?: Promise<string | undefined>
+  /** How often `disconnect()` ran, so `complete()` can tell that the person signed out while it waited. */
+  private signOuts = 0
+  /** Whether the store took the last write. One that refuses says nothing about what other tabs did. */
+  private stored = true
 
   constructor(options: SessionOptions) {
     super()
@@ -678,16 +684,42 @@ export class OAuthSession extends EventTarget implements TokenSource {
   }
 
   private keep(): void {
+    this.write({ issuer: this.issuer, pending: this.pending, current: this.current, found: this.current === undefined ? undefined : this.found, persona: this.remembered, storage: this.remembered === undefined ? undefined : this.rememberedStorage })
+  }
+
+  /**
+   * Writes a change of the pending request only. The connection stays as the store has it: another tab may have renewed
+   * or ended it, and this tab's older tokens must not come back over that.
+   */
+  private keepRequest(): void {
+    const shared = this.shared()
+    if (shared === undefined) this.keep()
+    else this.write({ ...shared, issuer: this.issuer, pending: this.pending })
+  }
+
+  /** What the store holds, which may be newer than this tab's memory. Undefined without a store that works. */
+  private shared(): Kept | undefined {
+    const { store } = this.options
+    if (store === undefined || !this.stored) return undefined
+    try {
+      return keptRecord(JSON.parse(store.getItem(this.key()) ?? 'null'))
+    } catch {
+      return undefined
+    }
+  }
+
+  private write(kept: Kept): void {
     const { store } = this.options
     if (store === undefined) return
-    const kept: Kept = { issuer: this.issuer, pending: this.pending, current: this.current, found: this.current === undefined ? undefined : this.found, persona: this.remembered, storage: this.remembered === undefined ? undefined : this.rememberedStorage }
     try {
       if (kept.pending === undefined && kept.current === undefined && kept.persona === undefined) {
         store.removeItem(this.key())
       } else {
         store.setItem(this.key(), JSON.stringify(kept))
       }
+      this.stored = true
     } catch {
+      this.stored = false
       // A store that refuses (private mode, quota) leaves the session in memory only.
     }
   }
@@ -718,13 +750,18 @@ export class OAuthSession extends EventTarget implements TokenSource {
 
   /**
    * Builds the authorization request to send the person to. A string argument is the `resource_metadata` URL, as
-   * before. Without a resource the request names the remembered persona as `login_hint`, unless `options.loginHint`
-   * names another or the session asks every time.
+   * before. Without a resource the request names the storage of the remembered persona as `login_hint`, or
+   * its identifier when no storage is known, unless `options.loginHint` names another or the session asks every time.
    */
   async start(options: StartOptions | string = {}): Promise<AuthorizationRequest> {
     const asked = typeof options === 'string' ? { resourceMetadata: options } : options
     const { resourceMetadata } = asked
-    const loginHint = asked.loginHint ?? this.remembered
+    // Another tab may have signed out, or connected another persona, since this one last read the store.
+    const shared = this.shared()
+    const remembered = shared === undefined || !this.remembers() ? this.remembered : shared.persona
+    const storage = shared === undefined || !this.remembers() ? this.rememberedStorage : shared.storage
+    // The storage says which persona it is, also where the identifier is the person's and the same for all of them.
+    const loginHint = asked.loginHint ?? (hintable(storage) ? storage : remembered)
     const prompt: Prompt[] = []
     if (asked.persona === 'ask' || (this.options.resource === undefined && this.options.persona === 'ask')) prompt.push('select_account')
     if (asked.review === true) prompt.push('consent')
@@ -758,7 +795,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
       ? request.href
       : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs)
     this.pending = { material, nonce }
-    this.keep()
+    this.keepRequest()
     return { ...request, href }
   }
 
@@ -775,9 +812,10 @@ export class OAuthSession extends EventTarget implements TokenSource {
       issuerRequired: issuer.issParameterSupported,
       onVerified: () => {
         this.pending = undefined
-        this.keep()
+        this.keepRequest()
       },
     })
+    const { signOuts } = this
     const token = await exchangeCode({
       tokenEndpoint: issuer.tokenEndpoint,
       clientId: options.clientId,
@@ -791,12 +829,14 @@ export class OAuthSession extends EventTarget implements TokenSource {
       now: options.now,
       timeoutMs: options.timeoutMs,
     })
+    this.stillConnecting(signOuts, issuer, token)
     if (options.resource === undefined) {
       // The token is held only once the storage it is for is known.
       // The token response names the storage; a server that does not say is asked through the identifier document.
       const found = token.storage !== undefined && text(token.subject)
         ? { subject: token.subject, storage: token.storage }
-        : await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })
+        : await this.storageOf(token, issuer)
+      this.stillConnecting(signOuts, issuer, token)
       this.found = token.name === undefined ? found : { ...found, name: token.name }
     }
     this.current = token
@@ -812,6 +852,23 @@ export class OAuthSession extends EventTarget implements TokenSource {
       const detail: PersonaChangedDetail = { previous, ...(previousStorage === undefined ? {} : { previousStorage }), connection: this.found }
       this.dispatchEvent(new CustomEvent<PersonaChangedDetail>(PERSONA_CHANGED_EVENT, { detail }))
     }
+  }
+
+  /** The storage the identifier document names. Without it the token is of no use, so it is revoked. */
+  private async storageOf(token: Token, issuer: IssuerMetadata): Promise<Connection> {
+    try {
+      return await findStorage(token.subject ?? '', { issuer: issuer.issuer, fetch: this.options.fetch, timeoutMs: this.options.timeoutMs })
+    } catch (error) {
+      this.revoke(issuer, token)
+      throw error
+    }
+  }
+
+  /** Refuses the tokens of a connection the person signed out of while `complete()` waited, and has them revoked. */
+  private stillConnecting(signOuts: number, issuer: IssuerMetadata, token: Token): void {
+    if (signOuts === this.signOuts) return
+    this.revoke(issuer, token)
+    throw new OAuthError('no_pending_authorization', 'The session was disconnected before the connection was complete')
   }
 
   /** The persona and storage the person connected, for a session that named no resource. */
@@ -879,12 +936,22 @@ export class OAuthSession extends EventTarget implements TokenSource {
         timeoutMs: this.options.timeoutMs,
       })
     } catch (error) {
+      // A connection made or ended while this one waited is not this answer's to drop.
+      if (this.outcome(current) !== 'unchanged') return this.token()
       // Only the token endpoint's refusal ends the connection. No network, a timeout or a server error keep the
       // refresh token for the next try, so an app opened offline is still connected once it is back online.
       if (!(error instanceof OAuthError) || error.status === undefined || error.status >= 500 || error.status === 429) return this.token()
       // The server refused the refresh token, so there is nothing left to revoke.
       this.forget(true)
       return undefined
+    }
+    const outcome = this.outcome(current)
+    if (outcome !== 'unchanged') {
+      // A late answer must not bring a connection back that the person ended, and its tokens stop working at the
+      // server too. Not when another tab wrote newer tokens: without Web Locks both tabs may have renewed the same
+      // connection, and revoking one answer would end the other.
+      if (outcome === 'ended') this.revoke(issuer, next)
+      return this.token()
     }
     this.current = { ...next, ...(current.subject === undefined ? {} : { subject: current.subject }), ...(current.name === undefined ? {} : { name: current.name }) }
     this.keep()
@@ -939,24 +1006,54 @@ export class OAuthSession extends EventTarget implements TokenSource {
   }
 
   /**
+   * What became of the connection a refresh started from. `ended`: `disconnect()` or `complete()` ran here, or another
+   * tab signed out. `followed`: another tab wrote other tokens to the store both share, and this session took them.
+   */
+  private outcome(before: Token): 'unchanged' | 'ended' | 'followed' {
+    if (this.current !== before) return 'ended'
+    const { store } = this.options
+    if (store === undefined) return 'unchanged'
+    let kept: Kept
+    try {
+      kept = keptRecord(JSON.parse(store.getItem(this.key()) ?? 'null'))
+    } catch {
+      return 'unchanged'
+    }
+    if (kept.current?.refreshToken === before.refreshToken) {
+      // The next write must not drop a request that another tab started meanwhile.
+      if (this.stored) this.pending = kept.pending
+      return 'unchanged'
+    }
+    this.restore()
+    return kept.current === undefined ? 'ended' : 'followed'
+  }
+
+  /**
    * Signs the app out: drops the token, a pending request and the remembered persona, at once, and asks the server to
    * revoke the tokens (RFC 7009) so a copy of them stops working too. With `keepPersona`, the remembered persona stays,
    * for an app that lost its access and connects again to the same persona.
    *
    * The revocation is sent in the background, best effort, with `keepalive` so it survives the page closing; its outcome
    * changes nothing here. Without network the server's copy lapses on its own, when the refresh token does.
+   *
+   * It also holds against an answer still on its way: tokens of a refresh that arrive later are revoked, not kept, and
+   * a `complete()` that is still waiting rejects with `no_pending_authorization`.
    */
   disconnect(options: { keepPersona?: boolean } = {}): void {
-    const current = this.current
-    const endpoint = this.issuer?.revocationEndpoint
+    const { current, issuer } = this
+    this.signOuts += 1
     this.forget(options.keepPersona === true)
-    if (current === undefined || endpoint === undefined) return
+    if (current !== undefined && issuer !== undefined) this.revoke(issuer, current)
+  }
+
+  private revoke(issuer: IssuerMetadata, { accessToken, refreshToken }: Token): void {
+    const endpoint = issuer.revocationEndpoint
+    if (endpoint === undefined) return
     // A refresh token revokes its whole family on the server, the access token with it.
-    const { refreshToken } = current
     void revokeToken({
       endpoint,
       clientId: this.options.clientId,
-      token: refreshToken ?? current.accessToken,
+      token: refreshToken ?? accessToken,
       hint: refreshToken === undefined ? 'access_token' : 'refresh_token',
       fetch: this.options.fetch,
       timeoutMs: this.options.timeoutMs,
@@ -1282,11 +1379,16 @@ function keptRecord(raw: unknown): Kept {
       kept.found = { subject: found.subject, storage: found.storage, ...(text(found.name) ? { name: found.name } : {}) }
     }
   }
-  if (text(record.persona) && record.persona.length <= MAX_LOGIN_HINT_LENGTH && !/\s/u.test(record.persona)) {
+  if (hintable(record.persona)) {
     kept.persona = record.persona
-    if (text(record.storage) && record.storage.length <= MAX_LOGIN_HINT_LENGTH) kept.storage = record.storage
+    if (hintable(record.storage)) kept.storage = record.storage
   }
   return kept
+}
+
+/** Whether the server takes the value as a `login_hint`. */
+function hintable(value: unknown): value is string {
+  return text(value) && value.length <= MAX_LOGIN_HINT_LENGTH && !/\s/u.test(value)
 }
 
 function text(value: unknown): value is string {

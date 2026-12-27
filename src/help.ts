@@ -12,8 +12,9 @@ interface Command {
 const SERVICE = `It reads the service from --base, HYPERSONA_BASE_URL or "service" in the
 manifest, default https://app.hypersona.org.`
 
-const CREDENTIAL = `It reads the service address from --base or HYPERSONA_BASE_URL, and the
-publish credential from HYPERSONA_PUBLISH_TOKEN.`
+const CREDENTIAL = `It reads the service address from --base or HYPERSONA_BASE_URL, default
+https://app.hypersona.org, and the publish key from HYPERSONA_PUBLISH_TOKEN. You
+make a key at /admin/developer/publish-keys on that address.`
 
 export const COMMANDS: readonly Command[] = [
   {
@@ -66,7 +67,8 @@ ${SERVICE}`,
 and JSON-LD context ShapeHub serves, sending no credential, at the versions
 hypersona.lock.json pins (it pins a range that is not pinned yet). With --check
 it writes nothing and exits 1 when a binding is not what ShapeHub serves or a
-range is not pinned. ${SERVICE}`,
+range is not pinned. A package of your own has bindings once it is saved with
+publish --draft. ${SERVICE}`,
     docs: 'apps/read-and-write/',
   },
   {
