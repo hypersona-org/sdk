@@ -219,4 +219,78 @@ describe('the home folder of a shape (THU-759)', () => {
     expect(fake.homes.get(SHAPE)).toBeDefined()
     expect(fake.homes.get(SHAPE)).not.toBe(before)
   })
+
+  describe('kinds opened together (THU-1209)', () => {
+    const DOCUMENT_KIND: FileKind<{ title?: string }> = { iri: DOCUMENT, name: 'Document', mediaType: 'text/markdown', details: { title: { iri: 'http://purl.org/dc/terms/title', kind: 'string', required: false } } }
+    const asked = (fake: FakeHypersona) => {
+      const times = new Map<string, number>()
+      for (const { method, url } of fake.requests) times.set(`${method} ${url}`, (times.get(`${method} ${url}`) ?? 0) + 1)
+      return times
+    }
+
+    it('ask for the catalog, the storage and its folders once', async () => {
+      const fake = new FakeHypersona({ homes: true })
+      const home = fake.folder('Server home')
+      fake.homes.set(SHAPE, home)
+      const documents = fake.folder('Documents')
+      fake.homes.set(DOCUMENT, documents)
+      const before = fake.folder('Todos')
+      const client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+
+      const [one, two, files] = await Promise.all([client.shape(todoShape), client.shape(todoShape, { container: 'Errands' }), fileCollection(client, DOCUMENT_KIND)])
+
+      expect(one.container).toBe(home)
+      expect(one.also).toEqual([before])
+      expect(two.container).toBe(home)
+      expect(files.container).toBe(documents)
+      const times = asked(fake)
+      expect(times.get(`GET ${BASE}/shapes`)).toBe(1)
+      expect(times.get(`GET ${BASE}/p/${PERSONA}/storage`)).toBe(1)
+      expect(times.get(`GET ${fake.root}`)).toBe(1)
+      expect([home, documents, before].map(folder => times.get(`HEAD ${folder}`))).toEqual([1, 1, 1])
+    })
+
+    it('ask again once the answer is in', async () => {
+      const fake = new FakeHypersona({ homes: true })
+      fake.homes.set(SHAPE, fake.folder('Server home'))
+      const client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+      await client.shape(todoShape)
+      const added = fake.folder('Todos')
+
+      expect((await client.shape(todoShape)).also).toEqual([added])
+    })
+
+    it('ask again after a failure', async () => {
+      const fake = new FakeHypersona({ homes: true })
+      fake.homes.set(SHAPE, fake.folder('Server home'))
+      const client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
+      fake.offline = true
+      expect((await Promise.allSettled([client.shape(todoShape), client.shape(todoShape)])).map(each => each.status)).toEqual(['rejected', 'rejected'])
+      fake.offline = false
+
+      await expect(client.shape(todoShape)).resolves.toBeDefined()
+    })
+
+    it('see a folder this client made while an earlier look was under way', async () => {
+      const fake = new FakeHypersona({ homes: true })
+      fake.homes.set(SHAPE, fake.folder('Server home'))
+      let release = () => {}
+      const held = new Promise<void>(resolve => { release = resolve })
+      let hold = true
+      const slow: typeof fetch = async (input, init) => {
+        const answer = await fake.fetch(input, init)
+        if (hold && new Request(input, init).url === fake.root && new Request(input, init).method === 'GET') await held
+        return answer
+      }
+      const client = createClient({ base: BASE, persona: PERSONA, fetch: slow })
+      const first = client.shape(todoShape)
+      await expect.poll(() => asked(fake).get(`GET ${fake.root}`)).toBe(1)
+      const { container } = await client.createContainer(fake.root, 'Todos')
+      hold = false
+
+      expect((await client.shape(todoShape)).also).toEqual([container])
+      release()
+      expect((await first).also).toEqual([])
+    })
+  })
 })

@@ -337,7 +337,10 @@ export function createClient(options: ClientOptions): Client {
         return wire(remembered)
       }
       // The catalog and the storage description do not depend on each other: ask for both at once.
-      const [listing, storage] = await Promise.all([json(`${base}/shapes`) as Promise<Listing>, lws.storage(base, persona)])
+      const [listing, storage] = await Promise.all([
+        shared(lws, 'shapes', () => json(`${base}/shapes`) as Promise<Listing>),
+        storageOf(lws, base, persona),
+      ])
       const listed = listing.packages
         .filter(pkg => pkg.slug === binding.package.slug && pkg.version === binding.package.version)
         .flatMap(pkg => pkg.shapes)
@@ -992,6 +995,31 @@ function valueAt(body: Record<string, unknown>, path: string): unknown {
   return path.split('/').reduce<unknown>((at, key) => (at as Record<string, unknown> | undefined)?.[key], body)
 }
 
+/** What each client is asking the server now, for the kinds that are opened meanwhile. */
+const lookups = new WeakMap<Lws, Map<string, Promise<unknown>>>()
+
+/**
+ * One answer for every kind that asks the same while the question is out. An app opens all its kinds at once, and each
+ * needs the catalog, the storage description and the folders of the storage: asked per kind, that is several hundred
+ * requests before the first row (THU-1209). Nothing is kept once the answer is in, so a later look asks again.
+ */
+function shared<T>(lws: Lws, question: string, ask: () => Promise<T>): Promise<T> {
+  const asking = lookups.get(lws) ?? new Map<string, Promise<unknown>>()
+  lookups.set(lws, asking)
+  const under = asking.get(question)
+  if (under !== undefined) return under as Promise<T>
+  const answer = ask().finally(() => {
+    if (asking.get(question) === answer) asking.delete(question)
+  })
+  asking.set(question, answer)
+  return answer
+}
+
+/** The storage description, asked once for all kinds opened together. */
+export function storageOf(lws: Lws, base: string, persona: string): Promise<StorageDescription> {
+  return shared(lws, 'storage', () => lws.storage(base, persona))
+}
+
 /** The folder an app keeps a shape in, and what it still owes the server before it writes there. */
 export interface HomeFolder {
   container: string
@@ -1021,7 +1049,7 @@ export async function homeContainer(lws: Lws, storage: StorageDescription, shape
   // The folder the server marks as the home (THU-761): the home even where the homes endpoint does not answer.
   const marked = (containers: TitledContainer[]): string | undefined =>
     containers.find(container => container.homeOf?.some(held => sameVersion(held, shape)))?.container
-  const listing = contents(lws, storage.root, loadContext).then(found => found.containers)
+  const listing = shared(lws, `folders ${storage.root}`, () => contents(lws, storage.root, loadContext)).then(found => found.containers)
   if (storage.homes === undefined) {
     const containers = await listing
     return { container: marked(containers) ?? before(containers)[0] ?? await createTitled(lws, storage.root, titles[0]!) }
@@ -1112,6 +1140,8 @@ async function createTitled(lws: Lws, parent: string, title: string, options: Cr
   const metadata = await lws.describedBy(container)
   const current = await lws.read(metadata)
   await lws.replace(metadata, `<${container}> <${DCTERMS_TITLE}> ${JSON.stringify(title)} .\n`, 'text/turtle', current.etag)
+  // A listing still under way may have missed this folder: whoever looks from here on asks again.
+  lookups.delete(lws)
   return container
 }
 
