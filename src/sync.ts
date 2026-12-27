@@ -2051,7 +2051,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    */
   const asRead = (value: unknown): unknown => {
     if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) return undefined
-    return binding.checkEach && Array.isArray(value) ? [...new Set(value.map(String))].sort() : value
+    return binding.checkEach && Array.isArray(value) ? [...new Set(value.map(String))].sort((one, other) => one.localeCompare(other, 'en')) : value
   }
 
   /** Removes the row while it is as the person saw it. One that someone changed since stays, and the person decides. */
