@@ -15,7 +15,10 @@ export function webLocks() {
           waiting.set(name, queue)
           queue.push(granted)
           options.signal?.addEventListener('abort', () => {
-            queue.splice(queue.indexOf(granted), 1)
+            const place = queue.indexOf(granted)
+            // Once the lock is granted, the signal does nothing.
+            if (place === -1) return
+            queue.splice(place, 1)
             refused(new DOMException('withdrawn', 'AbortError'))
           })
         })

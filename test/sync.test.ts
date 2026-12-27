@@ -7,7 +7,6 @@ import { openSync } from '../src/sync.js'
 import type { DeviceStore, Synced, SyncOptions } from '../src/sync.js'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
-import { slashForm } from '../src/shape-iri.js'
 import { BASE, FakeHypersona, NOTIFICATIONS, PERSONA, SHAPE } from './fake-hypersona.js'
 import { webLocks } from './web-locks.js'
 
@@ -2297,12 +2296,12 @@ describe('live updates over the event stream (fixture server)', () => {
   })
 
   // A browser opens six connections to a host, and a stream keeps one: a stream per sync left a page's other requests
-  // waiting (the scenarios of Docs and Tasks open side by side). One sync of the page holds the stream, as before.
-  it('holds one stream for all the syncs of a page, and hands it over when its holder closes', async () => {
+  // waiting (the scenarios of Docs and Tasks open side by side). One page holds the stream, as before.
+  it('holds one stream for all the pages of a browser, and hands it over when its holder closes', async () => {
     const { waiting } = webLocks()
     try {
       const tasks = sync({ leaderElection: undefined, broadcast: true })
-      const lists = sync({ leaderElection: undefined, broadcast: true, container: 'Lists' })
+      const lists = sync({ leaderElection: undefined, broadcast: true, container: 'Lists', store: new MemoryStore() })
       await Promise.all([tasks.ready, lists.ready])
       await until(() => tasks.live || lists.live, 'a stream to open')
       await new Promise(resolve => setTimeout(resolve, 150))
@@ -2355,7 +2354,7 @@ describe('live updates over the event stream (fixture server)', () => {
     const { waiting } = webLocks()
     try {
       const tasks = sync({ leaderElection: undefined, broadcast: true })
-      const lists = sync({ leaderElection: undefined, broadcast: true, container: 'Lists' })
+      const lists = sync({ leaderElection: undefined, broadcast: true, container: 'Lists', store: new MemoryStore() })
       await Promise.all([tasks.ready, lists.ready])
       await until(() => tasks.live || lists.live, 'a stream to open')
       const [holder, other] = tasks.live ? [tasks, lists] : [lists, tasks]
@@ -2582,7 +2581,7 @@ describe('live updates over the event stream (fixture server)', () => {
     const [key, value] = [...kept.entries()][0]!
     const { root: _root, notifications: _notifications, ...older } = JSON.parse(value) as Record<string, unknown>
     kept.set(key, JSON.stringify(older))
-    await device.delete(`hypersona ${JSON.stringify([BASE, PERSONA, slashForm(todoShape.iri), 'Todos'])} live`)
+    await device.delete(`hypersona ${JSON.stringify([BASE, PERSONA])} live`)
     const before = fake.requests.filter(request => request.url.endsWith('/storage')).length
 
     const second = sync({ remember })
@@ -2627,7 +2626,7 @@ describe('live updates over the event stream (fixture server)', () => {
     await synced.disconnect()
     expect(fake.subscriptions.size).toBe(0)
     expect(fake.open).toBe(0)
-    expect(await device.get(`hypersona ${JSON.stringify([BASE, PERSONA, slashForm(todoShape.iri), 'Todos'])} live`)).toBeNull()
+    expect(await device.get(`hypersona ${JSON.stringify([BASE, PERSONA])} live`)).toBeNull()
   })
 
   it('stops the stream on close', async () => {

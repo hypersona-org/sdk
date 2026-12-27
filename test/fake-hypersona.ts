@@ -142,8 +142,8 @@ export class FakeHypersona {
   }
 
   /** Sends one activity to every open stream, as LWS notifications are, here split over two chunks. */
-  emit(type: 'Create' | 'Update' | 'Delete', object: string): void {
-    const data = JSON.stringify({ type: 'Notification', activity: { id: `urn:uuid:activity-${++this.activities}`, type: [type], object: { id: object, type: ['DataResource'] }, published: new Date().toISOString() } })
+  emit(type: 'Create' | 'Update' | 'Delete', object: string, container?: string): void {
+    const data = JSON.stringify({ type: 'Notification', activity: { id: `urn:uuid:activity-${++this.activities}`, type: [type], object: { id: object, type: ['DataResource'] }, ...(container === undefined ? {} : { [type === 'Delete' ? 'origin' : 'target']: { id: container } }), published: new Date().toISOString() } })
     const frame = `: keep-alive\r\nid: ${this.activities}\r\ndata: ${data}\r\n\r\n`
     const encoder = new TextEncoder()
     for (const controller of this.streams.keys()) {
