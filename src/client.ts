@@ -284,13 +284,13 @@ export function createClient(options: ClientOptions): Client {
     return allowed.has(originOf(at)) ? json(at, 'manual') : Promise.reject(new ContextNotAllowedError(url))
   })
 
+  const foldersIn = async (parent: string) => (await contents(lws, parent, loadContext)).containers
+
   return {
     base,
     persona,
     lws,
-    async containers(parent) {
-      return (await contents(lws, parent, loadContext)).containers
-    },
+    containers: foldersIn,
     contents(parent) {
       return contents(lws, parent, loadContext)
     },
@@ -357,7 +357,7 @@ export function createClient(options: ClientOptions): Client {
       if (context === undefined) {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
-      const folder: HomeFolder = shapeOptions.anywhere ? { container: storage.root } : await homeContainer(lws, storage, binding.iri, folderTitles(binding.name, shapeOptions.container), loadContext)
+      const folder: HomeFolder = shapeOptions.anywhere ? { container: storage.root } : await homeContainer(lws, storage, binding.iri, folderTitles(binding.name, shapeOptions.container), foldersIn)
       const found: Found = {
         context,
         container: folder.container,
@@ -1039,8 +1039,11 @@ export interface HomeFolder {
  * collection that is still read. With no home yet, the app reads that folder and the first create claims the home.
  * A grant without CREATE on the shape, or a server that keeps no homes, falls back to the folder titled `titles[0]`
  * (or an earlier title), made when absent.
+ *
+ * `foldersIn` is the client's own `containers`: kinds that open together share the listing, so it cannot read titles
+ * with less than any of them needs.
  */
-export async function homeContainer(lws: Lws, storage: StorageDescription, shape: string, titles: string[], loadContext: ContextLoader): Promise<HomeFolder> {
+export async function homeContainer(lws: Lws, storage: StorageDescription, shape: string, titles: string[], foldersIn: Client['containers']): Promise<HomeFolder> {
   // The folders from before: those titled as the app named them, and every collection the server says holds the kind.
   const before = (containers: TitledContainer[]): string[] => [...new Set([
     ...titles.flatMap(title => containers.filter(container => container.title === title).map(container => container.container)),
@@ -1049,7 +1052,7 @@ export async function homeContainer(lws: Lws, storage: StorageDescription, shape
   // The folder the server marks as the home (THU-761): the home even where the homes endpoint does not answer.
   const marked = (containers: TitledContainer[]): string | undefined =>
     containers.find(container => container.homeOf?.some(held => sameVersion(held, shape)))?.container
-  const listing = shared(lws, `folders ${storage.root}`, () => contents(lws, storage.root, loadContext)).then(found => found.containers)
+  const listing = shared(lws, `folders ${storage.root}`, () => foldersIn(storage.root))
   if (storage.homes === undefined) {
     const containers = await listing
     return { container: marked(containers) ?? before(containers)[0] ?? await createTitled(lws, storage.root, titles[0]!) }
