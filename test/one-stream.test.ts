@@ -242,6 +242,60 @@ describe('one event stream for every kind of an app (THU-1325)', () => {
       expect(reads(documents)).toBe(before)
     })
 
+    it('reads what happened without a stream in the other tab too, once it opens again', async () => {
+      const [first, second] = tabs()
+      const pages = openFileSync(first.client, file(DOCUMENT, 'Document'), first.options)
+      open.push(pages)
+      await until(() => pages.live)
+      const tasks = openSync(second.client, todoShape, second.options)
+      open.push(tasks)
+      await tasks.ready
+      await wait(300)
+
+      fake.endStreams()
+      await until(() => !pages.live)
+      addTodo('Buy milk')
+      await until(() => [...tasks.rows.values()].some(row => row.data.name === 'Buy milk'))
+      expect(tasks.live).toBe(false)
+    })
+
+    it('does not read a kind of the other tab when another kind there claims the event', async () => {
+      const [first, second] = tabs()
+      const other = openFileSync(first.client, file(NOTE, 'Note'), first.options)
+      open.push(other)
+      await until(() => other.live)
+      const tasks = openSync(second.client, todoShape, second.options)
+      const pages = openFileSync(second.client, file(DOCUMENT, 'Document'), second.options)
+      open.push(tasks, pages)
+      await Promise.all([tasks.ready, pages.ready])
+      await wait(300)
+      const before = reads(documents)
+
+      fake.emit('Create', addTodo('Buy milk'), todos)
+      await until(() => tasks.rows.size === 1)
+      await wait(300)
+      expect(reads(documents)).toBe(before)
+    })
+
+    it('stops listening to the other tabs when its last kind closes', async () => {
+      const closed: string[] = []
+      const really = Object.getOwnPropertyDescriptor(BroadcastChannel.prototype, 'close')!.value as () => void
+      const close = vi.spyOn(BroadcastChannel.prototype, 'close').mockImplementation(function (this: BroadcastChannel) {
+        closed.push(this.name)
+        really.call(this)
+      })
+      const [first] = tabs()
+      const tasks = openSync(first.client, todoShape, first.options)
+      const pages = openFileSync(first.client, file(DOCUMENT, 'Document'), first.options)
+      await until(() => tasks.live && pages.live)
+      const events = () => closed.filter(name => name === `${KEPT} events`).length
+      tasks.close()
+      expect(events()).toBe(0)
+      pages.close()
+      expect(events()).toBe(1)
+      close.mockRestore()
+    })
+
     it('leaves a hidden tab to read when it shows again', async () => {
       const [first, second] = tabs()
       const pages = openFileSync(first.client, file(DOCUMENT, 'Document'), first.options)

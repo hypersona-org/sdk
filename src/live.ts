@@ -56,7 +56,8 @@ export interface StreamPlace {
 
 /** What the page with the stream tells the other pages of the browser. */
 interface Told {
-  event: StorageNotification
+  /** Left out when the stream opened: what happened while there was none is not sent again. */
+  event?: StorageNotification
   /** The kinds that claim it there. */
   kinds: string[]
   /** The syncs open there: they share what they read, so the same ones elsewhere need not read it too. */
@@ -198,9 +199,7 @@ export class LiveStream {
   private connect(): void {
     if (this.place.locks === undefined || typeof BroadcastChannel === 'undefined') return
     this.channel = new BroadcastChannel(`${this.key} events`)
-    this.channel.onmessage = ({ data }: MessageEvent<Told>) => {
-      if (!this.open) this.told(data)
-    }
+    this.channel.onmessage = ({ data }: MessageEvent<Told>) => this.told(data)
   }
 
   private hold(): void {
@@ -340,6 +339,7 @@ export class LiveStream {
           this.open = true
           this.taken = 0
           this.wasLive = true
+          this.tell()
           this.listeners.forEach(listener => listener.opened())
         },
       })
@@ -374,28 +374,34 @@ export class LiveStream {
 
   /** Tells the kinds an event is for, and the others that something happened. One that nobody claims is for all. */
   private heard(event: StorageNotification): void {
-    const listeners = [...this.listeners]
     const kinds = this.claiming(event)
-    const ids = listeners.filter(({ shares }) => shares).map(({ id }) => id)
-    this.channel?.postMessage({ event, kinds: [...kinds], ids } satisfies Told)
-    listeners.forEach((listener) => {
+    this.tell(event, kinds)
+    this.listeners.forEach((listener) => {
       if (kinds.size === 0 || kinds.has(listener.kind)) listener.heard(event)
       else listener.passed()
     })
   }
+  private tell(event?: StorageNotification, kinds = new Set<string>()): void {
+    const ids = [...this.listeners].filter(({ shares }) => shares).map(({ id }) => id)
+    this.channel?.postMessage({ event, kinds: [...kinds], ids } satisfies Told)
+  }
+
   private claiming(event: StorageNotification): Set<string> {
     return new Set([...this.listeners].filter(listener => listener.claims(event)).map(({ kind }) => kind))
   }
 
   /**
-   * An event the page with the stream heard. A kind it is not for does nothing: without a stream of its own this page
+   * What the page with the stream heard, or that its stream opened. A kind it is not for does nothing: without a stream of its own this page
    * still checks every `refreshEvery`, which also covers what no page told. A hidden page reads when it shows again.
    */
   private told({ event, kinds, ids }: Told): void {
     if (typeof document !== 'undefined' && document.visibilityState !== 'visible') return
+    const others = [...this.listeners].filter(({ id, shares }) => shares && !ids.includes(id))
+    if (event === undefined) {
+      others.forEach(listener => listener.opened())
+      return
+    }
     const claimed = new Set([...this.claiming(event), ...kinds])
-    this.listeners.forEach((listener) => {
-      if (listener.shares && !ids.includes(listener.id) && (claimed.size === 0 || claimed.has(listener.kind))) listener.heard(event)
-    })
+    others.filter(({ kind }) => claimed.size === 0 || claimed.has(kind)).forEach(listener => listener.heard(event))
   }
 }
