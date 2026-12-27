@@ -1,3 +1,4 @@
+import { inspect } from 'node:util'
 import { describe, expect, it, vi } from 'vitest'
 import { OAuthError, SERVICE_TOKEN_TYPE, ServiceSession, bearerFetch } from '../src/index.js'
 
@@ -102,6 +103,38 @@ describe('ServiceSession', () => {
     expect((error as OAuthError).code).toBe('invalid_grant')
     expect((error as OAuthError).message).not.toContain(issuer.at(0).form.get('subject_token') ?? 'none')
     expect(session.token()).toBeUndefined()
+  })
+
+  it('never shows the private key or the token when a session is logged or serialized', async () => {
+    const keys = await keyPair()
+    const issuer = fakeIssuer(keys.publicKey)
+    const jwk = await crypto.subtle.exportKey('jwk', keys.privateKey)
+    const session = new ServiceSession({ issuer: ISSUER, clientId: CLIENT_ID, storage: STORAGE, key: jwk, keyId: 'key-1', fetch: issuer.doFetch })
+    expect(await session.fresh()).toBe('at-1')
+    for (const shown of [JSON.stringify(session), JSON.stringify({ ...session }), inspect(session, { depth: null, showHidden: true })]) {
+      expect(shown).not.toContain(jwk.d)
+      expect(shown).not.toContain('at-1')
+    }
+  })
+
+  it('gives a token that still works when renewing it fails for a passing reason, and no longer than that', async () => {
+    const keys = await keyPair()
+    let answer: (() => Response) | undefined
+    const working = () => Response.json({ access_token: 'at-held', token_type: 'Bearer', expires_in: 300 })
+    const issuer = fakeIssuer(keys.publicKey, () => (answer ?? working)())
+    let now = 1_000_000
+    const session = new ServiceSession({ issuer: ISSUER, clientId: CLIENT_ID, storage: STORAGE, key: keys.privateKey, keyId: 'key-1', fetch: issuer.doFetch, now: () => now })
+    expect(await session.fresh()).toBe('at-held')
+    now += 280_000
+    for (const passing of [() => new Response('', { status: 429 }), () => new Response('', { status: 503 }), () => { throw new TypeError('no network') }]) {
+      answer = passing
+      expect(await session.fresh()).toBe('at-held')
+    }
+    answer = () => Response.json({ error: 'invalid_grant' }, { status: 400 })
+    await expect(session.fresh()).rejects.toMatchObject({ code: 'invalid_grant' })
+    now += 30_000
+    answer = () => new Response('', { status: 429 })
+    await expect(session.fresh()).rejects.toMatchObject({ code: 'server_error', status: 429 })
   })
 
   it('refuses a key it cannot sign ES256 or ES384 with, and a client id that is not an https document', async () => {

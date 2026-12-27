@@ -576,6 +576,9 @@ export interface SessionOptions {
    * its `assignee`, and the consent screen shows a "Works while you're away" switch the person can leave on or turn
    * off. Only for an app that hosts its own client ID document and lists a key there under `authentication`: the server
    * refuses the request of any other app. Needs `access`.
+   * Someone who said no is asked again, with the switch on, at every `start` that passes it, so leave it out for them.
+   * Someone who allowed it and stopped it is not asked again: only they can switch it on, on the app's page in
+   * Hypersona or on the page `start({ review: true })` opens.
    */
   whileAway?: boolean
   /**
@@ -1085,15 +1088,17 @@ export interface ServiceSessionOptions {
  * once. Pass it as `auth` to `createClient`, or to `bearerFetch`.
  *
  * A refusal is an `OAuthError`: `invalid_grant` when the person has not let the service work while they are away,
- * stopped it, disconnected the app or their access ended, or when the key does not match the document; `invalid_request` when the signed token itself
- * is wrong.
+ * stopped it, disconnected the app or their access ended, or when the key does not match the document;
+ * `invalid_request` when the signed token itself is wrong. A `status` of 429 means too many token requests: Hypersona
+ * takes 60 a minute from one network address, and each person takes one. Wait, then try the same person again.
  */
 export class ServiceSession implements TokenSource {
-  private readonly options: ServiceSessionOptions
-  private current: Token | undefined
-  private pending: Promise<string> | undefined
-  private signing: Promise<{ key: CryptoKey, alg: 'ES256' | 'ES384' }> | undefined
-  private endpoint: Promise<string> | undefined
+  // Private at runtime too, so that a logged or serialized session never shows the key or a token.
+  readonly #options: ServiceSessionOptions
+  #current: Token | undefined
+  #pending: Promise<string> | undefined
+  #signing: Promise<{ key: CryptoKey, alg: 'ES256' | 'ES384' }> | undefined
+  #endpoint: Promise<string> | undefined
 
   constructor(options: ServiceSessionOptions) {
     requireUrl(options.issuer, 'issuer')
@@ -1105,61 +1110,71 @@ export class ServiceSession implements TokenSource {
     if (!options.keyId || options.keyId.trim() === '') {
       throw new OAuthError('invalid_request', 'A key id names the verification method')
     }
-    this.options = options
+    this.#options = options
   }
 
   /** The current access token, or undefined when there is none yet or it expired. */
   token(): string | undefined {
-    const current = this.current
+    const current = this.#current
     if (current === undefined) return undefined
     if (current.expiresAt !== undefined && current.expiresAt <= this.now()) return undefined
     return current.accessToken
   }
 
-  /** The current access token, after a new exchange when there is none or it expires within 30 seconds. */
+  /**
+   * The current access token, after a new exchange when there is none or it expires within 30 seconds. When that
+   * exchange fails for a passing reason, a token that has not expired yet is given once more.
+   */
   async fresh(): Promise<string> {
-    const current = this.current
+    const current = this.#current
     if (current !== undefined && (current.expiresAt === undefined || current.expiresAt - SERVICE_TOKEN_MARGIN_MS > this.now())) {
       return current.accessToken
     }
-    this.pending ??= this.exchange().finally(() => { this.pending = undefined })
-    return this.pending
+    this.#pending ??= this.exchange().finally(() => { this.#pending = undefined })
+    try {
+      return await this.#pending
+    } catch (error) {
+      // A passing failure (no network, a rate limit, a server error) does not take away a token that still works.
+      const held = this.token()
+      if (held !== undefined && error instanceof OAuthError && passing(error)) return held
+      throw error
+    }
   }
 
   private async exchange(): Promise<string> {
-    const doFetch = this.options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
-    this.endpoint ??= issuerMetadata(doFetch, this.options.issuer, this.options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
+    const doFetch = this.#options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+    this.#endpoint ??= issuerMetadata(doFetch, this.#options.issuer, this.#options.timeoutMs ?? DEFAULT_TIMEOUT_MS)
       .then(found => found.tokenEndpoint)
       .catch((error: unknown) => {
-        this.endpoint = undefined
+        this.#endpoint = undefined
         throw error
       })
-    const endpoint = await this.endpoint
+    const endpoint = await this.#endpoint
     const body = new URLSearchParams({
       grant_type: TOKEN_EXCHANGE,
       subject_token: await this.signed(),
       subject_token_type: SERVICE_TOKEN_TYPE,
-      resource: this.options.storage,
-      client_id: this.options.clientId,
+      resource: this.#options.storage,
+      client_id: this.#options.clientId,
     })
-    this.current = tokenFrom(await postToken(endpoint, body, doFetch, this.options.timeoutMs), this.options.now ?? Date.now)
-    return this.current.accessToken
+    this.#current = tokenFrom(await postToken(endpoint, body, doFetch, this.#options.timeoutMs), this.#options.now ?? Date.now)
+    return this.#current.accessToken
   }
 
   /** A fresh JWT: `iss` and `sub` the client id, `aud` the issuer, a new `jti`, valid for one minute. */
   private async signed(): Promise<string> {
-    this.signing ??= signingKey(this.options.key).catch((error: unknown) => {
-      this.signing = undefined
+    this.#signing ??= signingKey(this.#options.key).catch((error: unknown) => {
+      this.#signing = undefined
       throw error
     })
-    const { key, alg } = await this.signing
+    const { key, alg } = await this.#signing
     const issued = Math.floor(this.now() / 1000)
     const encoder = new TextEncoder()
-    const header = base64Url(encoder.encode(JSON.stringify({ alg, typ: 'JWT', kid: this.options.keyId })))
+    const header = base64Url(encoder.encode(JSON.stringify({ alg, typ: 'JWT', kid: this.#options.keyId })))
     const claims = base64Url(encoder.encode(JSON.stringify({
-      iss: this.options.clientId,
-      sub: this.options.clientId,
-      aud: trimSlash(this.options.issuer),
+      iss: this.#options.clientId,
+      sub: this.#options.clientId,
+      aud: trimSlash(this.#options.issuer),
       iat: issued,
       exp: issued + SERVICE_TOKEN_SECONDS,
       jti: base64Url(randomBytes(16)),
@@ -1171,8 +1186,14 @@ export class ServiceSession implements TokenSource {
   }
 
   private now(): number {
-    return (this.options.now ?? Date.now)()
+    return (this.#options.now ?? Date.now)()
   }
+}
+
+/** Whether a failed token request may succeed later: no answer, a rate limit or a server error. */
+function passing(error: OAuthError): boolean {
+  if (error.status === undefined) return error.code === 'server_error'
+  return error.status === 429 || error.status >= 500
 }
 
 /** The key to sign with and its algorithm. Only ECDSA on P-256 or P-384 is accepted. */
@@ -1339,8 +1360,9 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
     actions: item.actions,
     ...(item.purpose === undefined ? {} : { purpose: item.purpose }),
   }))
-  // The same entries again for the app itself: the server takes one answer for all of it, so they ask the same.
-  const forItself = assignee === undefined ? [] : details.map(item => ({ ...item, assignee }))
+  // The same entries again for the app itself: the server takes one answer for all of it, so they ask the same. The
+  // purpose is said once, because the server limits how long the request may be.
+  const forItself = assignee === undefined ? [] : details.map(({ type, datatypes, actions }) => ({ type, datatypes, actions, assignee }))
   body.set('authorization_details', JSON.stringify([...details, ...forItself]))
   let response: Response
   try {

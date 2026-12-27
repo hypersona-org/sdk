@@ -221,7 +221,12 @@ const auth = new ServiceSession({ issuer: 'https://app.hypersona.org', clientId,
 const client = createClient({ storage, auth })
 ```
 
-An `OAuthError` with code `invalid_grant` means the person did not allow it, stopped it, disconnected the app, or their access ended: skip that person and ask again the next time they open the app.
+An `OAuthError` with code `invalid_grant` means the person did not allow it, stopped it, disconnected the app, or their access ended. Skip that person, note it, and tell them the next time they open the app. Do not keep connecting with `whileAway: true`:
+
+- Someone who said no is asked again at every such connect, with the switch on. Leave `whileAway` out for them until they choose the feature in your app.
+- Someone who stopped it is not asked again, and connecting changes nothing. Only they can switch it back on, on the app's page in Apps & assistants or on the page that `start({ review: true })` opens.
+
+Hypersona takes 60 token requests a minute from one network address, and each person takes one. In a loop over many people, spread them out, and when `error.status` is 429, wait a minute and try the same person again. Catch every other error per person, so that one failure does not stop the rest.
 
 ## 6. Read and write a shape
 
