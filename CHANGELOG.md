@@ -2,6 +2,14 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.17.0](https://github.com/hypersona-org/sdk/compare/v0.16.0...v0.17.0) (2026-12-27)
+
+
+### Features
+
+* **connect:** lead the button with the small Hypersona mark ([#90](https://github.com/hypersona-org/sdk/issues/90)) ([4d42d12](https://github.com/hypersona-org/sdk/commit/4d42d120486bb10de8babdf64760aee6b60623fa))
+* turn an event's repeat rule into the times it happens ([#89](https://github.com/hypersona-org/sdk/issues/89)) ([7795253](https://github.com/hypersona-org/sdk/commit/7795253ef7fd4c15f73b23e1da6c5f2820296619))
+
 ## [0.16.0](https://github.com/hypersona-org/sdk/compare/v0.15.0...v0.16.0) (2026-12-27)
 
 
