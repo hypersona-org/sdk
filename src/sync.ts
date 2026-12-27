@@ -14,14 +14,16 @@ import type { CreateOfflineTransactionOptions, LeaderElection, OfflineConfig, Of
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
 import { ClientViolationError, inParallel, restFor } from './client.js'
 import { LwsError } from './lws.js'
-import type { Member, StorageNotification, Subscription } from './lws.js'
+import type { Member, StorageNotification } from './lws.js'
 import type { ShapeBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
 import type { FileData, FileKind } from './files.js'
 import { checkDetails, fileCollection } from './files.js'
 import { kindOf, slashForm } from './shape-iri.js'
-import { forgetOtherVersions, liveName, syncName, takeOverOtherVersions } from './earlier-versions.js'
+import { forgetOtherVersions, syncName, takeOverOtherVersions } from './earlier-versions.js'
 import type { SyncParts } from './earlier-versions.js'
+import { liveStream, longer, refuses } from './live.js'
+import type { Listener } from './live.js'
 import { RefusedChanges, fromPatch, toPatch } from './refused.js'
 import type { Kept, KeptKey, Redo } from './refused.js'
 import { StoredRows } from './stored-rows.js'
@@ -40,23 +42,13 @@ const REFUSED = 'refused'
 const SNAPSHOT_VERSION = 1
 /** How many other tabs a copy names, the latest: closed ones need no place. */
 const TABS_NAMED = 50
-/** Waits before opening a stream again: the first, and the longest after failures in a row. */
-const LIVE_RETRY = 1_000
-const LIVE_RETRY_MAX = 60_000
-/** How often in a row a page tries again after another took the subscription it made room for. */
-const LIVE_ROOM_TRIES = 5
-/** A page whose own subscription was removed this often within `LIVE_REST` leaves the places to others for a while. */
-const LIVE_PUSHED = 2
-const LIVE_REST = 10 * 60_000
 /** On a first load, how long after its start the first rows show, and at most how long between later groups of them. */
 const SHOW_FIRST = 200
 const SHOW_NEXT = 2_000
 /** On a first load, how often the rows so far are saved, so that a page closed halfway goes on from there. */
 const SAVE_PARTIAL = 5_000
-/** A subscription this close to its end is made anew rather than opened. */
-const LIVE_RENEW = 5 * 60_000
-/** The scope of the election of the one sync in a page that holds the event stream. */
-const STREAMS = 'hypersona event stream'
+/** How long a sync waits to read after something that is most likely not for it, when it has no `refreshEvery`. */
+const PASSED = 30_000
 
 /** One document of the shape, as the app reads it. */
 export interface Row<T> {
@@ -191,8 +183,9 @@ export interface SyncOptions<T> {
   refreshEvery?: number
   /**
    * Hears changes made elsewhere as they happen, over the storage's event stream (`EventStreamSubscription`), and reads
-   * them at once. While no stream is open, the checks of `refreshEvery` go on. Default true; a server that offers no
-   * event stream is checked every `refreshEvery`.
+   * them at once. The syncs of one client share one stream, and one tab of the browser holds it. While no stream is
+   * open, the checks of `refreshEvery` go on. Default true; a server that offers no event stream is checked every
+   * `refreshEvery`.
    */
   live?: boolean
   /** Tells other tabs of this app about changes. Default true where `BroadcastChannel` exists. */
@@ -282,11 +275,6 @@ interface Stored<T> {
   other?: true
   data: T
   rest?: Rest
-}
-
-/** A subscription as the device keeps it, with the home container it was made for. */
-interface KeptSubscription extends Subscription {
-  home: string
 }
 
 interface Snapshot<T> {
@@ -596,10 +584,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** Set by the live updates below; leadership can change before they are wired. */
   let leadershipChanged: (leader: boolean) => void = () => undefined
-  // Which sync holds the event stream is elected apart from the outbox, once for all the syncs of the app's origin, in
-  // every tab: each stream keeps a connection open, and a browser opens six to one host, so a stream per sync left the
-  // page's other requests waiting for good. The others check every `refreshEvery`, as before, until the stream is
-  // theirs. The lock is taken below, once the live updates are wired.
+  // Which page holds the event stream is elected apart from the outbox, once for all the syncs of the app's origin
+  // (`LiveStream`).
   const locks = options.leaderElection === undefined ? webLocks() : undefined
   const ownStream = locks !== undefined
   const adapter = options.outbox ?? defaultOutbox()
@@ -2140,17 +2126,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const every = options.refreshEvery ?? 30_000
   const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
-  let listening = false
+  let listener: Listener | undefined
+  const listening = () => events.live(listener)
   const timer = every > 0 ? setInterval(() => {
-    if (visible() && !listening) void refresh().catch(() => undefined)
+    if (visible() && !listening()) void refresh().catch(() => undefined)
   }, every) : undefined
 
   // ---- Live updates -----------------------------------------------------------------------------------------------
 
-  const liveKey = liveName(id)
-  const stopLive = new AbortController()
+  const events = liveStream(client.lws, { store, given: options.store, locks, base: client.base, persona: client.persona })
   let liveTimer: ReturnType<typeof setTimeout> | undefined
   let soon: ReturnType<typeof setTimeout> | undefined
+  let later: ReturnType<typeof setTimeout> | undefined
 
   /** Changes to rows this device holds, read one by one; anything else waits for a whole read. */
   const heardChanges = new Set<string>()
@@ -2161,6 +2148,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const resources = [...heardChanges]
     heardChanges.clear()
     heardOther = false
+    if (whole) {
+      clearTimeout(later)
+      later = undefined
+    }
     if (whole) return refresh()
     if (reading !== undefined) await reading.catch(() => undefined)
     return readChanged(resources)
@@ -2175,11 +2166,27 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }, 100)
   }
 
+  const holdsResource = (resource: string) => [...stored.values()].some(entry => entry.resource === resource)
+
   const heard = (event: StorageNotification) => {
-    const held = [...stored.values()].some(entry => entry.resource === event.object)
-    if (held && event.type.length === 1 && event.type[0] === 'Update') heardChanges.add(event.object)
+    if (holdsResource(event.object) && event.type.length === 1 && event.type[0] === 'Update') heardChanges.add(event.object)
     else heardOther = true
     readSoon()
+  }
+
+  const readWholeSoon = () => {
+    heardOther = true
+    readSoon()
+  }
+
+  /** Something of another kind happened. It can still be for this one, so it is read as late as without a stream. */
+  const passed = () => {
+    if (closed || later !== undefined) return
+    later = setTimeout(() => {
+      later = undefined
+      // A hidden page reads when it shows again.
+      if (visible()) readWholeSoon()
+    }, every > 0 ? every : PASSED)
   }
 
   /** Reads only the resources an event named, with `If-None-Match`. A row gone or no longer of this shape leaves. */
@@ -2214,174 +2221,65 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     saveSoon()
   }
 
-  const keptSubscription = async (): Promise<KeptSubscription | undefined> => {
-    try {
-      const kept = JSON.parse((await store.get(liveKey)) ?? 'null') as Partial<KeptSubscription> | null
-      return typeof kept?.url === 'string' && typeof kept.home === 'string' ? kept as KeptSubscription : undefined
-    }
-    catch {
-      return undefined
-    }
-  }
-
-  /** The subscription this device made before, while it was made for this home container and has a while to go. */
-  const rememberedSubscription = async (container: string): Promise<KeptSubscription | undefined> => {
-    const kept = await keptSubscription()
-    const ends = kept?.expires === undefined ? Number.NaN : Date.parse(kept.expires)
-    return kept?.home === container && ends - Date.now() > LIVE_RENEW ? kept : undefined
-  }
-
-  /** When this page's own subscription was found removed, the times of the last `LIVE_REST`. */
-  let pushedOut: number[] = []
-  const resting = () => {
-    pushedOut = pushedOut.filter(at => at > Date.now() - LIVE_REST)
-    return pushedOut.length >= LIVE_PUSHED
-  }
-
   /**
-   * Subscribes. The server keeps a number of subscriptions per app, and every device that opens the app makes one, so
-   * devices that are gone fill them until theirs end. When the server refuses, this removes the app's subscription
-   * that ends first, most likely one such device left, or this device's own earlier one, and tries once more. A device
-   * whose subscription is removed while it is open makes a new one when its stream ends.
-   *
-   * Two pages that do this at the same moment can remove the same subscription, and then there is room for one of
-   * them. `taken` says that this page was the other: the server holds one that was not there before.
-   *
-   * With more pages open than the server keeps places for, each would push out the next for good. A page that was
-   * pushed out itself a moment ago removes nothing, and `full` says that no place was free.
+   * One tab of a browser hears the stream: the one with the page's lock, or without Web Locks the one TanStack elects
+   * to send the outbox. It shares what it reads with the others through the device copy. Without a channel to share
+   * over, every tab listens.
    */
-  const subscribeMakingRoom = async (endpoint: string, topic: string[], before: KeptSubscription | undefined): Promise<Subscription | 'taken' | 'full'> => {
-    try {
-      return await client.lws.subscribe(endpoint, topic)
-    }
-    catch (error) {
-      if (!(error instanceof LwsError) || error.status !== 422) throw error
-      if (resting()) return 'full'
-      const held = await client.lws.subscriptions(endpoint).catch(() => [])
-      const ends = (subscription: Subscription) => before?.url === subscription.url ? Number.NEGATIVE_INFINITY : Date.parse(subscription.expires ?? '') || Number.POSITIVE_INFINITY
-      const first = [...held].sort((a, b) => ends(a) - ends(b))[0]
-      // Holding none, the refusal is for something else: the caller polls instead.
-      if (first === undefined) throw error
-      await client.lws.unsubscribe(first.url)
-      try {
-        return await client.lws.subscribe(endpoint, topic)
-      }
-      catch (again) {
-        if (!(again instanceof LwsError) || again.status !== 422) throw again
-        const now = await client.lws.subscriptionUrls(endpoint).catch(() => [])
-        // Nobody took the place, so the refusal is for something else: the caller polls instead.
-        if (now.every(url => held.some(earlier => earlier.url === url))) throw again
-        return 'taken'
-      }
-    }
-  }
+  let leading: boolean | undefined
+  const follows = () => !ownStream && channel !== undefined && leading === false
+  let joining = false
 
   /**
    * Hears the home container, and the whole storage when the type search also finds rows elsewhere. The server only
    * sends what the grant may read.
    */
-  const subscription = async (found: Collection<T>): Promise<Subscription | 'taken' | 'full' | undefined> => {
-    const kept = await rememberedSubscription(found.container)
-    if (kept) return kept
-    // A home looked up or remembered with this SDK knows both addresses; one remembered by an earlier one does not.
-    const storage = found.root === undefined ? await client.lws.storage(client.base, client.persona) : found
-    if (storage.notifications === undefined || storage.root === undefined) return undefined
-    // The one it replaces, about to end or made for another home, would only lapse later.
-    const before = await keptSubscription()
-    const made = await subscribeMakingRoom(storage.notifications, [found.search === undefined ? found.container : storage.root], before)
-    if (typeof made === 'string') return made
-    const remembered: KeptSubscription = { ...made, home: found.container }
-    await store.set(liveKey, JSON.stringify(remembered)).catch(() => undefined)
-    if (before !== undefined && before.url !== made.url) await client.lws.unsubscribe(before.url).catch(() => undefined)
-    return remembered
-  }
-
-  /** How long to wait after `waited` when the last attempt failed or ended at once: twice as long, within bounds. */
-  const longer = (waited: number) => Math.min(Math.max(waited * 2, LIVE_RETRY), LIVE_RETRY_MAX)
-
-  /**
-   * One tab of a browser holds the stream: the one TanStack elects to send the outbox. It shares what it reads with the
-   * others through the device copy. Without a channel to share over, every tab listens.
-   */
-  let leading: boolean | undefined
-  let stream: AbortController | undefined
-  const follows = () => channel !== undefined && leading === false
-  /** How often in a row another page took the subscription this one made room for. */
-  let taken = 0
-  /** Whether this page has had a stream on the subscription it holds, so that its end is news. */
-  let wasLive = false
-
-  /** Opens the stream; when it ends, opens it again, after a longer wait each time it failed in a row. */
-  const listen = async (waited: number): Promise<void> => {
+  const join = async (waited: number): Promise<void> => {
     liveTimer = undefined
-    if (closed || follows()) return
-    let next = longer(waited)
-    stream = new AbortController()
-    const stop = stream
-    const ended = () => stop.abort()
-    stopLive.signal.addEventListener('abort', ended)
+    joining = true
     try {
-      const found = await subscription(await collection())
-      if (found === undefined || closed) return
-      if (found === 'taken') {
-        taken += 1
-        if (taken > LIVE_ROOM_TRIES) return
-        // Not at the same moment as the other page again.
-        next *= 0.5 + crypto.getRandomValues(new Uint8Array(1))[0]! / 510
+      const home = await collection()
+      // A home looked up or remembered with this SDK knows both addresses; one remembered by an earlier one does not.
+      const { root, notifications } = home.root === undefined ? await client.lws.storage(client.base, client.persona) : home
+      if (closed || follows() || root === undefined || notifications === undefined) return
+      const holds = (container: string) => (!options.anywhere && container === home.container) || [...folderRows.values()].some(folder => folder.container === container)
+      listener = {
+        id,
+        kind: slashForm(binding.iri),
+        endpoint: notifications,
+        topic: home.search === undefined ? home.container : root,
+        root,
+        claims: event => holds(event.object) || (event.container !== undefined && holds(event.container)) || holdsResource(event.object),
+        heard,
+        passed,
+        opened: readWholeSoon,
       }
-      else if (found === 'full') {
-        next = LIVE_RETRY_MAX
-      }
-      else {
-        const opened = Date.now()
-        await client.lws.listen(found.url, heard, {
-          signal: stop.signal,
-          onOpen: () => {
-            listening = true
-            taken = 0
-            wasLive = true
-            // Nothing is sent again for the time no stream was open.
-            heardOther = true
-            readSoon()
-          },
-        })
-        // A stream that held for a while ended as streams do; one that ended at once may have been cut short.
-        if (Date.now() - opened > LIVE_RETRY_MAX) next = LIVE_RETRY
-      }
+      events.join(listener)
     }
     catch (error) {
-      if (error instanceof LwsError) {
-        // Gone, or made for another grant or app: subscribe anew.
-        if (error.status === 404 || error.status === 406) {
-          if (error.status === 404 && wasLive) pushedOut.push(Date.now())
-          wasLive = false
-          await store.delete(liveKey).catch(() => undefined)
-        }
-        else if (error.status === 429) next = Math.max(next, LIVE_RETRY_MAX / 2)
-        // The server will not take a subscription (too many, a topic it refuses, another media type): poll instead.
-        else if (error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408) return
-      }
+      if (closed || follows() || refuses(error)) return
+      const next = longer(waited)
+      liveTimer = setTimeout(() => void join(next), next)
     }
     finally {
-      listening = false
-      stream = undefined
-      stopLive.signal.removeEventListener('abort', ended)
+      joining = false
     }
-    if (closed || follows()) return
-    liveTimer = setTimeout(() => void listen(next), next)
+  }
+  const leave = () => {
+    if (listener !== undefined) events.leave(listener)
+    listener = undefined
   }
   const live = options.live ?? true
+  const joinSoon = () => {
+    if (listener === undefined && liveTimer === undefined && !joining) liveTimer = setTimeout(() => void join(0), 0)
+  }
   leadershipChanged = (leader) => {
     leading = leader
     if (!live || closed) return
-    if (!leader) {
-      stream?.abort()
-      return
-    }
-    if (stream === undefined && liveTimer === undefined) liveTimer = setTimeout(() => void listen(0), 0)
+    if (leader) joinSoon()
+    else leave()
   }
-  if (live) liveTimer = setTimeout(() => void listen(0), 0)
-  const streams = ownStream ? streamLock(leader => leadershipChanged(leader)) : undefined
+  if (live) joinSoon()
   const onVisible = () => {
     if (!visible()) return
     void tabOutbox?.look()
@@ -2418,12 +2316,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (timer !== undefined) clearInterval(timer)
     if (liveTimer !== undefined) clearTimeout(liveTimer)
     if (soon !== undefined) clearTimeout(soon)
-    stopLive.abort()
+    if (later !== undefined) clearTimeout(later)
+    leave()
     if (saving !== undefined) clearTimeout(saving)
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
     if (typeof window !== 'undefined') window.removeEventListener('online', onVisible)
     channel?.close()
-    streams?.release()
     unsubscribeRows.unsubscribe()
     unsubscribeFolders.unsubscribe()
     // Before the outbox is let go of, so before the next page reads it.
@@ -2449,9 +2347,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
     else channel?.postMessage(DISCONNECTED)
     close()
-    const kept = await keptSubscription()
-    if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
-    await Promise.all([store.delete(id), store.delete(liveKey), refused.stop()]).catch(() => undefined)
+    await events.forget(id)
+    await Promise.all([store.delete(id), refused.stop()]).catch(() => undefined)
     const others = await forgetOtherVersions(parts, places).catch(() => [])
     // A tab that still runs an earlier version of the app keeps its copy under that version, and hears it there.
     if (channel !== undefined) others.forEach(sayDisconnected)
@@ -2466,7 +2363,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return fresh
     },
     get live() {
-      return listening
+      return listening()
     },
     insert,
     update,
@@ -2552,39 +2449,6 @@ function withLeader(election: LeaderElection | undefined): { leaderElection?: Le
 /** The page's Web Locks, if it has them. Some environments, happy-dom among them, define `navigator.locks` as null. */
 function webLocks(): LockManager | undefined {
   return typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { locks?: LockManager | null }).locks ?? undefined
-}
-
-/**
- * Takes the stream lock and keeps it until released. `changed(false)` comes at once when another sync holds it, and
- * `changed(true)` when this one does, then or once the holder lets go: so the stream is handed over when the sync or
- * tab that held it closes. Without Web Locks there is none, and the outbox's leader holds the stream, as TanStack
- * elects it.
- */
-function streamLock(changed: (leader: boolean) => void): { release: () => void } | undefined {
-  const locks = webLocks()
-  if (locks === undefined) return undefined
-  const stop = new AbortController()
-  let release: () => void = () => undefined
-  const hold = () => {
-    // A sync that closed before the lock came takes it only to let it go, or the lock would stay held for good.
-    if (stop.signal.aborted) return undefined
-    changed(true)
-    return new Promise<void>((resolve) => { release = resolve })
-  }
-  locks.request(STREAMS, { ifAvailable: true }, (lock) => {
-    if (lock !== null) return hold()
-    changed(false)
-    if (stop.signal.aborted) return undefined
-    // Waits in line for the lock; the request is withdrawn when this sync closes first.
-    locks.request(STREAMS, { signal: stop.signal }, () => hold()).catch(() => undefined)
-    return undefined
-  }).catch(() => changed(false))
-  return {
-    release: () => {
-      stop.abort()
-      release()
-    },
-  }
 }
 
 /** Elects a leading tab for this sync alone, under a lock or channel named after it. */
