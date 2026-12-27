@@ -2,6 +2,24 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.16.0](https://github.com/hypersona-org/sdk/compare/v0.15.0...v0.16.0) (2026-12-27)
+
+
+### Features
+
+* **oauth:** let a service work while the person is away ([#88](https://github.com/hypersona-org/sdk/issues/88)) ([e566b7a](https://github.com/hypersona-org/sdk/commit/e566b7a5828d12307100706bf9b08be122ff27fa))
+* **sharing:** find handles, ask the person to share, read shares and visit them ([#38](https://github.com/hypersona-org/sdk/issues/38)) ([128a964](https://github.com/hypersona-org/sdk/commit/128a9646c7d208b418fc6de7dd6ac856c1530abe))
+
+
+### Bug Fixes
+
+* **sync:** send a refused new folder again when it is retried ([#85](https://github.com/hypersona-org/sdk/issues/85)) ([d443b2a](https://github.com/hypersona-org/sdk/commit/d443b2a580ce78e9a6109ebf732e7ce7859eebde))
+
+
+### Documentation
+
+* say that a connection's subject can be the person ([#86](https://github.com/hypersona-org/sdk/issues/86)) ([7acfd5f](https://github.com/hypersona-org/sdk/commit/7acfd5f7c47658dba8b3f037949ec7c04c049086))
+
 ## [0.15.0](https://github.com/hypersona-org/sdk/compare/v0.14.1...v0.15.0) (2026-12-25)
 
 
