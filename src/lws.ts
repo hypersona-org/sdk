@@ -1,3 +1,5 @@
+import { Turns, boundaryOf, partsOf } from './related.js'
+
 const CONTAINER_TYPE = 'https://www.w3.org/ns/lws#Container'
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 /** The server-managed link from a home folder to each shape it is the home of. */
@@ -22,6 +24,13 @@ const LWS_CID = 'application/cid'
  * 2026, from a server that has not moved yet.
  */
 const ACCEPT_LWS = `${LWS_JSON}, application/lws+json;q=0.9`
+/** Asks for a search page with its documents. A server that does not send them answers with the page as always. */
+const ACCEPT_DOCUMENTS = `multipart/related, ${LWS_JSON};q=0.9, application/lws+json;q=0.8`
+/** Answers with documents the server gives one app of one person at the same time. */
+const DOCUMENT_PLACES = 2
+/** How often a page is asked for again when the server says it has too much to do, and how long to wait at most, in seconds. */
+const BUSY_TRIES = 5
+const BUSY_WAIT = 60
 const ACCEPT_CID = `${LWS_CID}, application/lws+cid;q=0.9, application/ld+json;q=0.8, application/json;q=0.7`
 
 export interface ServerViolation {
@@ -110,6 +119,21 @@ export interface Storage {
    * `404` there, and the SDK falls back to the folder's title.
    */
   homes?: string
+}
+
+/** One page of a search, with the documents of it that came along, by their address. */
+export interface DocumentsPage {
+  items: Member[]
+  documents: Map<string, Fetched>
+}
+
+export interface DocumentSearch {
+  /** Called with each page as it arrives. */
+  onPage?: (page: DocumentsPage) => void
+  /** Only two such searches run at once. Of those that wait, the one with the lowest `order` goes first. */
+  order?: number
+  /** Ends the wait for a busy server. */
+  signal?: AbortSignal
 }
 
 /** A subscription: its address, the topics it covers, and when the server removes it. */
@@ -203,6 +227,9 @@ function idempotent(headers: Headers, key: string | undefined): void {
 
 export class Lws {
   private readonly fetch: Fetch
+  private readonly documentTurns = new Turns(DOCUMENT_PLACES)
+  /** Set once an answer with documents did not come through. From then on searches bring none, so each is read by itself. */
+  private withoutDocuments = false
 
   constructor(fetchImpl: Fetch = (...args) => fetch(...args)) {
     this.fetch = fetchImpl
@@ -373,12 +400,73 @@ export class Lws {
     return this.pages(endpoint, searchInit(query), query)
   }
 
+  /**
+   * Runs a type search that brings the documents along: one request for a page of them, not one for each. A document can
+   * be missing, when it is large, when the page is full, or when the server does not send documents at all: read that
+   * one by its address. While the server is too busy (429) it waits as long as the server asks, a few times. When it
+   * stays busy, or an answer is cut off, as the server does when a slow connection takes too long over it, the pages
+   * from there on come without documents.
+   */
+  async searchDocuments(endpoint: string, filter: Record<string, (string | string[])[]>, options: DocumentSearch = {}): Promise<Member[]> {
+    const query = JSON.stringify(filter)
+    const init = searchInit(query)
+    return this.documentTurns.run(options.order ?? 0, async () => {
+      const found: Member[] = []
+      let url: string | undefined = endpoint
+      while (url !== undefined) {
+        options.signal?.throwIfAborted()
+        const { page, next }: Found = await this.withDocuments(url, init, options.signal) ?? await this.pageAlone(url, init)
+        found.push(...page.items)
+        options.onPage?.(page)
+        url = next
+      }
+      return found
+    })
+  }
+
+  /** A page with its documents, or undefined when they cannot come along: the page alone is asked for then. */
+  private async withDocuments(url: string, init: SearchInit, signal: AbortSignal | undefined): Promise<Found | undefined> {
+    if (this.withoutDocuments) return undefined
+    let response: Response
+    try {
+      response = await this.whenFree(url, { ...init, headers: { ...init.headers, Accept: ACCEPT_DOCUMENTS } }, signal)
+    }
+    catch (error) {
+      if (!(error instanceof LwsError) || error.status !== 429) throw error
+      this.withoutDocuments = true
+      return undefined
+    }
+    try {
+      return { page: await documentsPage(response), next: links(response.headers, 'next')[0] }
+    }
+    catch {
+      this.withoutDocuments = true
+      return undefined
+    }
+  }
+
+  private async pageAlone(url: string, init: SearchInit): Promise<Found> {
+    const response = await this.request(url, init)
+    return { page: { items: itemsOf(await response.json()), documents: new Map() }, next: links(response.headers, 'next')[0] }
+  }
+
+  private async whenFree(url: string, init: RequestInit, signal: AbortSignal | undefined, tries = BUSY_TRIES): Promise<Response> {
+    try {
+      return await this.request(url, init)
+    }
+    catch (error) {
+      if (!(error instanceof LwsError) || error.status !== 429 || tries === 0) throw error
+      await pause(Math.min(Math.max(error.problem.retryAfter ?? 5, 1), BUSY_WAIT) * 1000, signal)
+      signal?.throwIfAborted()
+      return this.whenFree(url, init, signal, tries - 1)
+    }
+  }
+
   /** This page and the ones its `Link: rel="next"` leads to, one after another: each names the next. */
   private async pages(url: string | undefined, init: RequestInit, query?: string): Promise<ListingPage[]> {
     if (!url) return []
     const response = await this.request(url, init)
-    const body = await response.json() as { items?: unknown[] }
-    const page: ListingPage = { url, etag: response.headers.get('ETag') ?? '', items: members(body.items), ...(query === undefined ? {} : { query }) }
+    const page: ListingPage = { url, etag: response.headers.get('ETag') ?? '', items: itemsOf(await response.json()), ...(query === undefined ? {} : { query }) }
     return [page, ...await this.pages(links(response.headers, 'next')[0], init, query)]
   }
 
@@ -640,12 +728,39 @@ function challenged(header: string | null): Pick<Problem, 'code' | 'detail'> {
   return { code, ...(detail === undefined ? {} : { detail }) }
 }
 
+type SearchInit = ReturnType<typeof searchInit>
+type Found = { page: DocumentsPage, next: string | undefined }
+
+async function documentsPage(response: Response): Promise<DocumentsPage> {
+  const boundary = boundaryOf(response.headers.get('Content-Type') ?? '')
+  const documents = new Map<string, Fetched>()
+  if (boundary === undefined) return { items: itemsOf(await response.json()), documents }
+  const [first, ...parts] = partsOf(new Uint8Array(await response.arrayBuffer()), boundary)
+  if (first === undefined) throw new LwsError({ status: response.status, detail: 'The search answer cannot be read' })
+  const items = itemsOf(JSON.parse(first.text))
+  const listed = new Set(items.map(item => item.id))
+  for (const { headers, text: content } of parts) {
+    // Only what the page lists, once: nothing else in the answer says what a part is.
+    const iri = headers.get('Content-Location') ?? ''
+    if (listed.delete(iri)) documents.set(iri, fetchedFrom(headers, content))
+  }
+  return { items, documents }
+}
+
+function itemsOf(page: unknown): Member[] {
+  return members((page as { items?: unknown[] } | null)?.items)
+}
+
 async function fetched(response: Response): Promise<Fetched> {
-  const describedBy = links(response.headers, 'describedby')[0]
+  return fetchedFrom(response.headers, await response.text())
+}
+
+function fetchedFrom(headers: Headers, content: string): Fetched {
+  const describedBy = links(headers, 'describedby')[0]
   return {
-    text: await response.text(),
-    mediaType: response.headers.get('Content-Type') ?? '',
-    etag: response.headers.get('ETag') ?? '',
+    text: content,
+    mediaType: headers.get('Content-Type') ?? '',
+    etag: headers.get('ETag') ?? '',
     ...(describedBy === undefined ? {} : { describedBy }),
   }
 }

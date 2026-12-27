@@ -124,10 +124,8 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
     return { resource, id: resource, etag: JSON.stringify(versions), data: data as FileData<D>, raw: { text: body.text, mediaType: body.mediaType } }
   }
 
-  const read = async (resource: string): Promise<Entity<FileData<D>>> => {
-    const body = await lws.read(resource)
-    return entityOf(resource, body, await metadataOf(resource, body))
-  }
+  const readFetched = async (resource: string, body: Fetched): Promise<Entity<FileData<D>>> => entityOf(resource, body, await metadataOf(resource, body))
+  const read = async (resource: string): Promise<Entity<FileData<D>>> => readFetched(resource, await lws.read(resource))
 
   /**
    * The statements of the metadata properties in `data` about the file, but those named in `same`. Throws a RangeError
@@ -183,6 +181,7 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
       return files(client, kind, { ...elsewhere, container, search: undefined, anywhere: false })
     },
     read,
+    readFetched,
     async readIfChanged(resource, etag) {
       const known = parseVersions(etag)
       const body = await lws.readIfChanged(resource, known.body)

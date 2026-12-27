@@ -76,6 +76,14 @@ export class FakeHypersona {
   containerStatus = 201
   readonly unindexed = new Set<string>()
   holdIndex = false
+  /** Sends the documents along with a search that asks for them, as the server does behind `search-documents`. */
+  searchDocuments = false
+  /** Documents of a search answer that get no part, as one that is too large. */
+  readonly leftOut = new Set<string>()
+  /** Answers this many searches for documents with 429 first. */
+  busy = 0
+  /** Ends every answer with documents halfway, as the server does when a client takes too long over it. */
+  cutOff = false
   /** While true, every request fails as a network failure does: fetch rejects with a TypeError. */
   offline = false
   /** A request this picks never answers, as one the browser dropped when the page closed. */
@@ -390,6 +398,11 @@ export class FakeHypersona {
     if (this.given !== undefined && wanted.flat().some(shape => !this.given!.some(given => kindOf(given) === kindOf(shape)))) {
       return problem(404)
     }
+    const documents = this.searchDocuments && (request.headers.get('Accept') ?? '').startsWith('multipart/related')
+    if (documents && this.busy > 0) {
+      this.busy--
+      return new Response(null, { status: 429, headers: { 'Retry-After': '1' } })
+    }
     const after = Number(new URL(request.url).searchParams.get('after') ?? 0)
     if (after > 0 && request.body !== this.firstBody) {
       return problem(404)
@@ -406,7 +419,27 @@ export class FakeHypersona {
     if (after + this.options.pageSize < matches.length) {
       headers.Link = `<${SEARCH}?after=${after + this.options.pageSize}>; rel="next"`
     }
+    if (documents) {
+      const answer = this.related(body, page, headers.Link)
+      return this.cutOff ? new Response(halfOf(answer), { headers: answer.headers }) : answer
+    }
     return request.headers.get('If-None-Match') === etag ? new Response(null, { status: 304, headers }) : new Response(body, { headers })
+  }
+
+  /** A page and its documents, each a part with its length, as `RelatedParts` on the server writes them. */
+  private related(page: string, documents: string[], next: string | undefined): Response {
+    const boundary = '0123456789abcdef'
+    const part = (headers: Record<string, string>, content: string) => {
+      const lines = Object.entries({ ...headers, 'Content-Length': new TextEncoder().encode(content).length }).map(([name, value]) => `${name}: ${value}`)
+      return [`--${boundary}`, ...lines, '', content, ''].join('\r\n')
+    }
+    const parts = documents.filter(iri => !this.leftOut.has(iri)).map((iri) => {
+      const stored = this.resources.get(iri)!
+      return part({ 'Content-Location': iri, 'Content-Type': stored.mediaType, 'ETag': `"${stored.version}"`, 'Link': `<${iri}/meta>; rel="describedby"` }, stored.body)
+    })
+    return new Response(`${part({ 'Content-Type': LWS_JSON }, page)}${parts.join('')}--${boundary}--\r\n`, {
+      headers: { 'Content-Type': `multipart/related; type="application/ld+json"; boundary=${boundary}`, ...(next === undefined ? {} : { Link: next }) },
+    })
   }
 
   private create(request: Request, container: string): Response {
@@ -468,4 +501,17 @@ function json(body: unknown, status = 200): Response {
 
 function problem(status: number): Response {
   return json({ status, title: `HTTP ${status}` }, status)
+}
+
+/** The first half of a body, and then the error a page sees when the connection is closed. */
+function halfOf(answer: Response): ReadableStream<Uint8Array> {
+  let sent = false
+  return new ReadableStream({
+    async pull(controller) {
+      if (sent) return controller.error(new TypeError('terminated'))
+      sent = true
+      const whole = new Uint8Array(await answer.arrayBuffer())
+      controller.enqueue(whole.subarray(0, whole.length / 2))
+    },
+  })
 }

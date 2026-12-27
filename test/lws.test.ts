@@ -1,5 +1,8 @@
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import { Lws, LwsError, authorsOf, links } from '../src/lws.js'
+import type { DocumentsPage } from '../src/lws.js'
+
+const BASE = 'https://hypersona.test'
 
 function responding(body: unknown): typeof fetch {
   return async () => new Response(JSON.stringify(body), { status: 200, headers: { 'Content-Type': 'application/json' } })
@@ -426,5 +429,64 @@ describe('authors', () => {
   it('reads the links from any response', () => {
     const headers = new Headers({ Link: '<p>; rel="https://hypersona.org/ns#createdBy", <a>; rel="https://hypersona.org/ns#createdWith"' })
     expect(authorsOf(headers)).toEqual({ created: { person: 'p', app: 'a' } })
+  })
+
+  it('takes from a search answer only the documents its page lists, and each once', async () => {
+    const page = JSON.stringify({ items: [{ id: `${BASE}/r/1`, type: 'DataResource' }] })
+    const part = (address: string, content: string) => `--b\r\nContent-Location: ${address}\r\nContent-Type: text/plain\r\nETag: "1"\r\nContent-Length: ${content.length}\r\n\r\n${content}\r\n`
+    const body = `${part('', page)}${part(`${BASE}/r/2`, 'not listed')}${part(`${BASE}/r/1`, 'first')}${part(`${BASE}/r/1`, 'again')}--b--\r\n`
+    const lws = new Lws(async () => new Response(body, { headers: { 'Content-Type': 'multipart/related; boundary=b' } }))
+    const pages: DocumentsPage[] = []
+    const found = await lws.searchDocuments(`${BASE}/search`, {}, { onPage: each => pages.push(each) })
+    expect(found.map(member => member.id)).toEqual([`${BASE}/r/1`])
+    expect([...pages[0]!.documents].map(([address, document]) => [address, document.text, document.etag])).toEqual([[`${BASE}/r/1`, 'first', '"1"']])
+  })
+
+  it('asks for the page alone when an answer with documents cannot be read or the server stays busy, from then on', async () => {
+    const page = { items: [{ id: `${BASE}/r/1`, type: 'DataResource' }] }
+    const unreadable = () => new Response('--b\r\nContent-Length: 900\r\n\r\n{', { headers: { 'Content-Type': 'multipart/related; boundary=b' } })
+    const busy = () => new Response(null, { status: 429, headers: { 'Retry-After': '1' } })
+    vi.useFakeTimers()
+    try {
+      for (const [answer, tries] of [[unreadable, 1], [busy, 6]] as const) {
+        const asked: boolean[] = []
+        const lws = new Lws(async (_, init) => {
+          const documents = (new Headers(init?.headers).get('Accept') ?? '').startsWith('multipart/related')
+          asked.push(documents)
+          return documents ? answer() : Response.json(page)
+        })
+        const search = async () => {
+          const found = lws.searchDocuments(`${BASE}/search`, {})
+          await vi.advanceTimersByTimeAsync(5000)
+          return (await found).map(member => member.id)
+        }
+        await expect(search()).resolves.toEqual([`${BASE}/r/1`])
+        await expect(search()).resolves.toEqual([`${BASE}/r/1`])
+        expect(asked).toEqual([...Array<boolean>(tries).fill(true), false, false])
+      }
+    }
+    finally {
+      vi.useRealTimers()
+    }
+  })
+
+  it('refuses a search answer that is not a page, and gives up on a server that stays busy', async () => {
+    const cut = new Lws(async () => new Response('--b\r\nContent-Length: 900\r\n\r\n{', { headers: { 'Content-Type': 'multipart/related; boundary=b' } }))
+    await expect(cut.searchDocuments(`${BASE}/search`, {})).rejects.toThrow()
+    vi.useFakeTimers()
+    try {
+      let asked = 0
+      const busy = new Lws(async () => {
+        asked++
+        return new Response(null, { status: 429, headers: { 'Retry-After': '1' } })
+      })
+      const failed = expect(busy.searchDocuments(`${BASE}/search`, {})).rejects.toMatchObject({ status: 429 })
+      await vi.advanceTimersByTimeAsync(5000)
+      await failed
+      expect(asked).toBe(7)
+    }
+    finally {
+      vi.useRealTimers()
+    }
   })
 })

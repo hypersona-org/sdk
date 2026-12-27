@@ -481,6 +481,25 @@ describe('files of a kind, synced (fixture server)', () => {
     expect(metadataOf(older)).not.toContain(`<${DOCUMENT}>`)
   })
 
+  it('reads only the metadata of a page that came along with the search (THU-1209)', async () => {
+    const first = pages()
+    await first.ready
+    first.insert({ body: '# Plan, été', title: 'Plan' })
+    await first.flush()
+    const resource = [...first.rows.values()][0]!.resource!
+    first.close()
+    fake.searchDocuments = true
+    const before = fake.requests.length
+
+    const again = openFileSync(client, documentKind, { ...settings(), container: 'Docs' })
+    open.push(again as Synced<unknown>)
+    await again.ready
+    expect([...again.rows.values()].map(row => row.data)).toMatchObject([{ body: '# Plan, été', title: 'Plan' }])
+    const read = fake.requests.slice(before).filter(request => request.method === 'GET').map(request => request.url)
+    expect(read).toContain(`${resource}/meta`)
+    expect(read).not.toContain(resource)
+  })
+
   it('merges a title changed elsewhere with text changed here', async () => {
     const synced = pages()
     await synced.ready
