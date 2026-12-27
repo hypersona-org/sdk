@@ -4,6 +4,7 @@
  * (THU-848). One list per sync, shared by all its tabs, next to the device copy and removed with it.
  */
 import type { StorageAdapter } from '@tanstack/offline-transactions'
+import type { Rest } from './client.js'
 import type { FailedWrite, Folder, KeptConflict, Row } from './sync.js'
 
 const VERSION = 1
@@ -23,12 +24,25 @@ export type Redo<T> =
   | { type: 'update', key: string, patch: Patch }
   | { type: 'delete', key: string }
 
+/** A change of the same batch that was not sent, because one before it was refused. */
+export interface Later<T> {
+  redo: Redo<T>
+  /** The idempotency key it had: it was not refused, and an earlier try or another tab may have stored it with this one. */
+  id: string
+  /** The new row as it was sent with that key, when it was changed since: the server takes a key for one request only. */
+  first?: Row<T>
+  /** What it was made on, for a change to a stored row: the whole row for a delete, else the properties it changes. */
+  seen?: { data: Record<string, unknown>, rest?: Rest }
+}
+
 /** A refused write, or a conflict that kept the stored value. */
 export interface Kept<T> {
   id: string
   failures: FailedWrite<T>[]
   /** What `retry` does. Empty when there is nothing to send again. */
   redo: Redo<T>[]
+  /** What `retry` does after that. */
+  later?: Later<T>[]
   conflict?: { key: string, kind: KeptConflict<T>['kind'], mine: Patch }
   /** The refused change, by its id in the outbox. */
   change?: string
