@@ -7,7 +7,7 @@
 import { atForm, choiceNamed, compatibleWith, kindOf, sameVersion } from './shape-iri.js'
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad, Quad_Object } from 'n3'
-import { adopting, homeContainer, inParallel, type Client, type Collection, type Entity, type HomeFolder, type ListOptions } from './client.js'
+import { adopting, homeContainer, inParallel, storageOf, type Client, type Collection, type Entity, type HomeFolder, type ListOptions } from './client.js'
 import { folderTitles } from './plural.js'
 import type { CreateOptions, Fetched, Member } from './lws.js'
 import { LwsError } from './lws.js'
@@ -58,7 +58,7 @@ interface Versions {
 /** Reads and writes files of `kind` as entities. The `etag` of an entity covers the body and the metadata. */
 export async function fileCollection<D>(client: Client, kind: FileKind<D>, options: FileCollectionOptions = {}): Promise<Collection<FileData<D>>> {
   const { lws } = client
-  const storage = await lws.storage(client.base, client.persona)
+  const storage = await storageOf(lws, client.base, client.persona)
   const folder: HomeFolder = options.anywhere ? { container: storage.root } : await homeContainer(lws, storage, kind.iri, folderTitles(kind.name, options.container), noContexts)
   return files(client, kind, {
     container: folder.container,
