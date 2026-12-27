@@ -76,6 +76,29 @@ await todos.ready
 todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 ```
 
+## Act while the person is away (a service)
+
+A server of yours, such as one that writes a digest each morning, can work on a person's data with nobody signed in. It signs in with its own key, once the person allowed that. [Work while the person is away](https://developer.hypersona.org/how-to/sign-in-as-a-service/) shows every step; in short:
+
+1. Host your [client ID document](https://developer.hypersona.org/reference/client-id-document/) yourself, and add its own address as `id` and your public key under `authentication`.
+2. Ask when the person connects: pass `whileAway: true` next to `access` to `OAuthSession`. The connect screen then has a step with the switch "Works while you're away". Finish the connection on your server and keep `connection().storage`. Never take a storage address from a browser: your server would work on the data of whoever's address it was given.
+3. Read and write with a `ServiceSession`:
+
+```js
+import { ServiceSession, createClient } from '@hypersona-org/sdk'
+
+const session = new ServiceSession({
+  issuer: 'https://app.hypersona.org',
+  clientId: 'https://digest.example/client.json', // your client ID document
+  storage,                                        // connection().storage, kept when the person connected
+  key: privateJwk,                                // P-256 or P-384, from your server's secret store
+  keyId: 'key-1',                                 // the key's id in the document: https://digest.example/client.json#key-1
+})
+const client = createClient({ storage, auth: session })
+```
+
+The session signs a one-minute token, exchanges it for a 5-minute token to that one storage, and renews it when needed. It throws an `OAuthError` with code `invalid_grant` when the person did not allow this, stopped it, disconnected your app, or their access ended. One network address gets 60 tokens a minute, so when `error.status` is 429, wait and try that person again. Keep the private key on the server: never ship it to a browser.
+
 ## Use any kind from ShapeHub
 
 The package ships a binding for `todo` 1.0.0, enough for a first to-do. For a newer version, or any other kind, such as calendar events, the `hypersona` command line writes the types and the binding from what ShapeHub serves:
