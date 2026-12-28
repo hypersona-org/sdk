@@ -739,6 +739,103 @@ describe('offline-first sync (fixture server)', () => {
     expect(stored()).toHaveLength(3)
   })
 
+  it('says so too after the page is opened again, until each change is sent (THU-1363)', async () => {
+    const first = sync()
+    await first.ready
+    // Until the device copy is saved.
+    await new Promise(resolve => setTimeout(resolve, 250))
+    fake.offline = true
+    first.insert(milk)
+    first.insert({ ...milk, name: 'Buy bread' })
+    first.insert({ ...milk, name: 'Buy tea' })
+    await first.flush()
+    first.close()
+
+    const second = sync()
+    const heard: string[][] = []
+    const statuses = () => rows(second).map(row => second.status(row.key))
+    second.onStatus(() => heard.push(statuses()))
+    await second.ready
+    await until(() => second.pending() === 3 && rows(second).length === 3, 'the changes to be taken over')
+    expect(await flushes(second)).toBe(true)
+    expect(statuses()).toEqual(['waiting', 'waiting', 'waiting'])
+    expect(heard.at(-1)).toEqual(['waiting', 'waiting', 'waiting'])
+
+    fake.offline = false
+    second.retryNow()
+    await until(() => heard.at(-1)!.every(status => status === 'synced'), 'the app to hear that all are stored')
+    await second.flush()
+    expect(statuses()).toEqual(['synced', 'synced', 'synced'])
+    expect(stored()).toHaveLength(3)
+  })
+
+  it('tells the app so when the browser knows, as the page opens, that the device is offline', async () => {
+    const online = new Online()
+    online.isOnline = () => false
+    const first = sync({ onlineDetector: online })
+    await first.ready
+    await new Promise(resolve => setTimeout(resolve, 250))
+    first.insert(milk)
+    await first.flush()
+    first.close()
+
+    const second = sync({ onlineDetector: online })
+    let heard: string[] = []
+    second.onStatus(() => heard = rows(second).map(row => second.status(row.key)))
+    await until(() => heard.length > 0, 'the app to hear of the change')
+    expect(heard).toEqual(['waiting'])
+  })
+
+  it('answers flush() only when the outbox holds a change made while others wait', async () => {
+    let isSlow = false
+    const slow = {
+      get: (key: string) => outbox.get(key),
+      set: async (key: string, value: string) => {
+        if (isSlow) await new Promise(resolve => setTimeout(resolve, 100))
+        await outbox.set(key, value)
+      },
+      delete: (key: string) => outbox.delete(key),
+      keys: () => outbox.keys(),
+      clear: () => outbox.clear(),
+    }
+    const synced = sync({ outbox: slow })
+    await synced.ready
+    fake.offline = true
+    synced.insert(milk)
+    await synced.flush()
+    isSlow = true
+    synced.insert({ ...milk, name: 'Buy bread' })
+    await synced.flush()
+    expect(outboxed()).toBe(2)
+  })
+
+  it('says saving again for a change that is sent after one that waited', async () => {
+    const synced = sync()
+    await synced.ready
+    fake.offline = true
+    synced.insert(milk)
+    await synced.flush()
+    fake.offline = false
+    synced.retryNow()
+    await until(() => synced.pending() === 0, 'the first stored')
+
+    const later = synced.insert({ ...milk, name: 'Buy bread' })
+    expect(synced.status(later.key)).toBe('saving')
+    await synced.flush()
+    expect(synced.status(later.key)).toBe('synced')
+  })
+
+  it('says saving, not waiting, in a tab without an outbox', async () => {
+    const online = new Online()
+    online.isOnline = () => false
+    const synced = sync({ onlineDetector: online, leaderElection: follower })
+    await synced.ready
+    fake.stall = request => request.method === 'POST'
+    const row = synced.insert(milk)
+    await new Promise(resolve => setTimeout(resolve, 50))
+    expect(synced.status(row.key)).toBe('saving')
+  })
+
   it('says that a change is waiting when the browser knows that the device is offline', async () => {
     const online = new Online()
     let isOnline = false
