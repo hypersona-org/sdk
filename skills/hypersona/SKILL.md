@@ -205,6 +205,25 @@ session.addEventListener('persona-changed', () => { /* clear lists and caches of
 
 Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (shared devices). `start({ review: true })` lets the person change what the app may do. `disconnect()` signs out at once, asks the server in the background to revoke the tokens, and forgets the persona too, also when a refresh or `complete()` is still waiting (that `complete()` rejects with `no_pending_authorization`); after a lost connection use `disconnect({ keepPersona: true })` so the person comes back to the same persona.
 
+**An app in several personas.** Most apps need one persona. An app that shows several side by side, such as a calendar with work and home in it, passes `multiplePersonas: true`. That needs `access` with the kinds it asks for, and no `resource`. `session.personas()` then gives an entry `{ storage, name?, auth, visit }` for each persona the app is connected to. An entry is what `createClient` takes:
+
+```js
+const session = new OAuthSession({ issuer, clientId, redirectUri, store: localStorage, access, multiplePersonas: true })
+
+for (const persona of session.personas()) {
+  const todos = await createClient(persona).shape(todoShape)      // the to-dos of that persona alone
+}
+```
+
+- Each persona has tokens of its own, in `auth`, that open no other storage. Switching is choosing another entry and sends nothing.
+- `session.start({ persona: 'ask' })` opens the page where the person adds a persona. One they leave out there stays connected: they turn the app off in Hypersona.
+- `personas-changed` fires when the list changes: `detail.added` holds entries, `detail.removed` the storage of a persona that the person turned the app off in or that was signed out. A persona the person turned the app off in leaves at the first request there that answers `401`. Drop what you kept from that storage. Draw the list again on this event, also after `complete()`: when the server is busy, a persona can come in some seconds later.
+- How many the person can pick at once depends on the server. One that says `multiple_personas_supported` in its metadata shows a switch for each persona on the consent screen. https://app.hypersona.org does not offer that yet (December 2026): each approval there is for one persona, so the list starts with one entry. `start({ persona: 'ask' })` opens the page where the person switches the app to another persona, and the session adds that one and keeps the first. Write the app the same way for both, and label the button "Add a persona".
+- Say which persona an item is in, and put a new one in the persona on screen or one the person chose. Never write the same item to all of them.
+- A sync on each persona keeps its own copy on the device. Changes made elsewhere arrive at once in one persona at a time, because a page holds one event stream. The syncs of the others check every `refreshEvery` (30 seconds by default) and with `refresh()`.
+- The person may keep it at one, so the app has to work with a single entry. `connection()` is the first entry, and `disconnect()` signs out of all of them.
+- The list is of this device, not of one account. Someone else who signs in on the page adds their persona to it, next to the ones that were there. On a shared device call `disconnect()` before another person connects.
+
 `examples/connect.html`, next to this file, is a complete page: https://developer.hypersona.org/skill/examples/connect.html, or `node_modules/@hypersona-org/sdk/skills/hypersona/examples/connect.html` once the SDK is installed. `examples/client.json` beside it (https://developer.hypersona.org/skill/examples/client.json) is a client metadata document.
 
 ### A server that works while the person is away
@@ -442,7 +461,7 @@ if (back.searchParams.has('outcome')) {
 - Name only what the app's own grant reads; anything else refuses the whole ask with a plain 404. At most 20 things, 5 asks waiting and 30 an hour (429 with `retryAfter`).
 - Never take an email address: Hypersona writes to nobody an app picks. The way back says only `sent` or `cancelled`, never who or what.
 - What the app shared: `await client.sharedByMe()` lists the shares it started, read again each time (`to` only when the person kept the handle, so say "Shared with someone else" without it; `rights` are `look`, `change`, `add`, `remove`; no accepted state, gone after 44 days). What others share with the person: `await client.sharedWithMe()` answers `{ permission, shared: [{ storage, from: { handle }, things }] }` (handles in the two lists come without `@`, `findHandle` answers them with it); a collection or item may carry the sharer's `title` (show it as text, and have a fallback when it is absent). `permission` is false until the person lets the app see it; show "Turn on in Hypersona" then.
-- To open a shared storage, give it a visit token: `const other = createClient({ storage, auth: session.visit(storage) })`. Reads, and changes where the sharer allowed them, go through it; a stopped share closes the next read with a 404, and signing out ends the visit. Read a shared list with `other.shape(Todo, { anywhere: true }).in(collection)`: a plain `other.shape(Todo)` looks for a home folder on their storage and answers 404.
+- To open a shared storage, give it a visit token: `const other = createClient({ storage, auth: session.visit(storage) })`. Reads, and changes where the sharer allowed them, go through it; a stopped share closes the next read with a 404, and signing out ends the visit. With `multiplePersonas` use the entry's own `persona.visit(storage)` with what `createClient(persona).sharedWithMe()` lists. Read a shared list with `other.shape(Todo, { anywhere: true }).in(collection)`: a plain `other.shape(Todo)` looks for a home folder on their storage and answers 404.
 
 ## Check your work
 

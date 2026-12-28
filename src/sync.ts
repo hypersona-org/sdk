@@ -190,6 +190,7 @@ export interface SyncOptions<T> {
   /**
    * Hears changes made elsewhere as they happen, over the storage's event stream (`EventStreamSubscription`), and reads
    * them at once. The syncs of one client share one stream, and one tab of the browser holds it and tells the others.
+   * Of the personas an app works in side by side (`multiplePersonas`), one is live at a time.
    * While a tab holds no stream, its checks of `refreshEvery` go on. Default true; a server that offers no event stream is checked every
    * `refreshEvery`.
    */
