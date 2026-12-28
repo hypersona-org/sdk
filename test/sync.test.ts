@@ -705,6 +705,77 @@ describe('offline-first sync (fixture server)', () => {
     expect(stored()).toHaveLength(1)
   })
 
+  /** Whether `flush()` answers within half a second. */
+  const flushes = (synced: Synced<Todo>) => Promise.race([
+    synced.flush().then(() => true),
+    new Promise<boolean>(resolve => setTimeout(() => resolve(false), 500)),
+  ])
+
+  // The outbox sends one change at a time, so the second is never tried while the first waits (THU-1346).
+  it('says that a change behind one that waits is waiting too, and flush() answers', async () => {
+    const synced = sync()
+    await synced.ready
+    fake.offline = true
+    const first = synced.insert(milk)
+    const second = synced.insert({ ...milk, name: 'Buy bread' })
+    const heard: string[] = []
+    synced.onStatus(() => heard.push(synced.status(second.key)))
+
+    expect(await flushes(synced)).toBe(true)
+    expect([synced.status(first.key), synced.status(second.key)]).toEqual(['waiting', 'waiting'])
+    expect(heard.at(-1)).toBe('waiting')
+    // One made while the others wait: flush() answers once the outbox holds it, so a page may close then.
+    const third = synced.insert({ ...milk, name: 'Buy tea' })
+    expect(synced.status(third.key)).toBe('waiting')
+    expect(await flushes(synced)).toBe(true)
+    expect(outboxed()).toBe(3)
+
+    fake.offline = false
+    synced.retryNow()
+    await until(() => synced.pending() === 0, 'all three stored')
+    await synced.flush()
+    expect([first, second, third].map(row => synced.status(row.key))).toEqual(['synced', 'synced', 'synced'])
+    expect(heard.at(-1)).toBe('synced')
+    expect(stored()).toHaveLength(3)
+  })
+
+  it('says that a change is waiting when the browser knows that the device is offline', async () => {
+    const online = new Online()
+    let isOnline = false
+    online.isOnline = () => isOnline
+    const synced = sync({ onlineDetector: online })
+    const row = synced.insert(milk)
+    let heard = synced.status(row.key)
+    synced.onStatus(() => heard = synced.status(row.key))
+
+    expect(await flushes(synced)).toBe(true)
+    expect(heard).toBe('waiting')
+    expect(synced.status(row.key)).toBe('waiting')
+    expect(outboxed()).toBe(1)
+    expect(stored()).toHaveLength(0)
+
+    isOnline = true
+    online.notifyOnline()
+    await until(() => synced.status(row.key) === 'synced', 'synced')
+    expect(stored()).toHaveLength(1)
+  })
+
+  it('sends the change behind one that is refused for good after it waited', async () => {
+    const synced = sync()
+    await synced.ready
+    fake.offline = true
+    const first = synced.insert(milk)
+    const second = synced.insert({ ...milk, name: 'Buy bread' })
+    await synced.flush()
+
+    fake.refuse = request => request.body?.includes('Buy milk') ? { status: 422 } : undefined
+    fake.offline = false
+    synced.retryNow()
+    await until(() => synced.pending() === 0, 'both decided')
+    await synced.flush()
+    expect([synced.status(first.key), synced.status(second.key)]).toEqual(['failed', 'synced'])
+  })
+
   // A reload while a write is under way: the outbox keeps it, and the next page sends it as soon as the executor
   // starts, before the device copy is read. It must still reach the server (seen in the app scenarios, 21 Nov 2026).
   it('sends a delete that was under way when the page closed, once the page opens again', async () => {
