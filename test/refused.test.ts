@@ -1589,7 +1589,7 @@ describe('a refused change with a later one of the same row waiting (THU-1344)',
   const stored = (resource: string) => JSON.parse((fake.resources.get(resource) as { body: string }).body) as Todo
 
   /** Two rows changed in one batch, and then the first one again, all offline. The server refuses the batch. */
-  async function refusedBatch(reloads: boolean, then: (synced: Synced<Todo>, key: string) => void, elsewhere = false) {
+  async function refusedBatch(reloads: boolean, then: (synced: Synced<Todo>, key: string) => void, { elsewhere = false, losesFirst = false } = {}) {
     const { synced, key } = await withRow()
     const resource = documents()[0]![0]
     const eggs = synced.insert({ ...milk, name: 'Buy eggs' })
@@ -1605,8 +1605,9 @@ describe('a refused change with a later one of the same row waiting (THU-1344)',
     await pause(100)
     if (reloads) synced.close()
     if (elsewhere) fake.update(resource, JSON.stringify({ ...stored(resource), name: 'Buy rice milk' }))
-    let refusals = 0
-    connection = body => body.includes('Buy soy milk') && refusals++ === 0 ? 'refuse' : undefined
+    // Lost on the way first: a page that is opened again has then read its rows before the refusal.
+    const answers: ('drop' | 'refuse')[] = losesFirst ? ['drop', 'refuse'] : ['refuse']
+    connection = body => body.includes('Buy soy milk') ? answers.shift() : undefined
     fake.offline = false
     const page = reloads ? tab() : synced
     await page.ready
@@ -1637,7 +1638,7 @@ describe('a refused change with a later one of the same row waiting (THU-1344)',
     })
 
     it('sends the rest of the batch when the later change lost to one made elsewhere', async () => {
-      const { page, key, resource } = await refusedBatch(reloads, (synced, row) => synced.update(row, { name: 'Buy oat milk' }), true)
+      const { page, key, resource } = await refusedBatch(reloads, (synced, row) => synced.update(row, { name: 'Buy oat milk' }), { elsewhere: true })
       await allSent(page)
       expect(saved()).toEqual(['Buy rice milk', 'Buy six eggs'])
       expect(stored(resource).endTime).toBe(endTime)
@@ -1657,6 +1658,58 @@ describe('a refused change with a later one of the same row waiting (THU-1344)',
       await allSent(page)
       expect(saved()).toEqual(['Buy six eggs', 'Buy soy milk'])
       expect(page.failures()).toEqual([])
+    })
+
+    it('keeps the newest value of both rows, when a later batch changed them too', async () => {
+      const { page, key, other } = await refusedBatch(reloads, (synced, row) => {
+        const [second] = [...synced.rows.values()].filter(({ data }) => data.name === 'Buy six eggs')
+        synced.batch(() => {
+          synced.update(row, { name: 'Buy oat milk' })
+          synced.update(second!.key, { name: 'Buy ten eggs' })
+        })
+      }, { losesFirst: true })
+      await until(() => {
+        page.retryNow()
+        return saved().join() === 'Buy oat milk,Buy ten eggs' && page.pending() === 0
+      }, 'the later batch')
+      await pause(300)
+      expect(saved()).toEqual(['Buy oat milk', 'Buy ten eggs'])
+      expect([page.status(key), page.status(other)]).toEqual(['synced', 'synced'])
+      expect(page.failures()).toEqual([])
+    })
+
+    it.each<[string, (synced: Synced<Todo>, made: string) => void, string[]]>([
+      ['removed', (synced, made) => synced.remove(made), ['Buy oat milk']],
+      ['changed', (synced, made) => synced.update(made, { name: 'Buy ten eggs' }), ['Buy oat milk', 'Buy ten eggs']],
+    ])('follows a new row of the batch that was %s since', async (_what, change, wanted) => {
+      const { synced, key } = await withRow()
+      fake.offline = true
+      let made = ''
+      synced.batch(() => {
+        synced.update(key, { name: 'Buy soy milk' })
+        made = synced.insert({ ...milk, name: 'Buy six eggs' }).key
+      })
+      synced.update(key, { name: 'Buy oat milk' })
+      change(synced, made)
+      await pause(100)
+      if (reloads) synced.close()
+      let refusals = 0
+      connection = body => body.includes('Buy soy milk') && refusals++ === 0 ? 'refuse' : undefined
+      fake.offline = false
+      const page = reloads ? tab() : synced
+      await page.ready
+      page.retryNow()
+      await until(() => page.pending() === 0 && saved().includes('Buy oat milk'), 'all to be sent')
+      await pause(400)
+      expect(saved()).toEqual(wanted)
+      expect(page.failures()).toEqual([])
+    })
+
+    it('is not over before the rest is sent or is on the device', async () => {
+      const { page } = await refusedBatch(reloads, (synced, row) => synced.update(row, { name: 'Buy oat milk' }))
+      await until(() => saved().includes('Buy oat milk'), 'the later change')
+      await page.flush()
+      expect(saved()).toEqual(['Buy oat milk', 'Buy six eggs'])
     })
 
     it('asks about both, when a later change of the row lost too', async () => {
