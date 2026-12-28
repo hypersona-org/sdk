@@ -924,6 +924,81 @@ describe('a batch that leaves one of its rows as it was (THU-1342)', () => {
   })
 })
 
+describe('an app that decides at once, in onStatus (THU-1339)', () => {
+  /** Changes the row while the device is offline, and answers the page that sends it: this one, or the next. */
+  async function changedOffline(reloads: boolean, change: (synced: Synced<Todo>, key: string) => void) {
+    const { synced, key } = await withRow()
+    const resource = documents()[0]![0]
+    fake.offline = true
+    change(synced, key)
+    await pause(100)
+    if (!reloads) return { page: synced, key, resource }
+    synced.close()
+    return { page: tab(), key, resource }
+  }
+  /** Sends what waits, and calls `decide` the first time that `isTold`, from the listener itself. */
+  async function decideAtOnce(page: Synced<Todo>, isTold: () => boolean, decide: () => void) {
+    let once = false
+    page.onStatus(() => {
+      if (once || !isTold()) return
+      once = true
+      decide()
+    })
+    fake.offline = false
+    await page.ready
+    page.retryNow()
+    await until(() => once, 'the app to be told')
+    await pause(300)
+    await page.flush()
+  }
+  const changedElsewhere = (resource: string) =>
+    fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body) as Todo, name: 'Buy rice milk', actionStatus: 'CompletedActionStatus' }))
+
+  it.each([[false], [true]])('retry sends a refused change again (made by an earlier page: %s)', async (reloads) => {
+    const { page, key } = await changedOffline(reloads, (synced, row) => synced.update(row, { name: 'Buy oat milk' }))
+    refuse('PUT')
+    await decideAtOnce(page, () => page.failure(key) !== undefined, () => {
+      allow()
+      page.retry(key)
+    })
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(page.failures()).toEqual([])
+  })
+
+  it.each([[false], [true]])('retry sends a refused batch again, with its removal (made by an earlier page: %s)', async (reloads) => {
+    const { page, key } = await changedOffline(reloads, (synced, row) => {
+      const bread = synced.insert({ ...milk, name: 'Buy bread' })
+      synced.batch(() => {
+        synced.update(row, { name: 'Buy oat milk' })
+        synced.remove(bread.key)
+      })
+    })
+    refuse('PUT')
+    await decideAtOnce(page, () => page.failure(key) !== undefined, () => {
+      allow()
+      page.retry(key)
+    })
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(page.failures()).toEqual([])
+  })
+
+  it.each([[false], [true]])('useMine stores all of a change that lost (made by an earlier page: %s)', async (reloads) => {
+    const { page, key, resource } = await changedOffline(reloads, (synced, row) => synced.update(row, { name: 'Buy oat milk' }))
+    changedElsewhere(resource)
+    await decideAtOnce(page, () => page.conflict(key) !== undefined, () => page.useMine(key))
+    expect(JSON.parse(fake.resources.get(resource)!.body)).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
+    expect(page.conflict(key)).toBeUndefined()
+  })
+
+  it.each([[false], [true]])('useMine removes a row that changed elsewhere (removed by an earlier page: %s)', async (reloads) => {
+    const { page, key, resource } = await changedOffline(reloads, (synced, row) => synced.remove(row))
+    changedElsewhere(resource)
+    await decideAtOnce(page, () => page.conflict(key) !== undefined, () => page.useMine(key))
+    expect(saved()).toEqual([])
+    expect(page.conflict(key)).toBeUndefined()
+  })
+})
+
 describe('a kept conflict, after a reload', () => {
   /** Someone else changes the name while this device does too. */
   async function inConflict() {

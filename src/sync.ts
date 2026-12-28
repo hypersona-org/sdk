@@ -1573,14 +1573,21 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     else remove(redo.key)
   }
 
-  /** Rows to retry once nothing of them is being sent. */
-  const again = new Set<string>()
+  /** What to do for rows once nothing of them is being sent, by the key the app gave. */
+  const again = new Map<string, () => void>()
   /** One timer for all of them: a timer for each would start as many again for every row that waits. */
   let asking: ReturnType<typeof setTimeout> | undefined
   const retryAgain = () => {
-    const keys = [...again]
+    const all = [...again.values()]
     again.clear()
-    if (!closed) keys.forEach(retry)
+    if (!closed) all.forEach(one => one())
+  }
+  /** For a change of an earlier page or another tab, which is not counted as queued here. */
+  const askAgain = () => {
+    asking ??= setTimeout(() => {
+      asking = undefined
+      retryAgain()
+    }, 100)
   }
 
   /** Whether what was to be made is stored, as when another tab sent it again. */
@@ -1596,6 +1603,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return redo.type === 'folder' && folders.has(current(redo.folder.key))
   }
 
+  /** Whether the refused change of an earlier page is still on the screen: made again now, it would change nothing (THU-1339). */
+  const isLeaving = ({ change }: Kept<T>): boolean => change !== undefined && others.has(`tx:${change}`)
+
   const retry = (given: string) => {
     const kept = failures.get(current(given))?.kept
     if (kept === undefined) return
@@ -1604,16 +1614,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const keys = [...failures].filter(([, failed]) => failed.kept === kept).map(([key]) => key)
     // `onStatus` tells of a refusal a moment before the refused change is off the screen.
     if (keys.some(key => queued.has(key))) {
-      again.add(given)
+      again.set(given, () => retry(given))
       return
     }
-    // Likewise one of an earlier page, which is not counted as queued here.
-    if ([...redo, ...later.map(one => one.redo)].some(isBeingSent)) {
-      again.add(given)
-      asking ??= setTimeout(() => {
-        asking = undefined
-        retryAgain()
-      }, 100)
+    // Likewise one of an earlier page.
+    if (isLeaving(kept) || [...redo, ...later.map(one => one.redo)].some(isBeingSent)) {
+      again.set(given, () => retry(given))
+      askAgain()
       return
     }
     const isGone = (redo: Redo<T>) => (redo.type === 'update' || redo.type === 'delete') && !rows.has(current(redo.key))
@@ -2321,6 +2328,26 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     transact([key], () => rows.delete(key), again)
   }
 
+  const useMine = (given: string) => {
+    const key = current(given)
+    const kept = conflicts.get(key)
+    if (kept === undefined) return
+    // `onStatus` tells of a conflict a moment before this device's change is off the screen: what is made again then
+    // changes nothing, and would be lost (THU-1339).
+    const shown = rows.get(key)?.data as Record<string, unknown> | undefined
+    const isShown = kept.kind === 'delete' ? shown === undefined : shown !== undefined && Object.entries(kept.mine).some(([name, value]) => same(shown[name], value))
+    if (isShown && (queued.has(key) || others.size > 0)) {
+      again.set(given, () => {
+        // Not a later conflict, which the person has not seen.
+        if (conflicts.get(current(given)) === kept) useMine(given)
+      })
+      if (!queued.has(key)) askAgain()
+      return
+    }
+    if (kept.kind === 'delete') remove(key, { decided: true })
+    else update(key, kept.mine)
+  }
+
   // ---- Freshness --------------------------------------------------------------------------------------------------
 
   const every = options.refreshEvery ?? 30_000
@@ -2587,13 +2614,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return failed && shownFailure(key, failed)
     },
     failures: () => [...failures].map(([key, failed]) => shownFailure(key, failed)),
-    useMine(given) {
-      const key = current(given)
-      const kept = conflicts.get(key)
-      if (kept === undefined) return
-      if (kept.kind === 'delete') remove(key, { decided: true })
-      else update(key, kept.mine)
-    },
+    useMine,
     retry,
     dismiss: given => cleared(current(given)),
     onStatus(listener) {
