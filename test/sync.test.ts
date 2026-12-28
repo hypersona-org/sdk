@@ -2337,6 +2337,26 @@ describe('offline-first sync (fixture server)', () => {
     await synced.disconnect()
   })
 
+  it('leaves no waiting change on the device after disconnect, also when one of them cannot be read', async () => {
+    const synced = sync()
+    await synced.ready
+    fake.offline = true
+    synced.insert(milk)
+    synced.insert({ ...milk, name: 'Call the vet' })
+    const waiting = () => [...outbox.values.keys()].filter(key => key.includes('tx:'))
+    await until(() => waiting().length === 2, 'the writes kept')
+    const [unreadable] = waiting()
+    const get = outbox.get.bind(outbox)
+    vi.spyOn(outbox, 'get').mockImplementation(async (key) => {
+      if (key === unreadable) throw new DOMException('Failed to read large IndexedDB value', 'UnknownError')
+      return get(key)
+    })
+
+    await synced.disconnect()
+
+    expect([...outbox.values.keys()]).toEqual([])
+  })
+
   it('removes the device copy, a pending write and the remembered address on disconnect, and only its own', async () => {
     const kept = new Map<string, string>()
     const remember = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) }
@@ -3204,6 +3224,34 @@ describe('a second tab of the app, offline', () => {
     await until(() => reloaded.pending() === 0, 'the writes to be stored')
     expect(saved()).toEqual(['Buy soy milk'])
     expect(reloaded.failure(row.key)).toBeUndefined()
+  })
+
+  it('shows the last of the edits of one millisecond after a reload without a network', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    const row = before.insert(milk)
+    before.update(row.key, { name: 'Buy oat milk' })
+    before.update(row.key, { name: 'Buy soy milk' })
+    await until(() => outboxed() === 3, 'the writes kept')
+    before.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // A browser gives the changes back sorted by a random id: here the later one first.
+    const kept = [...outbox.values].reverse()
+    outbox.values.clear()
+    kept.forEach(([key, change]) => outbox.values.set(key, JSON.stringify({ ...JSON.parse(change) as object, createdAt: '2026-11-17T16:00:00.000Z' })))
+
+    const reloaded = tab()
+    await reloaded.ready.catch(() => undefined)
+    await until(() => names(reloaded).length === 1, 'the row')
+    expect(names(reloaded)).toEqual(['Buy soy milk'])
+
+    fake.offline = false
+    await until(() => {
+      reloaded.retryNow()
+      return reloaded.pending() === 0
+    }, 'the writes to be stored')
+    expect(saved()).toEqual(['Buy soy milk'])
   })
 
   it('keeps that order when a change had a failed try in between, and the app opens once more', async () => {
