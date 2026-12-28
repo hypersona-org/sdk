@@ -719,7 +719,10 @@ export interface ConnectedPersona {
   name?: string
   /** The tokens for this storage, and for no other. */
   auth: TokenSource
-  /** As `OAuthSession.visit`: the tokens for a storage that shares something with this persona. */
+  /**
+   * As `OAuthSession.visit`, with the access the app has in this persona. People share with the person and not with one
+   * persona, so every entry can list the same thing.
+   */
   visit(storage: string): VisitSource
 }
 
