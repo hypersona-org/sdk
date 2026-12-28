@@ -38,6 +38,8 @@ export interface Later<T> {
   redo: Redo<T>
   /** The idempotency key it had: it was not refused, and an earlier try or another tab may have stored it with this one. */
   id: string
+  /** When the person made it. An entry of an earlier SDK does not tell. */
+  made?: number
   /** The new row as it was sent with that key, when it was changed since: the server takes a key for one request only. */
   first?: Row<T>
   /**
@@ -64,6 +66,11 @@ export interface Kept<T> {
   /** What `retry` does after that. */
   later?: Later<T>[]
   conflict?: { key: string, kind: KeptConflict<T>['kind'], mine: Patch } & About<T>
+  /**
+   * When the person made the change that was refused or is asked about, to tell a later change of the row from an earlier
+   * one. Sending it again leaves that as it is. An entry of an earlier SDK does not tell.
+   */
+  made?: number
   /** The versions of the rows that `redo` removes, by key. An entry of an earlier SDK has none. */
   etags?: Record<string, string>
   /** The refused change, by its id in the outbox. */
