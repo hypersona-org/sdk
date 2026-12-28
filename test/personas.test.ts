@@ -351,6 +351,7 @@ describe('adding and losing a persona (fake OP)', () => {
     { others: 'none', chosen: [PERSONAL, WORK] },
     { others: 'one more', chosen: [PERSONAL, WORK, CLUB] },
   ])('keeps the persona when two tabs without Web Locks take it with the same approval, and $others waits', async ({ chosen }) => {
+    vi.stubGlobal('navigator', {})
     const { op, session } = setup([PERSONAL, WORK])
     await connect(op, session())
     const earlier = [...op.refreshTokens.keys()]
@@ -673,6 +674,7 @@ describe('asking for the rest of an approval (fake OP)', () => {
   })
 
   it('asks twice at most between two tabs without Web Locks, since a third time would end every connection', async () => {
+    vi.stubGlobal('navigator', {})
     const { op, session, clock } = setup([PERSONAL, WORK, CLUB])
     let arrive = () => {}
     const slow = new Promise<void>((resolve) => { arrive = resolve })
