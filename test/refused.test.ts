@@ -1749,3 +1749,89 @@ describe('a refused change with a later one of the same row waiting (THU-1344)',
     })
   })
 })
+
+describe('a later change after a refused one, when someone else changed the row (THU-1347)', () => {
+  const endTime = '2026-12-05T08:00:00.000Z'
+  const stored = (resource: string) => JSON.parse((fake.resources.get(resource) as { body: string }).body) as Todo
+
+  /** Two changes of one row made offline, of which the first is refused. The page reads what someone else stored first. */
+  async function changedMeanwhile(first: Partial<Todo>, theirs: Partial<Todo>) {
+    const { synced, key } = await withRow()
+    const resource = documents()[0]![0]
+    fake.offline = true
+    synced.update(key, first)
+    synced.update(key, { name: 'Buy oat milk' })
+    await pause(100)
+    fake.update(resource, JSON.stringify({ ...stored(resource), ...theirs }))
+    let refusals = 0
+    connection = () => refusals++ === 0 ? 'refuse' : undefined
+    fake.offline = false
+    await synced.refresh()
+    synced.retryNow()
+    await until(() => refusals > 0 && synced.pending() === 0, 'all to be sent')
+    await pause(200)
+    return { synced, key, resource }
+  }
+
+  it('leaves their value of another property', async () => {
+    const { synced, key, resource } = await changedMeanwhile({ name: 'Buy soy milk' }, { endTime })
+    expect(stored(resource)).toMatchObject({ name: 'Buy oat milk', endTime })
+    expect(synced.conflict(key)).toBeUndefined()
+    expect(synced.failures()).toEqual([])
+  })
+
+  it('asks about a property that both changed, and stores the rest', async () => {
+    const { synced, key, resource } = await changedMeanwhile({ endTime }, { name: 'Buy rice milk' })
+    expect(stored(resource)).toMatchObject({ name: 'Buy rice milk', endTime })
+    expect(synced.conflict(key)?.mine).toEqual({ name: 'Buy oat milk' })
+  })
+  /** Two rows changed together, of which the second is refused, and then more changes of the row that is not. */
+  async function changedTogether(isFirst: boolean, more: Partial<Todo>[], { theirs, isReopened = false }: { theirs?: Partial<Todo>, isReopened?: boolean } = {}) {
+    const row = await withRow()
+    const { key } = row
+    let { synced } = row
+    const other = synced.insert({ ...milk, name: 'Buy bread' }).key
+    await until(() => synced.pending() === 0, 'the second row')
+    const resource = synced.rows.get(synced.currentKey(key))!.resource!
+    await pause(300)
+    const refusedKey = synced.currentKey(other)
+    fake.offline = true
+    synced.batch(() => {
+      if (isFirst) synced.update(key, { name: 'Buy soy milk' })
+      synced.update(refusedKey, { name: 'Refused' })
+      if (!isFirst) synced.update(key, { name: 'Buy soy milk' })
+    })
+    for (const change of more) synced.update(key, change)
+    await pause(100)
+    if (theirs !== undefined) fake.update(resource, JSON.stringify({ ...stored(resource), ...theirs }))
+    let refusals = 0
+    connection = body => body.includes('Refused') && refusals++ === 0 ? 'refuse' : undefined
+    if (isReopened) synced.close()
+    fake.offline = false
+    if (isReopened) synced = await reload(synced)
+    await synced.refresh()
+    synced.retryNow()
+    await until(() => refusals > 0 && synced.pending() === 0, 'all to be sent')
+    await pause(200)
+    return { synced, key: synced.currentKey(key), resource }
+  }
+
+  it.each([false, true])('leaves their value when another row of the same batch was refused, opened again: %s', async (isReopened) => {
+    const { synced, key, resource } = await changedTogether(true, [{ actionStatus: 'CompletedActionStatus' }], { theirs: { endTime }, isReopened })
+    expect(stored(resource)).toMatchObject({ name: 'Buy soy milk', endTime, actionStatus: 'CompletedActionStatus' })
+    expect(synced.conflict(key)).toBeUndefined()
+  })
+
+  it.each([false, true])('asks when both changed the same property of such a row, opened again: %s', async (isReopened) => {
+    const mine = '2026-12-09T08:00:00.000Z'
+    const { synced, key, resource } = await changedTogether(true, [{ endTime: mine }], { theirs: { endTime }, isReopened })
+    expect(stored(resource)).toMatchObject({ name: 'Buy soy milk', endTime })
+    expect(synced.conflict(key)?.mine).toEqual({ endTime: mine })
+  })
+
+  it.each([false, true])('asks nothing about a value of their own that an earlier change took along, opened again: %s', async (isReopened) => {
+    const { synced, key, resource } = await changedTogether(false, [{ endTime }, { name: 'Buy oat milk' }], { isReopened })
+    expect(synced.conflict(key)).toBeUndefined()
+    expect(stored(resource)).toMatchObject({ name: 'Buy oat milk', endTime })
+  })
+})
