@@ -1308,19 +1308,23 @@ export class OAuthSession extends EventTarget implements TokenSource {
    * With `multiplePersonas` it signs out of every persona.
    */
   disconnect(options: { keepPersona?: boolean } = {}): void {
-    const { current, issuer } = this
+    const { current: held, issuer: known } = this
+    // Another tab may have renewed or replaced what this one holds. The store forgets that, so it ends here too.
+    if (this.stored) this.restore()
+    const { current, issuer = known, several } = this
     this.signOuts += 1
-    this.readSeveral()
-    const { several } = this
     this.forget(options.keepPersona === true)
-    if (current !== undefined && issuer !== undefined) this.revoke(issuer, current)
+    if (issuer !== undefined) {
+      if (current !== undefined) this.revoke(issuer, current)
+      if (held !== undefined && lasting(held) !== (current && lasting(current))) this.revoke(issuer, held)
+    }
     for (const { storage } of several) this.holder(storage).disconnect()
     this.announce()
   }
 
   private revoke(issuer: IssuerMetadata, { accessToken, refreshToken }: { accessToken?: string, refreshToken?: string }): void {
     const endpoint = issuer.revocationEndpoint
-    const token = refreshToken ?? accessToken
+    const token = lasting({ accessToken, refreshToken })
     if (endpoint === undefined || token === undefined) return
     // A refresh token revokes its whole family on the server, the access token with it.
     void revokeToken({
@@ -1603,6 +1607,11 @@ export class OAuthSession extends EventTarget implements TokenSource {
   }
 }
 
+/** The token to end a connection with: a refresh token ends its whole family at the server. */
+function lasting({ accessToken, refreshToken }: { accessToken?: string, refreshToken?: string }): string | undefined {
+  return refreshToken ?? accessToken
+}
+
 /** The folder of a storage, which every address in that storage starts with. */
 function folderOf(storage: string): string {
   return new URL('.', storage).href
@@ -1816,13 +1825,15 @@ export function bearerFetch(source: TokenSource, origin: string, inner: typeof f
     const headers = new Headers(init?.headers ?? (wrapped ? input.headers : undefined))
     headers.delete('Authorization')
     const ours = sameOrigin(url, target)
-    const holder = source.sourceFor?.(url) ?? source
+    // The address as it is sent: without `..`, and with the origin in lower case.
+    const address = ours ? new URL(url).href : url
+    const holder = source.sourceFor?.(address) ?? source
     const token = ours && holder.fresh !== undefined ? await holder.fresh() : holder.token()
     if (token !== undefined && ours) {
       headers.set('Authorization', `Bearer ${token}`)
     }
     const answer = await (wrapped ? inner(new Request(input, { ...init, headers })) : inner(url, { ...init, headers }))
-    if (answer.status === 401 && token !== undefined && ours) holder.refused?.(token, url)
+    if (answer.status === 401 && token !== undefined && ours) holder.refused?.(token, address)
     return answer
   }
 }

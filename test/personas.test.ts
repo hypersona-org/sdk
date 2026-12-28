@@ -442,6 +442,15 @@ describe('adding and losing a persona (fake OP)', () => {
     expect(await sent(thing)).toBeNull()
   })
 
+  it.each([`${BASE}/p/personal/../work/storage`, `${BASE.toUpperCase()}/p/work/storage`])('takes the token of the storage that %s leads to', async (address) => {
+    const { op, session } = setup([PERSONAL, WORK])
+    const app = session()
+    await connect(op, app)
+    const inner = vi.fn<typeof fetch>(async () => new Response(''))
+    await bearerFetch(app, BASE, inner)(address)
+    expect(new Headers(inner.mock.calls[0]![1]?.headers).get('Authorization')).toBe(`Bearer ${accessTokenFor('work')}`)
+  })
+
   it('visits what others share with each persona in the name of that persona', async () => {
     const { op, session } = setup([PERSONAL, WORK])
     const app = session()
@@ -580,6 +589,18 @@ describe('several personas across pages and tabs (fake OP)', () => {
     one.disconnect()
     expect(names(two)).toEqual([])
     expect(two.token()).toBeUndefined()
+  })
+
+  it('ends at the server what another tab connected, when this one signs out without having heard of it', async () => {
+    const { op, session } = setup([PERSONAL])
+    const [one, two] = [session(), session()]
+    await connect(op, one)
+    op.choose(PERSONAL, WORK)
+    await connect(op, two, { persona: 'ask' })
+    expect(op.live()).toEqual(['personal', 'work'])
+    one.disconnect()
+    await settled()
+    expect(op.live()).toEqual([])
   })
 
   it('takes over the connection an app had before it set the option', async () => {
