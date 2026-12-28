@@ -862,6 +862,68 @@ describe('a change the server refused, after a reload', () => {
   })
 })
 
+describe('a batch that leaves one of its rows as it was (THU-1342)', () => {
+  /** Whether `flush()` answers: it waits only for what is being sent. */
+  const answers = (synced: Synced<Todo>) => Promise.race([synced.flush().then(() => true), pause(1000).then(() => false)])
+  const cases: [string, (synced: Synced<Todo>, other: string) => string][] = [
+    ['a row that is added and removed again', (synced) => {
+      const { key } = synced.insert({ ...milk, name: 'Buy bread' })
+      synced.remove(key)
+      return key
+    }],
+    ['a change to what the row already says', (synced, other) => {
+      synced.update(other, { name: 'Buy eggs' })
+      return other
+    }],
+  ]
+
+  it.each(cases)('is refused: %s', async (_what, leave) => {
+    const { synced, key } = await withRow()
+    const other = synced.insert({ ...milk, name: 'Buy eggs' })
+    await until(() => synced.currentKey(other.key) !== other.key, 'the new key')
+    refuse('PUT')
+    let left = ''
+    synced.batch(() => {
+      synced.update(key, { name: 'Buy oat milk' })
+      left = leave(synced, synced.currentKey(other.key))
+    })
+    await failed(synced, key)
+    expect(await answers(synced)).toBe(true)
+    expect(synced.status(left)).toBe('synced')
+    expect(synced.failures().map(failure => failure.key)).toEqual([key])
+  })
+
+  it.each(cases)('waits for the network: %s', async (_what, leave) => {
+    const { synced, key } = await withRow()
+    const other = synced.insert({ ...milk, name: 'Buy eggs' })
+    await until(() => synced.currentKey(other.key) !== other.key, 'the new key')
+    fake.offline = true
+    let left = ''
+    synced.batch(() => {
+      synced.update(key, { name: 'Buy oat milk' })
+      left = leave(synced, synced.currentKey(other.key))
+    })
+    await until(() => synced.status(key) === 'waiting', 'the change to wait')
+    expect(await answers(synced)).toBe(true)
+    expect(synced.status(left)).toBe('synced')
+    fake.offline = false
+    synced.retryNow()
+    await isSynced(synced, key)
+    expect(saved()).toEqual(['Buy eggs', 'Buy oat milk'])
+  })
+
+  it('takes away the refusal of a row that the person changes back', async () => {
+    const { synced, key } = await withRow()
+    refuse('PUT')
+    synced.update(key, { name: 'Buy oat milk' })
+    await failed(synced, key)
+    synced.update(key, { name: 'Buy milk' })
+    expect(synced.status(key)).toBe('synced')
+    expect(synced.failures()).toEqual([])
+    await until(() => refusedKeys().length === 0, 'the device to forget it')
+  })
+})
+
 describe('a kept conflict, after a reload', () => {
   /** Someone else changes the name while this device does too. */
   async function inConflict() {

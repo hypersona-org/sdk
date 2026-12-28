@@ -2163,19 +2163,24 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return { ...(held !== undefined && (isStored || decided) ? { etag: held.etag } : {}), ...(before === undefined ? {} : { before }) }
   }
 
-  const transact = (keys: string[], change: (keys: string[]) => void, { retries = 1, replaces = [], idempotencyKey, ids, decided }: Again = {}) => {
+  const transact = (given: string[], change: (keys: string[]) => void, { retries = 1, replaces = [], idempotencyKey, ids, decided }: Again = {}) => {
     if (closed) throw new Error('This sync is closed')
     if (batched !== undefined) {
-      batched.push(...keys)
+      batched.push(...given)
       change(batched)
       return
     }
-    // A batch fills `keys` while it runs; a put-back starts it from an empty list again.
-    const given = keys.length
+    // A batch fills the list while it runs; a put-back starts it from an empty list again.
+    const isBatch = given.length === 0
     const addresses: [string, string][] = []
     const removals: [number, Removal][] = []
     const transaction = offlineTransaction({ metadata: { addresses, replaces, removals, order: ordered++, ...(ids === undefined ? {} : { ids }) }, ...(idempotencyKey === undefined ? {} : { idempotencyKey }) })
-    const { mutations } = transaction.mutate(() => change(keys))
+    const { mutations } = transaction.mutate(() => change(given))
+    const changed = new Set(mutations.map(mutation => String(mutation.key)))
+    // Not a row that a batch adds and removes again, or one that stays as it was: nothing of it is sent (THU-1342).
+    const keys = given.filter(key => changed.has(key))
+    const untouched = given.filter(key => !changed.has(key))
+    untouched.filter(key => !queued.has(key)).forEach(key => shownBefore.delete(key))
     addresses.push(...addressesIn(mutations))
     mutations.forEach((mutation, place) => {
       if (mutation.type === 'delete') removals.push([place, removalOf(mutation, decided)])
@@ -2186,7 +2191,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     countQueued(keys, 1)
     setStatus(keys, 'saving')
     // What was refused before stays on the device until the outbox holds this change, which takes its place.
-    replaces.push(...keys.flatMap(forget))
+    replaces.push(...given.flatMap(forget))
+    setStatus(untouched.filter(key => ['failed', 'conflict'].includes(statuses.get(key) ?? '')), 'synced')
     const kept = `tx:${transaction.id}`
     ownChanges.add(kept)
     const replaced = () => {
@@ -2236,7 +2242,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }
       // This relies on the outbox keeping the order of writes of a row: a later write is sent only after this one ended.
       // A batch is put back whole or not at all: replaying it would write an older value over a row changed since.
-      if (given === 0 && stuck.length !== keys.length) {
+      if (isBatch && stuck.length !== keys.length) {
         failed(`${errorText(error)}. Make the change again.`, [])
         return
       }
@@ -2249,9 +2255,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         if (closed) return
         unwritten.delete(kept)
         // A batch runs anew and makes its new rows under new keys: the earlier keys name nothing any more.
-        if (given === 0) setStatus(stuck, undefined)
+        if (isBatch) setStatus(stuck, undefined)
         try {
-          transact(given === 0 ? [] : [...stuck], change, { retries: retries - 1, replaces, ...(idempotencyKey === undefined ? {} : { idempotencyKey }), ...(ids === undefined ? {} : { ids }), ...(decided === undefined ? {} : { decided }) })
+          transact(isBatch ? [] : [...stuck], change, { retries: retries - 1, replaces, ...(idempotencyKey === undefined ? {} : { idempotencyKey }), ...(ids === undefined ? {} : { ids }), ...(decided === undefined ? {} : { decided }) })
         }
         catch {
           failed(errorText(error), mutations.map(redoOf))
