@@ -122,6 +122,7 @@ export interface FailedWrite<T = unknown> {
   /**
    * The row as this device wanted it, for an insert or an update. The rows show what is stored (a refused insert is
    * not there), so an app that keeps showing the change until the person decides shows this.
+   * It has what an earlier change of the row wanted too, when that was refused or in conflict: `retry` sends both.
    */
   wanted?: Row<T>
   /** The folder that was to be made, when the write was one of `addFolder`. */
@@ -437,8 +438,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Rows and folders the server stored since they were made here, keyed anew once no write of theirs is left. */
   const toRekey = new Set<string>()
 
-  /** By the key the row has here; `at` is where the device has it. */
-  const conflicts = new Map<string, KeptConflict<T> & { at: KeptKey, about: About<T> }>()
+  /** A question; `at` is where the device has it. */
+  type Asked = KeptConflict<T> & { at: KeptKey, about: About<T> }
+  /** By the key the row has here. */
+  const conflicts = new Map<string, Asked>()
   const failures = new Map<string, { failure: FailedWrite<T>, kept: Kept<T> }>()
   const listeners = new Set<() => void>()
   let rowHandles: Handles | undefined
@@ -1367,10 +1370,32 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (redo.type !== 'update' && redo.type !== 'delete') return { redo, id }
     const { data, rest } = mutation.original as Row<T>
     const seen = toAddresses(data as Record<string, unknown>)
-    if (redo.type === 'delete') return { redo, id, seen: { data: seen, ...(rest === undefined ? {} : { rest }) } }
-    const names = [...Object.keys(redo.patch.set), ...redo.patch.unset]
-    return { redo, id, seen: { data: Object.fromEntries(names.map(name => [name, seen[name]])) } }
+    const names = redo.type === 'delete' ? undefined : [...Object.keys(redo.patch.set), ...redo.patch.unset]
+    const before = beforeRefused(redo.key, data as Record<string, unknown>, names).map(toPatch)
+    return { redo, id, seen: {
+      data: names === undefined ? seen : Object.fromEntries(names.map(name => [name, seen[name]])),
+      ...(names === undefined && rest !== undefined ? { rest } : {}),
+      ...(before.length === 0 ? {} : { before }),
+    } }
   })
+
+  /**
+   * What properties of a row were before each earlier change of this device that was refused, or not sent after a refused
+   * one. The person can try such a change again later than this one, or drop it, and nobody else changed the row then
+   * (THU-1348).
+   */
+  const beforeRefused = (key: string, row: Record<string, unknown>, names?: string[]): Record<string, unknown>[] => {
+    const steps: Record<string, unknown>[] = []
+    let shown = row
+    for (const { wanted, base } of refusedUnder(current(key))) {
+      const undone = Object.keys(wanted).filter(name => (names?.includes(name) ?? true) && same(shown[name], wanted[name]))
+      if (undone.length === 0) continue
+      const step = Object.fromEntries(undone.map(name => [name, base[name]]))
+      steps.push(toAddresses(step))
+      shown = { ...shown, ...step }
+    }
+    return steps
+  }
 
   /** Whether the row is still as it was when a change that was not sent was made on it. */
   const isAsSeen = ({ redo, seen }: Later<T>): boolean => {
@@ -1381,8 +1406,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const row = rows.get(key) as Row<T> | undefined
     if (row === undefined || seen === undefined) return false
     const now = toAddresses(row.data as Record<string, unknown>)
-    if (redo.type === 'delete') return Object.keys(changedFrom(seen.data, now)).length === 0 && same(seen.rest, row.rest)
-    return [...Object.keys(redo.patch.set), ...redo.patch.unset].every(name => same(seen.data[name], now[name]))
+    const earlier = (seen.before ?? []).map(fromPatch)
+    const isSeen = (name: string) => same(seen.data[name], now[name]) || earlier.some(values => name in values && same(values[name], now[name]))
+    if (redo.type === 'delete') return Object.keys(changedFrom(seen.data, now)).every(isSeen) && same(seen.rest, row.rest)
+    return [...Object.keys(redo.patch.set), ...redo.patch.unset].every(isSeen)
   }
 
   /** A failure as the app sees it. */
@@ -1420,10 +1447,24 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     setStatus(keys, 'failed')
   }
 
-  /** Refuses a change that is sent now. What an earlier refusal of the row kept stays with it. */
+  /**
+   * What a question about a change of the row has, as a change to make again. A refusal of a later change takes it along,
+   * as a question takes along what was refused (THU-1348).
+   */
+  const askedOf = (key: string): Extract<Redo<T>, { type: 'update' }> | undefined => {
+    const asked = conflicts.get(key)
+    const now = stored.get(key)
+    if (asked?.kind !== 'update') return undefined
+    const patch = { type: 'update' as const, key, patch: toPatch(asked.mine) }
+    if (now === undefined || now.etag !== asked.about.etag) return patch
+    const theirs = toKeys(now.data) as Record<string, unknown>
+    return { ...patch, base: toPatch(Object.fromEntries(Object.keys(asked.mine).map(name => [name, theirs[name]]))) }
+  }
+
+  /** Refuses a change that is sent now. What an earlier refusal of the row, or a question about it, kept stays with it. */
   const refuse = (write: FailedWrite<T>, given: Redo<T>[], change: Change) => {
     const before = refusedBefore(write.key)
-    const earlier = updateIn(before)
+    const earlier = updateIn(before) ?? askedOf(write.key)
     const redo = given.map((one): Redo<T> => one.type !== 'update' || earlier === undefined ? one : {
       ...one,
       patch: toPatch({ ...fromPatch(earlier.patch), ...fromPatch(one.patch) }),
@@ -1432,7 +1473,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const later = laterOf(change.after ?? [])
     // Another tab that was refused the same batch kept the same changes.
     const kept = (before?.later ?? []).filter(one => !later.some(other => same(other.redo, one.redo)))
-    record([write], redo, change, [...kept, ...later])
+    const [only] = redo
+    const wanted = write.wanted === undefined || earlier === undefined || only?.type !== 'update' ? {} : { wanted: { ...write.wanted, data: withValues(write.wanted.data, fromPatch(only.patch)) } }
+    record([{ ...write, ...wanted }], redo, change, [...kept, ...later])
     if (before !== undefined) addAddresses(failures.get(write.key)!.kept, before.addresses)
   }
   const addAddresses = (kept: Kept<T>, addresses: [string, string][]) => {
@@ -1440,11 +1483,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     refused.put(kept)
   }
 
+  /** A row's data with these values on it. `undefined` takes one out. */
+  const withValues = (data: T, values: Record<string, unknown>): T =>
+    Object.fromEntries(Object.entries({ ...data as Record<string, unknown>, ...values }).filter(([, value]) => value !== undefined)) as T
+
   /** A stored row with these values of this device on it. */
   const wantedOf = (entry: Stored<T>, mine: Record<string, unknown>): Row<T> => {
     const row = rowOf(entry)
-    const all = Object.entries({ ...row.data as Record<string, unknown>, ...mine })
-    return { ...row, data: Object.fromEntries(all.filter(([, value]) => value !== undefined)) as T }
+    return { ...row, data: withValues(row.data, mine) }
   }
 
   const recordConflict = (key: string, kind: KeptConflict<T>['kind'], mine: Record<string, unknown>) => {
@@ -1458,7 +1504,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   }
 
   /** What the device has of a row that this tab is still sending: how that ends decides on it. */
-  const hidden = new Map<string, { at: KeptKey, failed?: { failure: FailedWrite<T>, kept: Kept<T> } }[]>()
+  const hidden = new Map<string, { at: KeptKey, failed?: { failure: FailedWrite<T>, kept: Kept<T> }, asked?: Asked }[]>()
 
   /** Takes a row's failure and conflict out of memory, and answers where the device has them. */
   const forget = (key: string): KeptKey[] => {
@@ -1471,12 +1517,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return [...(failed === undefined ? [] : [[failed.kept.id, failed.failure.key] as KeptKey]), ...(conflict === undefined ? [] : [conflict.at]), ...others]
   }
 
-  /** The change of a row that was refused before the one that is sent now, also one that an earlier page left. */
+  /**
+   * The change of a row that was refused before the one that is sent now, also one that an earlier page left. A question
+   * that such a page left is there again too.
+   */
   const refusedBefore = (key: string) => {
     const left = hidden.get(key) ?? []
-    const last = left.findLast(({ failed }) => failed !== undefined)
-    if (last?.failed !== undefined && !failures.has(key) && !conflicts.has(key)) {
-      failures.set(key, last.failed)
+    const last = left.findLast(({ failed, asked }) => failed !== undefined || asked !== undefined)
+    if (last !== undefined && !failures.has(key) && !conflicts.has(key)) {
+      if (last.failed !== undefined) failures.set(key, last.failed)
+      if (last.asked !== undefined) conflicts.set(key, last.asked)
       hidden.set(key, left.filter(one => one !== last))
     }
     return failures.get(key)?.kept
@@ -1542,13 +1592,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (entry.conflict === undefined) return
     const { key: was, kind, mine, etag, wanted } = entry.conflict
     const key = keptKeyHere(was, addresses)
+    const asked: Asked = { key, kind, mine: fromPatch(mine) as KeptConflict<T>['mine'],
+      about: { ...(etag === undefined ? {} : { etag }), ...(wanted === undefined ? {} : { wanted }) }, at: [entry.id, was] }
     if (!known(key) && inOutbox(waiting, entry, was)) refused.drop([[entry.id, was]])
     else if (free(key)) {
-      conflicts.set(key, { key, kind, mine: fromPatch(mine) as KeptConflict<T>['mine'],
-        about: { ...(etag === undefined ? {} : { etag }), ...(wanted === undefined ? {} : { wanted }) }, at: [entry.id, was] })
+      conflicts.set(key, asked)
       setStatus([key], 'conflict')
     }
-    else hidden.set(key, [...hidden.get(key) ?? [], { at: [entry.id, was] }])
+    else hidden.set(key, [...hidden.get(key) ?? [], { at: [entry.id, was], asked }])
   }
 
   /** Shows what an earlier page or another tab left refused, and forgets what another tab decided on. */
@@ -2338,7 +2389,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** What an earlier change of the row, refused or in conflict, wanted for other properties than these: a new question takes it along. */
   const leftOther = (key: string, names: string[]) => {
-    const patch = updateIn(failures.get(key)?.kept)?.patch
+    const patch = updateIn(refusedBefore(key))?.patch
     const left = { ...conflicts.get(key)?.mine, ...(patch === undefined ? {} : fromPatch(patch)) }
     return Object.fromEntries(Object.entries(left).filter(([name]) => !names.includes(name)))
   }

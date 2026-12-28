@@ -40,8 +40,11 @@ export interface Later<T> {
   id: string
   /** The new row as it was sent with that key, when it was changed since: the server takes a key for one request only. */
   first?: Row<T>
-  /** What it was made on, for a change to a stored row: the whole row for a delete, else the properties it changes. */
-  seen?: { data: Record<string, unknown>, rest?: Rest }
+  /**
+   * What it was made on, for a change to a stored row: the whole row for a delete, else the properties it changes.
+   * `before` has what they were before earlier changes of this device that were refused, or not sent, themselves.
+   */
+  seen?: { data: Record<string, unknown>, rest?: Rest, before?: Patch[] }
 }
 
 /** What a question was about. One of an earlier SDK has none of it. */
