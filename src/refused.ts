@@ -124,12 +124,17 @@ export class RefusedChanges<T> {
     return { entries, decided: key => this.known.has(key[0]) && !there.has(JSON.stringify(key)) }
   }
 
-  /** Adds an entry, in the place of the one with its id and of what other entries, also of other tabs, say of its rows. */
-  put(kept: Kept<T>): void {
+  /**
+   * Adds an entry, in the place of the one with its id and of what other entries, also of other tabs, say of its rows.
+   * `replaced` goes out in the same write: a page that closes between two writes would lose what the person has to
+   * decide on (THU-1348).
+   */
+  put(kept: Kept<T>, replaced: KeptKey[] = []): void {
     // As it is now: the caller may go on changing its own.
     const entry = JSON.parse(JSON.stringify(kept)) as Kept<T>
     const rows = new Set(keysOf(entry).map(([, key]) => key))
-    this.edit(list => [...without(list.filter(one => one.id !== entry.id), ([, key]) => rows.has(key)), entry], () => this.known.add(entry.id))
+    const out = new Set(replaced.map(key => JSON.stringify(key)))
+    this.edit(list => [...without(list.filter(one => one.id !== entry.id), key => rows.has(key[1]) || out.has(JSON.stringify(key))), entry], () => this.known.add(entry.id))
   }
 
   /** Takes keys out of their entries, and an entry with none left out of the list. */

@@ -2078,4 +2078,31 @@ describe('an answer given before the page has read its rows (THU-1345)', () => {
     expect(sent).toBe(1)
     expect(page.failure(key)?.status).toBe(422)
   })
+  // A page that closes between two writes would leave nothing for the next one (THU-1348).
+  it.each([
+    ['a refused change becomes a question', refusedChange, { elsewhere: { name: 'Buy soy milk' } }, 'conflict'],
+    ['a refused removal becomes a question', refusedRemoval, { elsewhere: { name: 'Buy soy milk' } }, 'conflict'],
+    ['a question becomes a failure', question('update'), { deletes: true }, 'failed'],
+  ] as const)('always has on the device what the person has to decide on: %s', async (_, prepare, options, status) => {
+    const { page, key, connect } = await openedWithoutCopy(prepare, options)
+    let empty = 0
+    const look = () => {
+      if (refusedKeys().length === 0) empty += 1
+    }
+    const { set, delete: remove } = device
+    device.set = async (name, value) => {
+      await set(name, value)
+      look()
+    }
+    device.delete = async (name) => {
+      await remove(name)
+      look()
+    }
+    page.retry(key)
+    page.useMine(key)
+    await connect()
+    expect(page.status(key)).toBe(status)
+    expect(refusedKeys()).toHaveLength(1)
+    expect(empty).toBe(0)
+  })
 })
