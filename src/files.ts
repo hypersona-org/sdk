@@ -7,9 +7,9 @@
 import { atForm, choiceNamed, compatibleWith, kindOf, sameVersion } from './shape-iri.js'
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad, Quad_Object } from 'n3'
-import { adopting, homeContainer, inParallel, storageOf, type Client, type Collection, type Entity, type HomeFolder, type ListOptions } from './client.js'
+import { adopting, homeContainer, readMembers, storageOf, type Client, type Collection, type Entity, type HomeFolder, type ListOptions } from './client.js'
 import { folderTitles } from './plural.js'
-import type { CreateOptions, Fetched, Member } from './lws.js'
+import type { CreateOptions, Fetched } from './lws.js'
 import { LwsError } from './lws.js'
 import type { PropertyBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
@@ -193,23 +193,12 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
       return read(resource)
     },
     async list(listOptions: ListOptions = {}) {
-      const pages = place.search
-        ? await lws.search(place.search, { [CONFORMS_TO]: [kindOf(kind.iri)] })
-        : await lws.list(place.container)
-      const members: Member[] = pages.flatMap(page => page.items).filter(item => !item.type.includes('Container'))
-      const found = await inParallel(members, async (member) => {
-        try {
-          return await read(member.id)
-        }
-        catch (error) {
-          if (error instanceof ShapeMismatchError && error.code === 'not-this-shape') {
-            listOptions.skipped?.(member.id, error)
-            return undefined
-          }
-          throw error
-        }
-      })
-      return found.filter((entity): entity is Entity<FileData<D>> => entity !== undefined)
+      return readMembers(
+        () => place.search ? lws.search(place.search, { [CONFORMS_TO]: [kindOf(kind.iri)] }) : lws.list(place.container),
+        read,
+        error => error.code === 'not-this-shape',
+        listOptions,
+      )
     },
     async create(data, createOptions: { id?: string } & CreateOptions = {}) {
       if (place.anywhere) throw new RangeError(`${kind.name} files are read wherever they are, so they are not created here`)

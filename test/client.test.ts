@@ -49,6 +49,31 @@ describe('typed Todo collection (fixture server)', () => {
     expect((await todos.read(created.resource)).data).toEqual(open)
   })
 
+  /** The same collection, for an app that meets `before` ahead of each read of `resource`. */
+  const meeting = (resource: string, before: () => Response | undefined) => createClient({
+    base: BASE,
+    persona: PERSONA,
+    fetch: async (input, init) => (new Request(input, init).url === resource ? before() : undefined) ?? fake.fetch(input, init),
+  }).shape(todoShape, { container: 'Todos' })
+
+  it('leaves out a document that is deleted between the listing and its read', async () => {
+    const kept = await todos.create(open)
+    const deleted = await todos.create({ ...open, name: 'Sweep the path' })
+    const collection = await meeting(deleted.resource, () => {
+      fake.resources.delete(deleted.resource)
+      return undefined
+    })
+    expect((await collection.list()).map(entity => entity.resource)).toEqual([kept.resource])
+    expect(fake.resources.has(deleted.resource)).toBe(false)
+  })
+
+  it('fails when a document that is still listed answers 404, so it is never dropped without a word', async () => {
+    await todos.create(open)
+    const kept = await todos.create({ ...open, name: 'Sweep the path' })
+    const collection = await meeting(kept.resource, () => new Response(null, { status: 404 }))
+    await expect(collection.list()).rejects.toMatchObject({ name: 'LwsError', status: 404 })
+  })
+
   it('updates through the returned etag and reads the change back', async () => {
     const created = await todos.create(open)
     const done: Todo = { ...open, actionStatus: 'CompletedActionStatus', endTime: now }
