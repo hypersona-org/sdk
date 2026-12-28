@@ -3206,6 +3206,34 @@ describe('a second tab of the app, offline', () => {
     expect(reloaded.failure(row.key)).toBeUndefined()
   })
 
+  it('shows the last of the edits of one millisecond after a reload without a network', async () => {
+    const before = tab()
+    await before.ready
+    fake.offline = true
+    const row = before.insert(milk)
+    before.update(row.key, { name: 'Buy oat milk' })
+    before.update(row.key, { name: 'Buy soy milk' })
+    await until(() => outboxed() === 3, 'the writes kept')
+    before.close()
+    await new Promise(resolve => setTimeout(resolve, 20))
+    // A browser gives the changes back sorted by a random id: here the later one first.
+    const kept = [...outbox.values].reverse()
+    outbox.values.clear()
+    kept.forEach(([key, change]) => outbox.values.set(key, JSON.stringify({ ...JSON.parse(change) as object, createdAt: '2026-11-17T16:00:00.000Z' })))
+
+    const reloaded = tab()
+    await reloaded.ready.catch(() => undefined)
+    await until(() => names(reloaded).length === 1, 'the row')
+    expect(names(reloaded)).toEqual(['Buy soy milk'])
+
+    fake.offline = false
+    await until(() => {
+      reloaded.retryNow()
+      return reloaded.pending() === 0
+    }, 'the writes to be stored')
+    expect(saved()).toEqual(['Buy soy milk'])
+  })
+
   it('keeps that order when a change had a failed try in between, and the app opens once more', async () => {
     const before = tab()
     await before.ready

@@ -582,6 +582,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const unwritten = new Map<string, OfflineTransaction>()
   const tellingWhenKept = (storage: StorageAdapter | undefined): StorageAdapter | undefined => storage && {
     ...storage,
+    // The executor sorts the changes by the millisecond and shows them on top of each other: those of the same one in
+    // the order they are listed, which in a browser is that of their random ids (THU-1343).
+    keys: async () => {
+      const keys = await storage.keys()
+      const places = new Map(await Promise.all(keys.map(async (key): Promise<[string, number]> => [key, key.startsWith('tx:') ? placeOf(await storage.get(key)) : 0])))
+      return keys.toSorted((one, two) => places.get(one)! - places.get(two)!)
+    },
     set: async (key, change) => {
       unwritten.delete(key)
       await storage.set(key, change)
@@ -3130,6 +3137,15 @@ function inOrder(changes: OfflineTransaction[]): OfflineTransaction[] {
       return later
     }, [])
     .reverse()
+}
+
+/** The place of a change the outbox holds, as `inOrder` reads it; 0 for anything else that is kept there. */
+function placeOf(kept: string | null): number {
+  try {
+    return (JSON.parse(kept ?? '{}') as { metadata?: { order?: number } }).metadata?.order ?? 0
+  } catch {
+    return 0
+  }
 }
 
 function same(left: unknown, right: unknown): boolean {
