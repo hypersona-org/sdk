@@ -524,10 +524,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const unheld = new Set<string>()
   /** Whether the outbox sends nothing for now. Without an outbox each change is sent at once, whatever became of another. */
   const isHolding = () => executor.isOfflineEnabled && (isPaused || !executor.isOnline())
-  /** A change behind one that waits, or made while the device is offline, waits too, though it was never tried (THU-1346). */
+  /**
+   * A change behind one that waits, or made while the device is offline, waits too, though it was never tried
+   * (THU-1346). So does one that an earlier page left, which has no status of its own until it is tried (THU-1363).
+   */
   const statusOf = (key: string): SyncStatus => {
-    const status = statuses.get(key) ?? 'synced'
-    return status === 'saving' && queued.has(key) && isHolding() ? 'waiting' : status
+    const status = statuses.get(key) ?? (isTaken(key) ? 'saving' : 'synced')
+    return status === 'saving' && (queued.has(key) || isTaken(key)) && isHolding() ? 'waiting' : status
   }
 
   let markRowsReady: () => void = () => undefined
@@ -590,6 +593,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (others.has(key)) {
         setTimeout(() => {
           others.delete(key)
+          notify()
           toRekey.forEach(rekeySoon)
         }, 0)
       }
@@ -3044,7 +3048,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     async flush() {
       // Settled means stored, failed, in conflict or waiting for the network: nothing is still being sent.
       const busy = () => running > 0 || unheld.size > 0 || [...statuses.keys()].some(key => statusOf(key) === 'saving')
-        || executor.getRunningCount() > 0
+        || [...others.values()].flat().some(key => statusOf(key) === 'saving') || executor.getRunningCount() > 0
       const settled = async (): Promise<void> => {
         if (closed || !busy()) return
         await new Promise(resolve => setTimeout(resolve, 10))
