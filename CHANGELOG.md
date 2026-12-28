@@ -2,6 +2,26 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.17.1](https://github.com/hypersona-org/sdk/compare/v0.17.0...v0.17.1) (2026-12-28)
+
+
+### Bug Fixes
+
+* **client:** read folder titles alike whichever kind asks for them first ([#95](https://github.com/hypersona-org/sdk/issues/95)) ([c648c3a](https://github.com/hypersona-org/sdk/commit/c648c3afc6022607bbb7d27f9f68b078dd5e965c))
+* **sync:** answer flush, and keep a change that is sent again at once from onStatus ([#101](https://github.com/hypersona-org/sdk/issues/101)) ([ecfded5](https://github.com/hypersona-org/sdk/commit/ecfded53807335728c497452417778153aafe51d))
+* **sync:** ask for the catalog, the storage and its folders once for all kinds opened together ([#92](https://github.com/hypersona-org/sdk/issues/92)) ([7abff82](https://github.com/hypersona-org/sdk/commit/7abff823d63305a0281059a3143700a7b2f121df))
+* **sync:** catch up in every open tab after a break in live updates ([#98](https://github.com/hypersona-org/sdk/issues/98)) ([d069e8f](https://github.com/hypersona-org/sdk/commit/d069e8f650893a0ef4bf4f6a051255826537afcd))
+* **sync:** hear changes of every kind over one event stream and subscription ([#94](https://github.com/hypersona-org/sdk/issues/94)) ([8c5da4f](https://github.com/hypersona-org/sdk/commit/8c5da4fb8086ea3dbc623de2c39a288b5f794202))
+* **sync:** keep a newer change by someone else when a removal waited ([#100](https://github.com/hypersona-org/sdk/issues/100)) ([7bfce3b](https://github.com/hypersona-org/sdk/commit/7bfce3bcc117efab86ba9be8a213ee2cb49c2350))
+* **sync:** keep a refused change when a later one of the same row waited ([#102](https://github.com/hypersona-org/sdk/issues/102)) ([4005d03](https://github.com/hypersona-org/sdk/commit/4005d036dcc32e41f26d64e11b35a1603345d70c))
+* **sync:** retry the rest of a refused batch too ([#99](https://github.com/hypersona-org/sdk/issues/99)) ([19670bc](https://github.com/hypersona-org/sdk/commit/19670bc1a66912274db76cf8e896613fe85874a6))
+* **sync:** show a change at once in every open tab ([#97](https://github.com/hypersona-org/sdk/issues/97)) ([927a376](https://github.com/hypersona-org/sdk/commit/927a376641703f22c995fa8179e70d06594ed196))
+
+
+### Documentation
+
+* say how ServiceSession works and how to try it ([#96](https://github.com/hypersona-org/sdk/issues/96)) ([59f3b57](https://github.com/hypersona-org/sdk/commit/59f3b57a5dedf6f81031560a8e6d84bb83791e31))
+
 ## [0.17.0](https://github.com/hypersona-org/sdk/compare/v0.16.0...v0.17.0) (2026-12-27)
 
 
