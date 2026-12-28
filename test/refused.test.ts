@@ -77,6 +77,8 @@ const refuse = (method: string, detail = TOO_LONG) => {
 const allow = () => {
   refusal = undefined
 }
+/** Sees the address of every request before it is sent, and may hold it up. */
+let hold: ((address: string) => Promise<void> | undefined) | undefined
 /** What becomes of a write, by its body: refused, lost before the server sees it, or stored while its answer is lost. */
 let connection: ((body: string) => 'refuse' | 'drop' | 'lose' | undefined) | undefined
 const failed = (synced: Synced<Todo>, key: string) => until(() => synced.status(key) === 'failed', 'the refusal')
@@ -107,7 +109,9 @@ beforeEach(() => {
   fake = new FakeHypersona()
   allow()
   connection = undefined
+  hold = undefined
   client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+    await hold?.(String(input))
     // A search is a POST too, and is let through.
     const searches = String(input).includes('/types/search')
     const what = fake.offline || (init?.method ?? 'GET') === 'GET' || searches ? undefined : connection?.(String(init?.body ?? ''))
@@ -1833,5 +1837,245 @@ describe('a later change after a refused one, when someone else changed the row 
     const { synced, key, resource } = await changedTogether(false, [{ endTime }, { name: 'Buy oat milk' }], { isReopened })
     expect(synced.conflict(key)).toBeUndefined()
     expect(stored(resource)).toMatchObject({ name: 'Buy oat milk', endTime })
+  })
+})
+
+describe('an answer given before the page has read its rows (THU-1345)', () => {
+  const eggs: Todo = { ...milk, name: 'Eggs' }
+
+  const changeElsewhere = (resource: string, change: Partial<Todo>) =>
+    fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body), ...change }))
+
+  /** Two stored rows, a change of them that ends as `prepare` has it, and the next page, which has no copy of the rows. */
+  async function openedWithoutCopy(prepare: (synced: Synced<Todo>, key: string, other: string) => Promise<void>, options: { deletes?: boolean, elsewhere?: Partial<Todo>, earlierSdk?: boolean } = {}) {
+    const { synced, key } = await withRow()
+    const second = synced.insert(eggs)
+    await until(() => synced.currentKey(second.key) !== second.key, 'the second row')
+    const resource = synced.rows.get(key)!.resource!
+    await prepare(synced, key, synced.currentKey(second.key))
+    await pause(250)
+    synced.close()
+    await pause(30)
+    for (const name of [...device.values.keys()]) if (!name.endsWith(' refused')) device.values.delete(name)
+    if (options.deletes) fake.resources.delete(resource)
+    if (options.elsewhere !== undefined) changeElsewhere(resource, options.elsewhere)
+    // What an earlier version of the package kept says nothing of the version of a row.
+    const [list] = refusedKeys()
+    if (options.earlierSdk) device.values.set(list!, JSON.stringify(JSON.parse(device.values.get(list!)!, (name, value: unknown) => ['etag', 'etags', 'wanted'].includes(name) ? undefined : value)))
+    // The first read does not get through, so the answer always comes before the rows.
+    fake.offline = true
+    const page = tab()
+    await until(() => page.failures().length > 0 || page.conflict(key) !== undefined, 'what the earlier page left')
+    await pause(50)
+    expect(page.rows.has(key)).toBe(false)
+    return { page, key, other: synced.currentKey(second.key), connect: async () => {
+      fake.offline = false
+      // The read under way may still fail.
+      await page.refresh().catch(() => page.refresh())
+      await until(() => page.fresh && page.pending() === 0, 'the read')
+      await pause(250)
+    } }
+  }
+
+  const refusedChange = async (synced: Synced<Todo>, key: string) => {
+    refuse('PUT')
+    synced.update(key, { name: 'Buy oat milk' })
+    await failed(synced, key)
+    allow()
+  }
+
+  const refusedRemoval = async (synced: Synced<Todo>, key: string) => {
+    refuse('DELETE')
+    synced.remove(key)
+    await failed(synced, key)
+    allow()
+  }
+
+  /** Someone else changes the row while a change or a removal of this device waits. */
+  const question = (kind: 'update' | 'delete') => async (synced: Synced<Todo>, key: string) => {
+    fake.offline = true
+    if (kind === 'delete') synced.remove(key)
+    else synced.update(key, { name: 'Buy oat milk' })
+    await pause(60)
+    const resource = synced.rows.get(key)?.resource ?? documents()[0]![0]
+    changeElsewhere(resource, { name: 'Buy rice milk' })
+    fake.offline = false
+    synced.retryNow()
+    await until(() => synced.conflict(key)?.kind === kind, 'the question')
+  }
+
+  it('stores the change once the rows are read', async () => {
+    const { page, key, connect } = await openedWithoutCopy(refusedChange)
+    page.retry(key)
+    await pause(50)
+    expect(page.failure(key)?.status).toBe(422)
+    await connect()
+    expect(saved()).toEqual(['Buy oat milk', 'Eggs'])
+    expect(page.failures()).toEqual([])
+  })
+
+  it('stores the rest of a batch too', async () => {
+    const { page, key, connect } = await openedWithoutCopy(async (synced, first, other) => {
+      refuse('PUT')
+      synced.batch(() => {
+        synced.update(first, { name: 'Buy oat milk' })
+        synced.update(other, { name: 'Six eggs' })
+      })
+      await failed(synced, first)
+      allow()
+    })
+    page.retry(key)
+    await connect()
+    expect(saved()).toEqual(['Buy oat milk', 'Six eggs'])
+    expect(page.failures()).toEqual([])
+  })
+
+  it('says that the row was deleted once the read shows it', async () => {
+    const { page, key, connect } = await openedWithoutCopy(refusedChange, { deletes: true })
+    page.retry(key)
+    await connect()
+    expect(page.failure(key)).toMatchObject({ kind: 'update', status: 404 })
+    expect(saved()).toEqual(['Eggs'])
+  })
+
+  it.each([['update', ['Buy oat milk', 'Eggs']], ['delete', ['Eggs']]] as const)('writes this device\'s %s with useMine', async (kind, expected) => {
+    const { page, key, connect } = await openedWithoutCopy(question(kind))
+    page.useMine(key)
+    await pause(50)
+    expect(page.conflict(key)?.kind).toBe(kind)
+    await connect()
+    expect(saved()).toEqual(expected)
+    expect(page.conflict(key)).toBeUndefined()
+  })
+
+  it.each([['update', 404], ['delete', undefined]] as const)('ends the question about a %s of a row that was deleted since', async (kind, status) => {
+    const { page, key, connect } = await openedWithoutCopy(question(kind), { deletes: true })
+    page.useMine(key)
+    await connect()
+    expect(page.conflict(key)).toBeUndefined()
+    expect(page.failure(key)?.status).toBe(status)
+    expect(page.failure(key)?.wanted?.data.name).toBe(kind === 'update' ? 'Buy oat milk' : undefined)
+    expect(saved()).toEqual(['Eggs'])
+  })
+
+  it('removes the row once it is read', async () => {
+    const { page, key, connect } = await openedWithoutCopy(refusedRemoval)
+    page.retry(key)
+    await connect()
+    expect(saved()).toEqual(['Eggs'])
+    expect(page.failures()).toEqual([])
+  })
+
+  it.each([
+    ['a refused change', 'update', refusedChange],
+    ['a refused removal', 'delete', refusedRemoval],
+    ['a question about a change', 'update', question('update')],
+    ['a question about a removal', 'delete', question('delete')],
+  ] as const)('asks again when someone changed the row since: %s', async (_, kind, prepare) => {
+    const { page, key, connect } = await openedWithoutCopy(prepare, { elsewhere: { name: 'Buy soy milk' } })
+    page.retry(key)
+    page.useMine(key)
+    await connect()
+    expect(saved()).toEqual(['Buy soy milk', 'Eggs'])
+    expect(names(page)).toEqual(['Buy soy milk', 'Eggs'])
+    expect(page.conflict(key)?.kind).toBe(kind)
+    expect(page.failures()).toEqual([])
+    // Now the person sees the row, and the answer counts.
+    page.useMine(key)
+    await pause(250)
+    expect(page.conflict(key)).toBeUndefined()
+    expect(saved()).toEqual(kind === 'update' ? ['Buy oat milk', 'Eggs'] : ['Eggs'])
+  })
+
+  it.each([
+    ['a refused removal', refusedRemoval],
+    ['a question', question('update')],
+  ] as const)('asks again about what an earlier version of the package kept: %s', async (_, prepare) => {
+    const { page, key, connect } = await openedWithoutCopy(prepare, { earlierSdk: true })
+    const before = saved()
+    page.retry(key)
+    page.useMine(key)
+    await connect()
+    expect(saved()).toEqual(before)
+    expect(page.conflict(key)).toBeDefined()
+  })
+
+  it('stores the change when someone changed something else of the row', async () => {
+    const { page, key, connect } = await openedWithoutCopy(refusedChange, { elsewhere: { actionStatus: 'CompletedActionStatus' } })
+    page.retry(key)
+    await connect()
+    expect(saved()).toEqual(['Buy oat milk', 'Eggs'])
+    expect(page.rows.get(key)?.data.actionStatus).toBe('CompletedActionStatus')
+    expect(page.failures()).toEqual([])
+  })
+
+  it('stores the rest of a batch when one row of it changed since', async () => {
+    const { page, key, connect } = await openedWithoutCopy(async (synced, first, other) => {
+      refuse('PUT')
+      synced.batch(() => {
+        synced.update(first, { name: 'Buy oat milk' })
+        synced.update(other, { name: 'Six eggs' })
+      })
+      await failed(synced, first)
+      allow()
+    }, { elsewhere: { name: 'Buy soy milk' } })
+    page.retry(key)
+    await connect()
+    expect(saved()).toEqual(['Buy soy milk', 'Six eggs'])
+    expect(page.conflict(key)?.mine).toEqual({ name: 'Buy oat milk' })
+    expect(page.failures()).toEqual([])
+  })
+
+  it('reads once for the answer while the server can\'t be reached', async () => {
+    const { page, key, other, connect } = await openedWithoutCopy(async (synced, first, second) => {
+      const third = synced.insert({ ...milk, name: 'Tea' })
+      await until(() => synced.currentKey(third.key) !== third.key, 'the third row')
+      refuse('PUT')
+      synced.batch(() => {
+        synced.update(first, { name: 'Buy oat milk' })
+        synced.update(second, { name: 'Six eggs' })
+      })
+      await failed(synced, first)
+      synced.update(synced.currentKey(third.key), { name: 'Green tea' })
+      await failed(synced, synced.currentKey(third.key))
+      allow()
+      // A later change of the batch's other row waits in the outbox, so the first answer waits for that.
+      fake.offline = true
+      synced.update(second, { actionStatus: 'CompletedActionStatus' })
+    })
+    let sent = 0
+    hold = () => {
+      sent += 1
+      return undefined
+    }
+    page.retry(key)
+    page.failures().filter(one => one.key !== key && one.key !== other).forEach(one => page.retry(one.key))
+    await pause(700)
+    expect(sent).toBeLessThanOrEqual(4)
+    await connect()
+    await until(() => page.failures().length === 0, 'the answers')
+    expect(saved()).toEqual(['Buy oat milk', 'Green tea', 'Six eggs'])
+  })
+
+  it('sends a change once that the person answers again when its row shows', async () => {
+    const { page, key } = await openedWithoutCopy(refusedChange)
+    page.retry(key)
+    // The row is read, and the read of the other one goes on.
+    hold = address => documents().some(([iri]) => iri !== key && iri === address) ? pause(400).then(() => undefined) : undefined
+    fake.offline = false
+    refuse('PUT')
+    let sent = 0
+    connection = (body) => {
+      if (body !== '') sent += 1
+      return undefined
+    }
+    const read = page.refresh().catch(() => page.refresh())
+    await until(() => page.rows.has(key), 'the row')
+    expect(page.fresh).toBe(false)
+    page.retry(key)
+    await read
+    await pause(300)
+    expect(sent).toBe(1)
+    expect(page.failure(key)?.status).toBe(422)
   })
 })
