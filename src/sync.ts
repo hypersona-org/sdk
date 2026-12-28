@@ -242,7 +242,7 @@ export interface Synced<T> {
    * device, so they are here again after a reload: a refused insert is in no row, and this is where an app finds it.
    */
   failures(): FailedWrite<T>[]
-  /** Writes this device's values of a kept conflict after all. */
+  /** Writes this device's values of a kept conflict after all, once no other change of the row waits to be sent. */
   useMine(key: string): void
   /**
    * Sends a failed write again, and after it the writes of its `batch` that were not sent. One of those that changes or
@@ -421,7 +421,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The addresses that changes in the outbox carry for the first keys they name, when another tab made the row. */
   const firstKeys = new Map<string, string>()
   const addressOf = (key: string): string | undefined => firstKeys.get(key) ?? tabOutbox?.addressOf(key)
-  /** The changes of earlier pages and closed tabs that this one sends, by where the outbox has them, with the first keys they name. */
+  /** The changes of earlier pages and closed tabs that this one sends, by where the outbox has them, with the keys they name. */
   const others = new Map<string, string[]>()
   /** The addresses such changes name their rows by. */
   const addressed = new Set<string>()
@@ -596,7 +596,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         const named = (row: unknown) => ({ ...(row as Row<T>), key: here, resource: address })
         return { ...mutation, key: here, globalKey: mutation.globalKey.replace(key, here), modified: named(mutation.modified), original: named(mutation.original) } as typeof mutation
       })
-      others.set(isUnder(change), mutations.map(mutation => String(mutation.key)).filter(key => key.startsWith('urn:uuid:')))
+      others.set(isUnder(change), mutations.map(mutation => String(mutation.key)))
       return { ...change, mutations, metadata: { ...change.metadata, addresses: [...addresses] } }
     })
   }
@@ -1573,14 +1573,21 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     else remove(redo.key)
   }
 
-  /** Rows to retry once nothing of them is being sent. */
-  const again = new Set<string>()
+  /** What to do for rows once nothing of them is being sent, by the key the app gave. */
+  const again = new Map<string, () => void>()
   /** One timer for all of them: a timer for each would start as many again for every row that waits. */
   let asking: ReturnType<typeof setTimeout> | undefined
   const retryAgain = () => {
-    const keys = [...again]
+    const all = [...again.values()]
     again.clear()
-    if (!closed) keys.forEach(retry)
+    if (!closed) all.forEach(one => one())
+  }
+  /** For a change of an earlier page or another tab, which is not counted as queued here. */
+  const askAgain = () => {
+    asking ??= setTimeout(() => {
+      asking = undefined
+      retryAgain()
+    }, 100)
   }
 
   /** Whether what was to be made is stored, as when another tab sent it again. */
@@ -1596,6 +1603,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return redo.type === 'folder' && folders.has(current(redo.folder.key))
   }
 
+  /** Whether the refused change of an earlier page is still on the screen: made again now, it would change nothing (THU-1339). */
+  const isLeaving = ({ change }: Kept<T>): boolean => change !== undefined && others.has(`tx:${change}`)
+
   const retry = (given: string) => {
     const kept = failures.get(current(given))?.kept
     if (kept === undefined) return
@@ -1604,16 +1614,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const keys = [...failures].filter(([, failed]) => failed.kept === kept).map(([key]) => key)
     // `onStatus` tells of a refusal a moment before the refused change is off the screen.
     if (keys.some(key => queued.has(key))) {
-      again.add(given)
+      again.set(given, () => retry(given))
       return
     }
-    // Likewise one of an earlier page, which is not counted as queued here.
-    if ([...redo, ...later.map(one => one.redo)].some(isBeingSent)) {
-      again.add(given)
-      asking ??= setTimeout(() => {
-        asking = undefined
-        retryAgain()
-      }, 100)
+    // Likewise one of an earlier page.
+    if (isLeaving(kept) || [...redo, ...later.map(one => one.redo)].some(isBeingSent)) {
+      again.set(given, () => retry(given))
+      askAgain()
       return
     }
     const isGone = (redo: Redo<T>) => (redo.type === 'update' || redo.type === 'delete') && !rows.has(current(redo.key))
@@ -2163,19 +2170,24 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return { ...(held !== undefined && (isStored || decided) ? { etag: held.etag } : {}), ...(before === undefined ? {} : { before }) }
   }
 
-  const transact = (keys: string[], change: (keys: string[]) => void, { retries = 1, replaces = [], idempotencyKey, ids, decided }: Again = {}) => {
+  const transact = (given: string[], change: (keys: string[]) => void, { retries = 1, replaces = [], idempotencyKey, ids, decided }: Again = {}) => {
     if (closed) throw new Error('This sync is closed')
     if (batched !== undefined) {
-      batched.push(...keys)
+      batched.push(...given)
       change(batched)
       return
     }
-    // A batch fills `keys` while it runs; a put-back starts it from an empty list again.
-    const given = keys.length
+    // A batch fills the list while it runs; a put-back starts it from an empty list again.
+    const isBatch = given.length === 0
     const addresses: [string, string][] = []
     const removals: [number, Removal][] = []
     const transaction = offlineTransaction({ metadata: { addresses, replaces, removals, order: ordered++, ...(ids === undefined ? {} : { ids }) }, ...(idempotencyKey === undefined ? {} : { idempotencyKey }) })
-    const { mutations } = transaction.mutate(() => change(keys))
+    const { mutations } = transaction.mutate(() => change(given))
+    const changed = new Set(mutations.map(mutation => String(mutation.key)))
+    // Not a row that a batch adds and removes again, or one that stays as it was: nothing of it is sent (THU-1342).
+    const keys = given.filter(key => changed.has(key))
+    const untouched = given.filter(key => !changed.has(key))
+    untouched.filter(key => !queued.has(key)).forEach(key => shownBefore.delete(key))
     addresses.push(...addressesIn(mutations))
     mutations.forEach((mutation, place) => {
       if (mutation.type === 'delete') removals.push([place, removalOf(mutation, decided)])
@@ -2186,7 +2198,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     countQueued(keys, 1)
     setStatus(keys, 'saving')
     // What was refused before stays on the device until the outbox holds this change, which takes its place.
-    replaces.push(...keys.flatMap(forget))
+    replaces.push(...given.flatMap(forget))
+    setStatus(untouched.filter(key => ['failed', 'conflict'].includes(statuses.get(key) ?? '')), 'synced')
     const kept = `tx:${transaction.id}`
     ownChanges.add(kept)
     const replaced = () => {
@@ -2236,7 +2249,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }
       // This relies on the outbox keeping the order of writes of a row: a later write is sent only after this one ended.
       // A batch is put back whole or not at all: replaying it would write an older value over a row changed since.
-      if (given === 0 && stuck.length !== keys.length) {
+      if (isBatch && stuck.length !== keys.length) {
         failed(`${errorText(error)}. Make the change again.`, [])
         return
       }
@@ -2249,9 +2262,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         if (closed) return
         unwritten.delete(kept)
         // A batch runs anew and makes its new rows under new keys: the earlier keys name nothing any more.
-        if (given === 0) setStatus(stuck, undefined)
+        if (isBatch) setStatus(stuck, undefined)
         try {
-          transact(given === 0 ? [] : [...stuck], change, { retries: retries - 1, replaces, ...(idempotencyKey === undefined ? {} : { idempotencyKey }), ...(ids === undefined ? {} : { ids }), ...(decided === undefined ? {} : { decided }) })
+          transact(isBatch ? [] : [...stuck], change, { retries: retries - 1, replaces, ...(idempotencyKey === undefined ? {} : { idempotencyKey }), ...(ids === undefined ? {} : { ids }), ...(decided === undefined ? {} : { decided }) })
         }
         catch {
           failed(errorText(error), mutations.map(redoOf))
@@ -2313,6 +2326,35 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const remove = (given: string, again?: Again) => {
     const key = current(given)
     transact([key], () => rows.delete(key), again)
+  }
+
+  const useMine = (given: string) => {
+    const key = current(given)
+    const kept = conflicts.get(key)
+    if (kept === undefined) return
+    const { kind, mine } = kept
+    const shown = rows.get(key)?.data as Record<string, unknown> | undefined
+    const held = stored.get(key)
+    const isRemoved = kind === 'delete' && shown === undefined
+    if (isRemoved && held === undefined) {
+      cleared(key)
+      return
+    }
+    // The value still shows for a moment after its change ended: made again then, it would change nothing, and be lost.
+    const theirs = held === undefined ? {} : toKeys(held.data) as Record<string, unknown>
+    const isShown = isRemoved || (shown !== undefined && Object.entries(mine).some(([name, value]) => same(shown[name], value) && !same(theirs[name], value)))
+    // An answer sent behind a waiting change of the row would lose to it, and be asked again without end (THU-1339).
+    if (queued.has(key) || isTaken(key) || isShown) {
+      again.set(given, () => {
+        // Not a later question, which the person has not seen. The same one can be noted anew: a batch is sent again.
+        const now = conflicts.get(current(given))
+        if (now?.kind === kind && same(now.mine, mine)) useMine(given)
+      })
+      if (!queued.has(key)) askAgain()
+      return
+    }
+    if (kept.kind === 'delete') remove(key, { decided: true })
+    else update(key, kept.mine)
   }
 
   // ---- Freshness --------------------------------------------------------------------------------------------------
@@ -2581,13 +2623,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return failed && shownFailure(key, failed)
     },
     failures: () => [...failures].map(([key, failed]) => shownFailure(key, failed)),
-    useMine(given) {
-      const key = current(given)
-      const kept = conflicts.get(key)
-      if (kept === undefined) return
-      if (kept.kind === 'delete') remove(key, { decided: true })
-      else update(key, kept.mine)
-    },
+    useMine,
     retry,
     dismiss: given => cleared(current(given)),
     onStatus(listener) {

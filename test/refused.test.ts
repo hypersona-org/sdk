@@ -862,6 +862,209 @@ describe('a change the server refused, after a reload', () => {
   })
 })
 
+describe('a batch that leaves one of its rows as it was (THU-1342)', () => {
+  /** Whether `flush()` answers: it waits only for what is being sent. */
+  const answers = (synced: Synced<Todo>) => Promise.race([synced.flush().then(() => true), pause(1000).then(() => false)])
+  const cases: [string, (synced: Synced<Todo>, other: string) => string][] = [
+    ['a row that is added and removed again', (synced) => {
+      const { key } = synced.insert({ ...milk, name: 'Buy bread' })
+      synced.remove(key)
+      return key
+    }],
+    ['a change to what the row already says', (synced, other) => {
+      synced.update(other, { name: 'Buy eggs' })
+      return other
+    }],
+  ]
+
+  it.each(cases)('is refused: %s', async (_what, leave) => {
+    const { synced, key } = await withRow()
+    const other = synced.insert({ ...milk, name: 'Buy eggs' })
+    await until(() => synced.currentKey(other.key) !== other.key, 'the new key')
+    refuse('PUT')
+    let left = ''
+    synced.batch(() => {
+      synced.update(key, { name: 'Buy oat milk' })
+      left = leave(synced, synced.currentKey(other.key))
+    })
+    await failed(synced, key)
+    expect(await answers(synced)).toBe(true)
+    expect(synced.status(left)).toBe('synced')
+    expect(synced.failures().map(failure => failure.key)).toEqual([key])
+  })
+
+  it.each(cases)('waits for the network: %s', async (_what, leave) => {
+    const { synced, key } = await withRow()
+    const other = synced.insert({ ...milk, name: 'Buy eggs' })
+    await until(() => synced.currentKey(other.key) !== other.key, 'the new key')
+    fake.offline = true
+    let left = ''
+    synced.batch(() => {
+      synced.update(key, { name: 'Buy oat milk' })
+      left = leave(synced, synced.currentKey(other.key))
+    })
+    await until(() => synced.status(key) === 'waiting', 'the change to wait')
+    expect(await answers(synced)).toBe(true)
+    expect(synced.status(left)).toBe('synced')
+    fake.offline = false
+    synced.retryNow()
+    await isSynced(synced, key)
+    expect(saved()).toEqual(['Buy eggs', 'Buy oat milk'])
+  })
+
+  it('takes away the refusal of a row that the person changes back', async () => {
+    const { synced, key } = await withRow()
+    refuse('PUT')
+    synced.update(key, { name: 'Buy oat milk' })
+    await failed(synced, key)
+    synced.update(key, { name: 'Buy milk' })
+    expect(synced.status(key)).toBe('synced')
+    expect(synced.failures()).toEqual([])
+    await until(() => refusedKeys().length === 0, 'the device to forget it')
+  })
+})
+
+describe('an app that decides at once, in onStatus (THU-1339)', () => {
+  /** Changes the row while the device is offline, and answers the page that sends it: this one, or the next. */
+  async function changedOffline(reloads: boolean, change: (synced: Synced<Todo>, key: string) => void) {
+    const { synced, key } = await withRow()
+    const resource = documents()[0]![0]
+    fake.offline = true
+    change(synced, key)
+    await pause(100)
+    if (!reloads) return { page: synced, key, resource }
+    synced.close()
+    return { page: tab(), key, resource }
+  }
+  /** Sends what waits, and calls `decide` the first time that `isTold`, from the listener itself. */
+  async function decideAtOnce(page: Synced<Todo>, isTold: () => boolean, decide: () => void, ends = () => page.flush()) {
+    let once = false
+    page.onStatus(() => {
+      if (once || !isTold()) return
+      once = true
+      decide()
+    })
+    fake.offline = false
+    await page.ready
+    page.retryNow()
+    await until(() => once, 'the app to be told')
+    await pause(300)
+    await ends()
+  }
+  const changedElsewhere = (resource: string) =>
+    fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body) as Todo, name: 'Buy rice milk', actionStatus: 'CompletedActionStatus' }))
+
+  it.each([[false], [true]])('retry sends a refused change again (made by an earlier page: %s)', async (reloads) => {
+    const { page, key } = await changedOffline(reloads, (synced, row) => synced.update(row, { name: 'Buy oat milk' }))
+    refuse('PUT')
+    await decideAtOnce(page, () => page.failure(key) !== undefined, () => {
+      allow()
+      page.retry(key)
+    })
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(page.failures()).toEqual([])
+  })
+
+  it.each([[false], [true]])('retry sends a refused batch again, with its removal (made by an earlier page: %s)', async (reloads) => {
+    const { page, key } = await changedOffline(reloads, (synced, row) => {
+      const bread = synced.insert({ ...milk, name: 'Buy bread' })
+      synced.batch(() => {
+        synced.update(row, { name: 'Buy oat milk' })
+        synced.remove(bread.key)
+      })
+    })
+    refuse('PUT')
+    await decideAtOnce(page, () => page.failure(key) !== undefined, () => {
+      allow()
+      page.retry(key)
+    })
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(page.failures()).toEqual([])
+  })
+
+  it.each([[false], [true]])('useMine stores all of a change that lost (made by an earlier page: %s)', async (reloads) => {
+    const { page, key, resource } = await changedOffline(reloads, (synced, row) => synced.update(row, { name: 'Buy oat milk' }))
+    changedElsewhere(resource)
+    await decideAtOnce(page, () => page.conflict(key) !== undefined, () => page.useMine(key))
+    expect(JSON.parse(fake.resources.get(resource)!.body)).toMatchObject({ name: 'Buy oat milk', actionStatus: 'CompletedActionStatus' })
+    expect(page.conflict(key)).toBeUndefined()
+  })
+
+  it.each([[false], [true]])('useMine removes a row that changed elsewhere (removed by an earlier page: %s)', async (reloads) => {
+    const { page, key, resource } = await changedOffline(reloads, (synced, row) => synced.remove(row))
+    changedElsewhere(resource)
+    await decideAtOnce(page, () => page.conflict(key) !== undefined, () => page.useMine(key))
+    expect(saved()).toEqual([])
+    expect(page.conflict(key)).toBeUndefined()
+  })
+
+  describe('while a change to another row is lost on the way', () => {
+    type Changes = (synced: Synced<Todo>, key: string, other: string) => void
+    const renames: Changes = (synced, key, other) => {
+      synced.update(key, { name: 'Buy oat milk' })
+      synced.update(other, { name: 'Buy six eggs' })
+    }
+    const removes: Changes = (synced, key, other) => {
+      synced.remove(key)
+      synced.update(other, { name: 'Buy six eggs' })
+    }
+    const both = ['Buy oat milk', 'Buy six eggs']
+    it.each<[string, Changes, number, string[]]>([
+      ['a change', renames, 0, both],
+      ['a removal', removes, 0, ['Buy six eggs']],
+      ['a batch, which is sent again', (synced, ...keys) => synced.batch(() => renames(synced, ...keys)), 0, both],
+      ['a batch, answered while it waits to be sent again', (synced, ...keys) => synced.batch(() => renames(synced, ...keys)), 600, both],
+    ])('useMine holds: %s', async (_what, change, after, wanted) => {
+      const { synced, key } = await withRow()
+      const resource = documents()[0]![0]
+      const other = synced.insert({ ...milk, name: 'Buy eggs' })
+      await until(() => synced.currentKey(other.key) !== other.key, 'the new key')
+      await pause(250)
+      fake.offline = true
+      change(synced, key, synced.currentKey(other.key))
+      await pause(100)
+      changedElsewhere(resource)
+      connection = body => body.includes('Buy six eggs') ? 'drop' : undefined
+      let answered = false
+      await decideAtOnce(synced, () => synced.conflict(key) !== undefined, () => {
+        setTimeout(() => {
+          answered = true
+        }, after)
+        if (after === 0) synced.useMine(key)
+        else setTimeout(() => synced.useMine(key), after)
+      }, () => until(() => answered, 'the answer'))
+      await pause(100)
+      connection = undefined
+      await until(() => {
+        synced.retryNow()
+        return synced.pending() === 0
+      }, 'all to be sent')
+      await pause(300)
+      expect(saved()).toEqual(wanted)
+      expect(synced.conflict(key)).toBeUndefined()
+    })
+  })
+
+  it.each([[false], [true]])('useMine for every question ends, after two changes of one property (made by an earlier page: %s)', async (reloads) => {
+    const { page, key, resource } = await changedOffline(reloads, (synced, row) => {
+      synced.update(row, { name: 'Buy soy milk' })
+      synced.update(row, { name: 'Buy oat milk' })
+    })
+    changedElsewhere(resource)
+    let answers = 0
+    page.onStatus(() => {
+      if (page.conflict(key) === undefined || answers === 100) return
+      answers++
+      page.useMine(key)
+    })
+    await decideAtOnce(page, () => page.conflict(key) !== undefined, () => undefined)
+    await until(() => page.pending() === 0, 'all to be sent')
+    expect(answers).toBeLessThan(100)
+    expect(saved()).toEqual(['Buy oat milk'])
+    expect(page.conflict(key)).toBeUndefined()
+  })
+})
+
 describe('a kept conflict, after a reload', () => {
   /** Someone else changes the name while this device does too. */
   async function inConflict() {
