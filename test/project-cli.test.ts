@@ -87,7 +87,7 @@ describe('hypersona init', () => {
     const { io } = service()
     expect(await runCli(['init', '--manifest', manifest, '--publish', 'recipes', '--developer', 'ruben', '--base', `${BASE}/`], io)).toBe(0)
     const written = parseManifest(readFileSync(manifest, 'utf8'))
-    expect(written).toMatchObject({ service: BASE, developer: 'ruben', publish: { name: 'recipes', version: '0.1.0', files: ['shapes/recipes.ttl'] } })
+    expect(written).toMatchObject({ service: BASE, developer: 'ruben', publish: { name: 'recipes', version: '1.0.0', files: ['shapes/recipes.ttl'] } })
     const shapes = readFileSync(join(dir, 'shapes', 'recipes.ttl'), 'utf8')
     expect(shapes).toBe(relativeStarter())
     // PackagePublishingTest publishes starter(); the package init starts builds to the same statements.
@@ -524,7 +524,7 @@ describe('the command line', () => {
     expect(questions).toHaveLength(3)
     expect(questions[1]).toContain('Lowercase letters, digits and dashes')
     expect(read(manifest)).toMatchObject({ developer: 'noor', publish: { name: 'pantry' } })
-    expect(out[0]).toBe('✓ Started the package pantry 0.1.0')
+    expect(out[0]).toBe('✓ Started the package pantry 1.0.0')
     const skipped = join(app(), 'hypersona.json')
     const none: Terminal = { ...term, ask: async () => '' }
     expect(await runCli(['init', '--manifest', skipped], { ...service().io, terminal: () => none })).toBe(0)

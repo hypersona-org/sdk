@@ -7,7 +7,7 @@ import { dirname, join, resolve } from 'node:path'
 import { Parser } from 'n3'
 import { parseManifest, withoutTrailingSlash, type Dependency, type Manifest } from './manifest.js'
 import { LOCK_FILE, listings, getJson, lockFileOf, majorMove, newest, readLock, resolveDependencies, writeLock, type Listing } from './resolve.js'
-import { DEFAULT_BASE, pull, runShapes, safeAddress, showHelp, wrongUsage, type Pulled, type ShapesIo } from './shapes-cli.js'
+import { DEFAULT_BASE, pull, runShapes, safeAddress, showHelp, STARTER_VERSION, wrongUsage, type Pulled, type ShapesIo } from './shapes-cli.js'
 import { count, detail, done, item, next, plain, refuse, short, warning } from './say.js'
 import { command as known, suggest } from './help.js'
 import { paint, type LookFlags, type Terminal } from './term.js'
@@ -19,7 +19,6 @@ const HSD_SHAPE = 'https://hypersona.org/sdk/domain#Shape'
 const RDF_TYPE = 'http://www.w3.org/1999/02/22-rdf-syntax-ns#type'
 const SLUG = /^[a-z0-9]+(-[a-z0-9]+)*$/
 const BINDING = /^[A-Za-z_$][\w$]*$/
-const STARTER_VERSION = '0.1.0'
 
 /** What a command answers besides its exit code: the fields of the JSON object that --json prints. */
 type Result = Record<string, unknown>
