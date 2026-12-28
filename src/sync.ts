@@ -84,7 +84,7 @@ export interface Folder {
 
 /**
  * Where a row or folder stands. `saving`: a write is under way. `waiting`: it could not be stored yet (offline, the
- * server busy, the connection ended) and is retried. `failed`: the server refused it for good. `conflict`: someone else
+ * server busy, the connection ended) and is retried, or it is kept behind one that waits. `failed`: the server refused it for good. `conflict`: someone else
  * changed the same property, or a row that was removed here, and the stored value is shown.
  */
 export type SyncStatus = 'synced' | 'saving' | 'waiting' | 'failed' | 'conflict'
@@ -269,7 +269,10 @@ export interface Synced<T> {
   refresh(): Promise<void>
   /** Retries waiting writes now, for example after connecting again. */
   retryNow(): void
-  /** Waits until every write so far is stored, failed or in conflict. */
+  /**
+   * Waits until every write so far is stored, failed, in conflict or `waiting`. It does not wait for the network: what is
+   * `waiting` by then is kept in the outbox, when there is one, and sent later.
+   */
   flush(): Promise<void>
   /**
    * Removes the device copy, the outbox, the refused changes and the remembered addresses of this persona, and stops. Other open tabs go on
@@ -508,6 +511,23 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (!statuses.has(key)) rekeySoon(key)
     }
     notify()
+  }
+
+  /** Whether the last change that was sent could not be stored yet: the outbox keeps the ones after it until it is. */
+  let isPaused = false
+  const setPaused = (paused: boolean) => {
+    if (isPaused === paused) return
+    isPaused = paused
+    notify()
+  }
+  /** Changes made here that the outbox does not hold yet: a page that closes now can lose them. */
+  const unheld = new Set<string>()
+  /** Whether the outbox sends nothing for now. Without an outbox each change is sent at once, whatever became of another. */
+  const isHolding = () => executor.isOfflineEnabled && (isPaused || !executor.isOnline())
+  /** A change behind one that waits, or made while the device is offline, waits too, though it was never tried (THU-1346). */
+  const statusOf = (key: string): SyncStatus => {
+    const status = statuses.get(key) ?? 'synced'
+    return status === 'saving' && queued.has(key) && isHolding() ? 'waiting' : status
   }
 
   let markRowsReady: () => void = () => undefined
@@ -1929,7 +1949,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         end()
       }
       else {
-        const status = (unread && !fresh) || restKeys(kept).some(one => statuses.get(one) === 'waiting') ? 'waiting' : 'saving'
+        const status = (unread && !fresh) || restKeys(kept).some(one => statusOf(one) === 'waiting') ? 'waiting' : 'saving'
         if (statuses.get(key) !== status) setStatus([key], status)
       }
     }
@@ -1987,8 +2007,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
           tellOnceGone()
           showTwins()
         }
+        setPaused(error instanceof RetryableError)
         throw error
       })
+      setPaused(false)
       // A conflict, likewise.
       await refused.settled()
       tellOnceGone()
@@ -2551,12 +2573,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     setStatus(untouched.filter(key => !besides.includes(key) && ['failed', 'conflict'].includes(statuses.get(key) ?? '')), 'synced')
     const kept = `tx:${transaction.id}`
     ownChanges.add(kept)
+    unheld.add(kept)
     const replaced = () => {
       onceKept.delete(kept)
       refused.drop(replaces.splice(0))
     }
     onceKept.set(kept, async () => {
       replaced()
+      unheld.delete(kept)
       // A row or folder that was stored while this was written: nothing was seen to need its address then.
       const known = new Set(addresses.map(([key]) => key))
       const since = addressesIn(mutations).filter(([key]) => !known.has(key))
@@ -2565,6 +2589,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     void transaction.commit().then(() => {
       doneBefore.delete(transaction.id)
       replaced()
+      unheld.delete(kept)
       countQueued(keys, -1)
       // An earlier write of the row ended while this one waited: it left the row 'saving'. Or the row got its new key in
       // between, and an earlier attempt left 'waiting' there.
@@ -2574,6 +2599,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }, (error: unknown) => {
       const done = doneBefore.get(transaction.id)
       doneBefore.delete(transaction.id)
+      unheld.delete(kept)
       countQueued(keys, -1)
       // A write that failed after it was sent has its reason on the row's status already. One that never reached the
       // sender (the outbox could not keep it, or the executor stopped) left the row 'saving' with nothing under way,
@@ -2986,7 +3012,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return folder
     },
     currentKey: current,
-    status: key => statuses.get(current(key)) ?? 'synced',
+    status: key => statusOf(current(key)),
     conflict(given) {
       const kept = conflicts.get(current(given))
       return kept && { key: kept.key, kind: kept.kind, mine: kept.mine }
@@ -3017,7 +3043,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     },
     async flush() {
       // Settled means stored, failed, in conflict or waiting for the network: nothing is still being sent.
-      const busy = () => running > 0 || [...statuses.values()].includes('saving')
+      const busy = () => running > 0 || unheld.size > 0 || [...statuses.keys()].some(key => statusOf(key) === 'saving')
         || executor.getRunningCount() > 0
       const settled = async (): Promise<void> => {
         if (closed || !busy()) return
