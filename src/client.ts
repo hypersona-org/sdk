@@ -168,6 +168,7 @@ export interface Collection<T> {
    * or cannot be parsed; `options.skipped` hears of each. A member that is of this class but invalid (missing required
    * value, text where a choice belongs) makes the call reject with a ShapeMismatchError, so stored data is never
    * silently dropped. A choice the binding does not know reads as its address (see `read`).
+   * A document that is deleted while the call reads is left out.
    */
   list(options?: ListOptions): Promise<Entity<T>[]>
   /**
@@ -574,23 +575,12 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
       return fetched === 'unchanged' ? fetched : parse(resource, fetched)
     },
     async list(listOptions = {}) {
-      const pages: ListingPage[] = wiring.search
-        ? await lws.search(wiring.search, { [CONFORMS_TO]: [kindOf(binding.iri)] })
-        : await lws.list(wiring.container)
-      const members: Member[] = pages.flatMap(page => page.items).filter(item => !item.type.includes('Container'))
-      const found = await inParallel(members, async (member): Promise<Entity<T> | undefined> => {
-        try {
-          return await read(member.id)
-        }
-        catch (error) {
-          if (!(error instanceof ShapeMismatchError) || (error.code !== 'not-this-shape' && error.code !== 'unreadable')) {
-            throw error
-          }
-          listOptions.skipped?.(member.id, error)
-          return undefined
-        }
-      })
-      return found.filter((entity): entity is Entity<T> => entity !== undefined)
+      return readMembers(
+        () => wiring.search ? lws.search(wiring.search, { [CONFORMS_TO]: [kindOf(binding.iri)] }) : lws.list(wiring.container),
+        read,
+        error => error.code === 'not-this-shape' || error.code === 'unreadable',
+        listOptions,
+      )
     },
     async create(data, createOptions = {}) {
       const { text } = write(data, createOptions.id ?? '', createOptions.rest)
@@ -1104,6 +1094,40 @@ export async function findOrCreateContainer(lws: Lws, root: string, title: strin
 
 /** At most this many requests of one batch are in flight at once, so a long listing does not flood the server. */
 const PARALLEL = 6
+
+/**
+ * Reads each document the listing or search `look` finds, without the ones `skips` leaves out. A document that answers
+ * `404` can be deleted between the two, or be kept from the app: `look` is asked once more, and one it no longer names is
+ * left out. One it still names makes the call fail, so stored data is never silently dropped.
+ */
+export async function readMembers<E>(
+  look: () => Promise<ListingPage[]>,
+  read: (resource: string) => Promise<E>,
+  skips: (error: ShapeMismatchError) => boolean,
+  options: ListOptions,
+): Promise<E[]> {
+  const named = async (): Promise<Member[]> => (await look()).flatMap(page => page.items).filter(item => !item.type.includes('Container'))
+  const missing = new Map<string, LwsError>()
+  const found = await inParallel(await named(), async (member): Promise<{ entity: E } | undefined> => {
+    try {
+      return { entity: await read(member.id) }
+    }
+    catch (error) {
+      if (error instanceof ShapeMismatchError && skips(error)) {
+        options.skipped?.(member.id, error)
+        return undefined
+      }
+      if (!(error instanceof LwsError) || (error.status !== 404 && error.status !== 410)) throw error
+      missing.set(member.id, error)
+      return undefined
+    }
+  })
+  if (missing.size > 0) {
+    const kept = (await named()).map(member => missing.get(member.id)).find(error => error !== undefined)
+    if (kept !== undefined) throw kept
+  }
+  return found.flatMap(each => each === undefined ? [] : [each.entity])
+}
 
 /**
  * Maps every item with at most `PARALLEL` calls in flight, and keeps the order of `items`. Each request waits a full
