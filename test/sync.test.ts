@@ -2337,6 +2337,26 @@ describe('offline-first sync (fixture server)', () => {
     await synced.disconnect()
   })
 
+  it('leaves no waiting change on the device after disconnect, also when one of them cannot be read', async () => {
+    const synced = sync()
+    await synced.ready
+    fake.offline = true
+    synced.insert(milk)
+    synced.insert({ ...milk, name: 'Call the vet' })
+    const waiting = () => [...outbox.values.keys()].filter(key => key.includes('tx:'))
+    await until(() => waiting().length === 2, 'the writes kept')
+    const [unreadable] = waiting()
+    const get = outbox.get.bind(outbox)
+    vi.spyOn(outbox, 'get').mockImplementation(async (key) => {
+      if (key === unreadable) throw new DOMException('Failed to read large IndexedDB value', 'UnknownError')
+      return get(key)
+    })
+
+    await synced.disconnect()
+
+    expect([...outbox.values.keys()]).toEqual([])
+  })
+
   it('removes the device copy, a pending write and the remembered address on disconnect, and only its own', async () => {
     const kept = new Map<string, string>()
     const remember = { getItem: (key: string) => kept.get(key) ?? null, setItem: (key: string, value: string) => void kept.set(key, value), removeItem: (key: string) => void kept.delete(key) }

@@ -584,9 +584,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ...storage,
     // The executor sorts the changes by the millisecond and shows them on top of each other: those of the same one in
     // the order they are listed, which in a browser is that of their random ids (THU-1343).
+    // One that cannot be read is still listed, so that a disconnect removes it with the others.
     keys: async () => {
       const keys = await storage.keys()
-      const places = new Map(await Promise.all(keys.map(async (key): Promise<[string, number]> => [key, key.startsWith('tx:') ? placeOf(await storage.get(key)) : 0])))
+      const places = new Map(await Promise.all(keys.map(async (key): Promise<[string, number]> => [key, key.startsWith('tx:') ? placeOf(await storage.get(key).catch(() => null)) : 0])))
       return keys.toSorted((one, two) => places.get(one)! - places.get(two)!)
     },
     set: async (key, change) => {
