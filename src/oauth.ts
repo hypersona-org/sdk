@@ -18,6 +18,17 @@ const ACCESS_TOKEN_TYPE = 'urn:ietf:params:oauth:token-type:access_token'
 const OAUTH_ERROR_CODE = /^[A-Za-z0-9_.-]{1,64}$/u
 /** Type of the service in a persona's identifier document that names the persona's storage. */
 const STORAGE_SERVICE = 'https://www.w3.org/ns/lws#Storage'
+/** How long after the code the server still gives the connections of the other personas of an approval. */
+const OTHERS_WITHIN_MS = 600_000
+/**
+ * How long after a request without an answer it may be sent once more. The server answers a repeat for 30 seconds; a
+ * later one looks to it as if two hold the token, and ends every connection of the approval.
+ */
+const REPEAT_WITHIN_MS = 20_000
+/** Wait before the repeat of a request that got no answer. */
+const REPEAT_AFTER_MS = 2000
+/** Wait after the server said that too many requests came in (`429`). A page may not read its `Retry-After`. */
+const BUSY_WAIT_MS = 10_000
 
 export type OAuthErrorCode =
   | 'discovery_failed'
@@ -96,6 +107,8 @@ export interface IssuerMetadata {
   pushedAuthorizationRequestEndpoint?: string
   /** RFC 7009: where `disconnect()` revokes the tokens, when the server names it on its own origin. */
   revocationEndpoint?: string
+  /** The server lets the person pick several personas for an app that asks (`multiplePersonas`). */
+  multiplePersonasSupported?: boolean
 }
 
 /**
@@ -153,6 +166,17 @@ export interface Token {
    * this one expires; each refresh token works once.
    */
   refreshToken?: string
+  /**
+   * The other personas the person let the app in with the same approval, for an app that asked with
+   * `multiplePersonas`. The token reaches none of them: the session asks for a connection of its own in each.
+   */
+  others?: OtherPersona[]
+}
+
+/** A persona beside the one a token is for: the address of its storage, and its name when it has one. */
+export interface OtherPersona {
+  storage: string
+  name?: string
 }
 
 /** What a session that named no resource learns after sign-in. */
@@ -361,11 +385,13 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
     ;({ subject, name } = idTokenPersona(payload.id_token, options.issuer, options.clientId))
   }
   const storage = options.issuer === undefined ? undefined : grantedStorage(payload.authorization_details, options.issuer)
+  const others = options.issuer === undefined ? [] : otherPersonas(payload.other_personas, options.issuer)
   return {
     ...tokenFrom(payload, now),
     ...(subject === undefined ? {} : { subject }),
     ...(name === undefined ? {} : { name }),
     ...(storage === undefined ? {} : { storage }),
+    ...(others.length === 0 ? {} : { others }),
   }
 }
 
@@ -391,7 +417,24 @@ function grantedStorage(details: unknown, issuer: string): string | undefined {
     roots.add(locations[0])
   }
   const [root] = [...roots]
-  if (roots.size !== 1 || typeof root !== 'string' || !root.endsWith('/')) {
+  if (roots.size !== 1) {
+    throw new OAuthError('invalid_token_response', 'The token response does not name one storage')
+  }
+  return storageUnder(root, issuer)
+}
+
+/** The other personas of a token response (`other_personas`), each held to the same rule as the first one's storage. */
+function otherPersonas(others: unknown, issuer: string): OtherPersona[] {
+  return (Array.isArray(others) ? others as unknown[] : []).map((other) => {
+    const { resource, name } = object(other)
+    const shown = shortName(name)
+    return { storage: storageUnder(resource, issuer), ...(shown === undefined ? {} : { name: shown }) }
+  })
+}
+
+/** The storage address under a persona's storage root, which must be a folder on the issuer's origin. */
+function storageUnder(root: unknown, issuer: string): string {
+  if (typeof root !== 'string' || !root.endsWith('/')) {
     throw new OAuthError('invalid_token_response', 'The token response does not name one storage')
   }
   let location: URL
@@ -438,6 +481,24 @@ async function refreshAccess(options: RefreshOptions): Promise<Token> {
   requireUrl(options.tokenEndpoint, 'token endpoint')
   const body = new URLSearchParams({ grant_type: 'refresh_token', refresh_token: options.refreshToken, client_id: options.clientId })
   if (options.resource !== undefined) body.set('resource', options.resource)
+  return tokenFrom(await postToken(options.tokenEndpoint, body, doFetch, options.timeoutMs), options.now ?? Date.now)
+}
+
+/**
+ * Asks for the connection in another persona of the same approval: a token exchange (RFC 8693) with the refresh token
+ * of the persona the code was for. The answer has an access and a refresh token for that storage alone. The refresh
+ * token sent here is not used up by it.
+ */
+async function exchangeForPersona(options: RefreshOptions & { resource: string }): Promise<Token> {
+  const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
+  requireUrl(options.tokenEndpoint, 'token endpoint')
+  const body = new URLSearchParams({
+    grant_type: TOKEN_EXCHANGE,
+    subject_token: options.refreshToken,
+    subject_token_type: 'urn:ietf:params:oauth:token-type:refresh_token',
+    resource: options.resource,
+    client_id: options.clientId,
+  })
   return tokenFrom(await postToken(options.tokenEndpoint, body, doFetch, options.timeoutMs), options.now ?? Date.now)
 }
 
@@ -549,7 +610,14 @@ export interface TokenSource {
    * `bearerFetch` uses it when the source has it.
    */
   fresh?(): Promise<string | undefined>
+  /** Hears that a request to `url` with this token was answered `401`. `bearerFetch` calls it, and waits for nothing. */
+  refused?(token: string, url: string): void
+  /** The source for a request to `url`, when this one holds the tokens of several storages. `bearerFetch` asks it. */
+  sourceFor?(url: string): TokenSource
 }
+
+/** The tokens for a storage that shares something with the person, as `OAuthSession.visit` gives them. */
+export type VisitSource = Required<Pick<TokenSource, 'token' | 'fresh'>>
 
 export interface SessionOptions {
   /** Hypersona issuer. Discovery fails if the resource names a different one. */
@@ -602,6 +670,14 @@ export interface SessionOptions {
    * `ask` keeps no persona and makes every `start` ask which one, for shared devices or apps where people switch often.
    */
   persona?: PersonaMode
+  /**
+   * True is for an app that can show the data of more than one persona. The session holds a connection of its own in
+   * each, and `personas()` lists them. Needs `access` with the kinds of data the app asks for, and no `resource`.
+   * A server that says it can (`IssuerMetadata.multiplePersonasSupported`) lets the person pick several on one consent
+   * screen. At any other each approval is for one persona, and `start({ persona: 'ask' })` adds the next. An approval
+   * by someone else on the same device adds to the list too: `disconnect()` comes before another person connects.
+   */
+  multiplePersonas?: boolean
 }
 
 /** See `SessionOptions.persona`. */
@@ -635,6 +711,33 @@ export interface PersonaChangedDetail {
   connection: Connection
 }
 
+/** One persona the app is connected to. It is what `createClient` takes: `createClient(persona)`. */
+export interface ConnectedPersona {
+  /** The persona's storage. Compare it to tell two personas apart. */
+  storage: string
+  /** The persona's name, when the server gave one. Text to show, for example in a selector, not an identifier. */
+  name?: string
+  /** The tokens for this storage, and for no other. */
+  auth: TokenSource
+  /**
+   * As `OAuthSession.visit`, with the access the app has in this persona. People share with the person and not with one
+   * persona, so every entry can list the same thing.
+   */
+  visit(storage: string): VisitSource
+}
+
+/** Fired on an `OAuthSession` with `multiplePersonas` when `personas()` gives other personas than before. */
+export const PERSONAS_CHANGED_EVENT = 'personas-changed'
+
+/**
+ * `detail` of `personas-changed`: what is different since the last time. A persona is gone when the person turned the
+ * app off there or the app signed out. The app clears what it kept from that storage.
+ */
+export interface PersonasChangedDetail {
+  added: ConnectedPersona[]
+  removed: OtherPersona[]
+}
+
 /** The part of the Web Storage API a session uses. `sessionStorage` and `localStorage` fit. */
 export interface SessionStore {
   getItem(key: string): string | null
@@ -651,6 +754,27 @@ interface Kept {
   persona?: string
   /** The storage of the last connection, kept with `persona`: the same `sub` can connect another storage. */
   storage?: string
+  /** The personas the app is connected to, under `multiplePersonas`. Each one's tokens are in a record of its own. */
+  personas?: Connection[]
+  waiting?: Waiting
+}
+
+/** The personas of an approval whose connection the app has not asked for yet. */
+interface Waiting {
+  /** Storage of the persona the code was for. The others are asked for with its refresh token. */
+  from: string
+  /** The identifier the approval signed in as. */
+  subject: string
+  /** Epoch milliseconds after which the server gives no more of them. */
+  until: number
+  personas: WaitingPersona[]
+}
+
+interface WaitingPersona extends OtherPersona {
+  /** When it was asked for without an answer so far. */
+  sentAt?: number
+  /** It was asked for a second time without an answer. */
+  repeated?: boolean
 }
 
 /**
@@ -658,6 +782,9 @@ interface Kept {
  * hold the token in memory. Nothing is logged, and nothing is persisted unless the host passes a
  * `store`; the token is only reachable through `token()`, which the bearer wrapper reads.
  * It fires `persona-changed` when a connection completes for another persona than the one before.
+ *
+ * With `multiplePersonas` it holds one connection per persona, each with its own record in the store and its own
+ * refresh, so two tabs that refresh two personas never write over each other. It then fires `personas-changed`.
  */
 export class OAuthSession extends EventTarget implements TokenSource {
   private readonly options: SessionOptions
@@ -672,11 +799,33 @@ export class OAuthSession extends EventTarget implements TokenSource {
   private signOuts = 0
   /** Whether the store took the last write. One that refuses says nothing about what other tabs did. */
   private stored = true
+  /** Under `multiplePersonas`: the personas connected, as the store or this page has them. */
+  private several: Connection[] = []
+  private waiting?: Waiting
+  /** One session per persona, which holds the tokens of its storage. */
+  private readonly holders = new Map<string, OAuthSession>()
+  /** The personas the last `personas-changed` left the page with. */
+  private announced: Connection[] = []
+  private taking?: Promise<void>
+  private later?: ReturnType<typeof setTimeout>
+  /** Told when the server refuses this connection's refresh token, so the session it belongs to drops the persona. */
+  private onRefused?: () => void
 
   constructor(options: SessionOptions) {
     super()
+    if (options.multiplePersonas === true && options.resource !== undefined) {
+      throw new TypeError('multiplePersonas and a resource, which names one storage, exclude each other')
+    }
+    if (options.multiplePersonas === true && options.access === undefined) {
+      throw new TypeError('multiplePersonas needs access: name the kinds of data the app asks for in each persona')
+    }
     this.options = options
     this.restore()
+    if (options.multiplePersonas === true) {
+      this.splitUp()
+      this.announced = this.connected()
+      this.followOtherTabs()
+    }
   }
 
   /** The Hypersona server this session connects to: `options.issuer` as given. */
@@ -695,7 +844,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
   }
 
   private keep(): void {
-    this.write({ issuer: this.issuer, pending: this.pending, current: this.current, found: this.current === undefined ? undefined : this.found, persona: this.remembered, storage: this.remembered === undefined ? undefined : this.rememberedStorage })
+    this.write({ issuer: this.issuer, pending: this.pending, current: this.current, found: this.current === undefined ? undefined : this.found, persona: this.remembered, storage: this.remembered === undefined ? undefined : this.rememberedStorage, personas: this.several.length === 0 ? undefined : this.several, waiting: this.waiting })
   }
 
   /**
@@ -723,7 +872,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
     const { store } = this.options
     if (store === undefined) return
     try {
-      if (kept.pending === undefined && kept.current === undefined && kept.persona === undefined) {
+      if (kept.pending === undefined && kept.current === undefined && kept.persona === undefined && kept.personas === undefined) {
         store.removeItem(this.key())
       } else {
         store.setItem(this.key(), JSON.stringify(kept))
@@ -755,6 +904,8 @@ export class OAuthSession extends EventTarget implements TokenSource {
     this.found = kept.found
     this.remembered = this.remembers() ? kept.persona : undefined
     this.rememberedStorage = this.remembered === undefined ? undefined : kept.storage
+    this.several = kept.personas ?? []
+    this.waiting = kept.waiting
     // A persona kept under `remember` leaves the store once the session no longer remembers one.
     if (kept.persona !== undefined && this.remembered === undefined) this.keep()
   }
@@ -763,6 +914,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
    * Builds the authorization request to send the person to. A string argument is the `resource_metadata` URL, as
    * before. Without a resource the request names the storage of the remembered persona as `login_hint`, or
    * its identifier when no storage is known, unless `options.loginHint` names another or the session asks every time.
+   * With `multiplePersonas` it names the first one that is still connected.
    */
   async start(options: StartOptions | string = {}): Promise<AuthorizationRequest> {
     const asked = typeof options === 'string' ? { resourceMetadata: options } : options
@@ -771,8 +923,11 @@ export class OAuthSession extends EventTarget implements TokenSource {
     const shared = this.shared()
     const remembered = shared === undefined || !this.remembers() ? this.remembered : shared.persona
     const storage = shared === undefined || !this.remembers() ? this.rememberedStorage : shared.storage
+    // Of several personas it is the first one still connected: the last connection can be in one the app was turned off in.
+    const inUse = this.options.multiplePersonas === true && this.remembers() ? this.connected()[0]?.storage : undefined
+    const known = inUse ?? storage
     // The storage says which persona it is, also where the identifier is the person's and the same for all of them.
-    const loginHint = asked.loginHint ?? (hintable(storage) ? storage : remembered)
+    const loginHint = asked.loginHint ?? (hintable(known) ? known : remembered)
     const prompt: Prompt[] = []
     if (asked.persona === 'ask' || (this.options.resource === undefined && this.options.persona === 'ask')) prompt.push('select_account')
     if (asked.review === true) prompt.push('consent')
@@ -807,7 +962,10 @@ export class OAuthSession extends EventTarget implements TokenSource {
     }
     const href = options.access === undefined
       ? request.href
-      : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs, options.whileAway === true ? options.clientId : undefined)
+      : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs, {
+          assignee: options.whileAway === true ? options.clientId : undefined,
+          multiplePersonas: options.multiplePersonas === true && this.issuer.multiplePersonasSupported === true,
+        })
     this.pending = { material, nonce }
     this.keepRequest()
     return { ...request, href }
@@ -846,12 +1004,10 @@ export class OAuthSession extends EventTarget implements TokenSource {
     this.stillConnecting(signOuts, issuer, token)
     if (options.resource === undefined) {
       // The token is held only once the storage it is for is known.
-      // The token response names the storage; a server that does not say is asked through the identifier document.
-      const found = token.storage !== undefined && text(token.subject)
-        ? { subject: token.subject, storage: token.storage }
-        : await this.storageOf(token, issuer)
+      const connection = await this.connectionOf(token, issuer)
       this.stillConnecting(signOuts, issuer, token)
-      this.found = token.name === undefined ? found : { ...found, name: token.name }
+      if (options.multiplePersonas === true) return this.connectSeveral(connection, token, issuer)
+      this.found = connection
     }
     this.current = token
     const now = this.found?.subject
@@ -866,6 +1022,17 @@ export class OAuthSession extends EventTarget implements TokenSource {
       const detail: PersonaChangedDetail = { previous, ...(previousStorage === undefined ? {} : { previousStorage }), connection: this.found }
       this.dispatchEvent(new CustomEvent<PersonaChangedDetail>(PERSONA_CHANGED_EVENT, { detail }))
     }
+  }
+
+  /**
+   * The persona a token is for. The token response names the storage; a server that does not say is asked through the
+   * identifier document.
+   */
+  private async connectionOf(token: Token, issuer: IssuerMetadata): Promise<Connection> {
+    const found = token.storage !== undefined && text(token.subject)
+      ? { subject: token.subject, storage: token.storage }
+      : await this.storageOf(token, issuer)
+    return token.name === undefined ? found : { ...found, name: token.name }
   }
 
   /** The storage the identifier document names. Without it the token is of no use, so it is revoked. */
@@ -885,13 +1052,41 @@ export class OAuthSession extends EventTarget implements TokenSource {
     throw new OAuthError('no_pending_authorization', 'The session was disconnected before the connection was complete')
   }
 
-  /** The persona and storage the person connected, for a session that named no resource. */
+  /**
+   * The personas the app is connected to, each with what `createClient` takes. Switching to another one is choosing
+   * another entry, so it needs no request. With `multiplePersonas` these are the ones the person allowed, in the order
+   * they were added; without it, the one of `connection()`. Empty before a connection and after signing out.
+   *
+   * When a page closed before the app had the connection of every persona, the first call on the next page asks for the
+   * rest, and `personas-changed` says when they are there.
+   */
+  personas(): ConnectedPersona[] {
+    if (this.options.multiplePersonas !== true) {
+      const one = this.connection()
+      return one === undefined ? [] : [{ storage: one.storage, ...(one.name === undefined ? {} : { name: one.name }), auth: this, visit: other => this.visit(other) }]
+    }
+    const connected = this.connected()
+    if (this.waiting !== undefined && this.later === undefined) void this.takeOthers()
+    return connected.map(connection => this.entry(connection))
+  }
+
+  private entry({ storage, name }: Connection): ConnectedPersona {
+    const holder = this.holder(storage)
+    return { storage, ...(name === undefined ? {} : { name }), auth: holder, visit: other => holder.visit(other) }
+  }
+
+  /**
+   * The persona and storage the person connected, for a session that named no resource. With `multiplePersonas` it is
+   * the first of `personas()`, and `token()` and `fresh()` are for its storage.
+   */
   connection(): Connection | undefined {
+    if (this.options.multiplePersonas === true) return this.connected()[0]
     if (this.token() === undefined && this.current?.refreshToken === undefined) return undefined
     return this.found
   }
 
   token(): string | undefined {
+    if (this.options.multiplePersonas === true) return this.first()?.token()
     const current = this.current
     if (current === undefined) return undefined
     if (current.expiresAt !== undefined && current.expiresAt <= (this.options.now ?? Date.now)()) {
@@ -912,6 +1107,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
    * keeps the remembered persona; an unreachable server keeps it, for the next try.
    */
   async fresh(): Promise<string | undefined> {
+    if (this.options.multiplePersonas === true) return this.first()?.fresh()
     const current = this.current
     if (current?.refreshToken === undefined || !this.expiresSoon(current)) return this.token()
     this.refreshing ??= this.underLock(() => this.refresh()).finally(() => {
@@ -920,24 +1116,57 @@ export class OAuthSession extends EventTarget implements TokenSource {
     return this.refreshing
   }
 
+  /**
+   * For a persona of `personas()`: its storage refused this token before it expired, which is how the server answers
+   * once the person turned the app off there. Asking for the next token tells. When that is refused too, the persona
+   * leaves the list now and not when the token expires. A session for one persona does nothing: its app sees the `401`.
+   */
+  refused(token: string, url: string): void {
+    const storage = this.options.resource
+    if (this.onRefused === undefined || storage === undefined || !url.startsWith(folderOf(storage))) return
+    this.refreshing ??= this.underLock(() => this.refresh(token)).finally(() => {
+      this.refreshing = undefined
+    })
+  }
+
   private expiresSoon(token: Token): boolean {
     return token.expiresAt !== undefined && token.expiresAt - REFRESH_AHEAD_MS <= (this.options.now ?? Date.now)()
   }
 
-  private async underLock<T>(work: () => Promise<T>): Promise<T> {
-    const locks = typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { locks?: LockManager }).locks
-    if (this.options.store === undefined || locks === undefined) return work()
-    return locks.request(`${this.key()}:refresh`, work)
+  /**
+   * The tokens for a request to `url`. With `multiplePersonas` those are of the persona whose storage it is in, so a
+   * client made with the session itself never sends one persona's token to the storage of another, also not after the
+   * person turned the app off in the first. For an address in no storage they are the first one's.
+   */
+  sourceFor(url: string): TokenSource {
+    if (this.options.multiplePersonas !== true) return this
+    const connected = this.connected()
+    const own = connected.find(({ storage }) => url.startsWith(folderOf(storage)))
+    if (own !== undefined) return this.holder(own.storage)
+    const inAnother = connected.some(({ storage }) => url.startsWith(new URL('..', storage).href))
+    return inAnother ? { token: () => undefined } : this
   }
 
-  private async refresh(): Promise<string | undefined> {
+  private async underLock<T>(work: () => Promise<T>): Promise<T> {
+    const locks = this.locks()
+    return locks === undefined ? work() : locks.request(`${this.key()}:refresh`, work)
+  }
+
+  /** The Web Locks of the browser, for a session whose store other tabs share. */
+  private locks(): LockManager | undefined {
+    if (this.options.store === undefined || typeof navigator === 'undefined') return undefined
+    return (navigator as Navigator & { locks?: LockManager }).locks
+  }
+
+  /** Asks for the next token when this one expires soon, or is the one the storage refused. */
+  private async refresh(refused?: string): Promise<string | undefined> {
     // Another tab may have refreshed while this one waited: its tokens are in the store, and this tab's refresh
     // token is already spent.
     this.restore()
     const current = this.current
     const issuer = this.issuer
     if (current?.refreshToken === undefined || issuer === undefined) return this.token()
-    if (!this.expiresSoon(current)) return current.accessToken
+    if (current.accessToken !== refused && !this.expiresSoon(current)) return current.accessToken
     let next: Token
     try {
       next = await refreshAccess({
@@ -957,6 +1186,7 @@ export class OAuthSession extends EventTarget implements TokenSource {
       if (!(error instanceof OAuthError) || error.status === undefined || error.status >= 500 || error.status === 429) return this.token()
       // The server refused the refresh token, so there is nothing left to revoke.
       this.forget(true)
+      this.onRefused?.()
       return undefined
     }
     const outcome = this.outcome(current)
@@ -981,9 +1211,13 @@ export class OAuthSession extends EventTarget implements TokenSource {
    *
    * `fresh()` throws an `OAuthError`: `access_denied` while the person has not let the app see what is shared with them,
    * `invalid_target` for an address that is no other persona's storage, `invalid_grant` once the app's own grant ended.
+   *
+   * With `multiplePersonas` it is for what is shared with the first of `personas()`. Each entry there has a `visit` of
+   * its own.
    */
-  visit(storage: string): Required<TokenSource> {
+  visit(storage: string): VisitSource {
     const resource = requireUrl(storage, 'storage').href
+    if (this.options.multiplePersonas === true) return this.visitAsFirst(resource)
     // Good only for the token it was traded for: signing out, or a connection of someone else, ends the visit at once.
     let held: { own: Token, visit: Token } | undefined
     let trading: Promise<string | undefined> | undefined
@@ -1019,6 +1253,21 @@ export class OAuthSession extends EventTarget implements TokenSource {
         return trading
       },
     }
+  }
+
+  /** A visit in the name of the first persona, whichever that is when a token is asked for. */
+  private visitAsFirst(resource: string): VisitSource {
+    let visitor: OAuthSession | undefined
+    let visit: VisitSource | undefined
+    const now = () => {
+      const first = this.first()
+      if (first !== visitor) {
+        visitor = first
+        visit = first?.visit(resource)
+      }
+      return visit
+    }
+    return { token: () => now()?.token(), fresh: async () => now()?.fresh() }
   }
 
   private expiresSoonBy(token: Token, ahead: number): boolean {
@@ -1058,22 +1307,33 @@ export class OAuthSession extends EventTarget implements TokenSource {
    *
    * It also holds against an answer still on its way: tokens of a refresh that arrive later are revoked, not kept, and
    * a `complete()` that is still waiting rejects with `no_pending_authorization`.
+   *
+   * With `multiplePersonas` it signs out of every persona.
    */
   disconnect(options: { keepPersona?: boolean } = {}): void {
-    const { current, issuer } = this
+    const { current: held, issuer: known } = this
+    // Another tab may have renewed or replaced what this one holds. The store forgets that, so it ends here too.
+    if (this.stored) this.restore()
+    const { current, issuer = known, several } = this
     this.signOuts += 1
     this.forget(options.keepPersona === true)
-    if (current !== undefined && issuer !== undefined) this.revoke(issuer, current)
+    if (issuer !== undefined) {
+      if (current !== undefined) this.revoke(issuer, current)
+      if (held !== undefined && lasting(held) !== (current && lasting(current))) this.revoke(issuer, held)
+    }
+    for (const { storage } of several) this.holder(storage).disconnect()
+    this.announce()
   }
 
-  private revoke(issuer: IssuerMetadata, { accessToken, refreshToken }: Token): void {
+  private revoke(issuer: IssuerMetadata, { accessToken, refreshToken }: { accessToken?: string, refreshToken?: string }): void {
     const endpoint = issuer.revocationEndpoint
-    if (endpoint === undefined) return
+    const token = lasting({ accessToken, refreshToken })
+    if (endpoint === undefined || token === undefined) return
     // A refresh token revokes its whole family on the server, the access token with it.
     void revokeToken({
       endpoint,
       clientId: this.options.clientId,
-      token: refreshToken ?? accessToken,
+      token,
       hint: refreshToken === undefined ? 'access_token' : 'refresh_token',
       fetch: this.options.fetch,
       timeoutMs: this.options.timeoutMs,
@@ -1084,12 +1344,286 @@ export class OAuthSession extends EventTarget implements TokenSource {
     this.current = undefined
     this.pending = undefined
     this.found = undefined
+    this.several = []
+    this.waiting = undefined
     if (!keepPersona) {
       this.remembered = undefined
       this.rememberedStorage = undefined
     }
     this.keep()
   }
+
+  // Several personas: this session keeps the list, and one session per storage holds that storage's tokens.
+
+  /** The session that holds the tokens of one storage. It keeps them in its own record, under its own lock. */
+  private holder(storage: string): OAuthSession {
+    let holder = this.holders.get(storage)
+    if (holder === undefined) {
+      const { issuer, clientId, redirectUri, store, fetch: doFetch, now, timeoutMs } = this.options
+      holder = new OAuthSession({ issuer, clientId, redirectUri, store, fetch: doFetch, now, timeoutMs, resource: storage })
+      holder.onRefused = () => this.dropPersona(storage)
+      this.holders.set(storage, holder)
+    }
+    return holder
+  }
+
+  private first(): OAuthSession | undefined {
+    const [first] = this.connected()
+    return first === undefined ? undefined : this.holder(first.storage)
+  }
+
+  /** The personas of the list whose tokens are still there. */
+  private connected(): Connection[] {
+    this.readSeveral()
+    return this.several.filter(({ storage }) => this.holder(storage).holds())
+  }
+
+  /** Whether this session has a token or can get one. Another tab may have connected since it had none. */
+  private holds(): boolean {
+    if (this.current === undefined && this.stored) this.restore()
+    return this.token() !== undefined || this.current?.refreshToken !== undefined
+  }
+
+  /** The tokens as the store has them. It only reads: a refresh that is running compares what this session holds. */
+  private newest(): Token | undefined {
+    const shared = this.shared()
+    return shared === undefined ? this.current : shared.current
+  }
+
+  private hold(token: Token, issuer: IssuerMetadata): void {
+    this.current = token
+    this.issuer = issuer
+    this.keep()
+  }
+
+  /** A change of the list in another tab reaches this page as a `storage` event, when `store` is `localStorage`. */
+  private followOtherTabs(): void {
+    if (typeof window === 'undefined' || typeof window.addEventListener !== 'function') return
+    window.addEventListener('storage', ({ key }) => {
+      // `null` when the whole store was cleared.
+      if (key === null || key === this.key()) this.announce()
+    })
+  }
+
+  /** Takes the list as the store has it, which another tab may have changed. */
+  private readSeveral(): void {
+    const shared = this.shared()
+    if (shared === undefined) return
+    this.several = shared.personas ?? []
+    this.waiting = shared.waiting
+  }
+
+  /** Writes the list, and nothing else: a request that another tab started stays. */
+  private keepSeveral(): void {
+    const shared = this.shared()
+    if (shared === undefined) {
+      this.keep()
+      return
+    }
+    const { issuer, several, waiting, remembered } = this
+    this.write({ ...shared, issuer, personas: several.length === 0 ? undefined : several, waiting, persona: remembered, storage: remembered === undefined ? undefined : this.rememberedStorage })
+  }
+
+  /** A connection from before the app set `multiplePersonas` becomes the first of the list. */
+  private splitUp(): void {
+    const { current, found, issuer } = this
+    if (current === undefined || found === undefined || issuer === undefined) return
+    this.current = undefined
+    this.found = undefined
+    this.holder(found.storage).hold(current, issuer)
+    this.several = [found, ...this.several.filter(({ storage }) => storage !== found.storage)]
+    this.keep()
+  }
+
+  /**
+   * Takes in the persona the code was for, and asks for the others of the same approval. A persona that is connected
+   * already gets the tokens of this approval, and one that the person left out keeps what it has. Tokens that are
+   * replaced are revoked: the app no longer has them, so signing out later could not end them.
+   */
+  private async connectSeveral(connection: Connection, token: Token, issuer: IssuerMetadata): Promise<void> {
+    const { others = [], ...own } = token
+    const { signOuts } = this
+    const { subject, storage: from } = connection
+    this.readSeveral()
+    const replaced = this.holder(from).newest()
+    this.holder(from).hold(own, issuer)
+    if (replaced !== undefined) this.revoke(issuer, replaced)
+    this.list(connection)
+    this.waiting = others.length === 0 || own.refreshToken === undefined
+      ? undefined
+      : { from, subject, until: this.time() + OTHERS_WITHIN_MS, personas: others }
+    if (this.remembers()) {
+      this.remembered = subject
+      this.rememberedStorage = from
+    }
+    this.keepSeveral()
+    clearTimeout(this.later)
+    this.later = undefined
+    await this.takeOthers()
+    if (signOuts !== this.signOuts) {
+      throw new OAuthError('no_pending_authorization', 'The session was disconnected before the connection was complete')
+    }
+  }
+
+  /** Puts a persona on the list: in its own place when it is there already, otherwise at the end. */
+  private list(connection: Connection): void {
+    const { storage } = connection
+    this.several = this.several.some(listed => listed.storage === storage)
+      ? this.several.map(listed => listed.storage === storage ? connection : listed)
+      : [...this.several, connection]
+  }
+
+  /** Drops a persona whose connection the server ended, for example because the person turned the app off there. */
+  private dropPersona(storage: string): void {
+    this.readSeveral()
+    this.several = this.several.filter(listed => listed.storage !== storage)
+    this.keepSeveral()
+    this.announce()
+  }
+
+  /** Fires `personas-changed` when the list differs from what the page was last told. */
+  private announce(): void {
+    if (this.options.multiplePersonas !== true) return
+    const before = this.announced
+    const now = this.connected()
+    this.announced = now
+    const added = notIn(before, now).map(connection => this.entry(connection))
+    const removed = notIn(now, before).map(({ storage, name }) => ({ storage, ...(name === undefined ? {} : { name }) }))
+    if (added.length === 0 && removed.length === 0) return
+    this.dispatchEvent(new CustomEvent<PersonasChangedDetail>(PERSONAS_CHANGED_EVENT, { detail: { added, removed } }))
+  }
+
+  private time(): number {
+    return (this.options.now ?? Date.now)()
+  }
+
+  /** Asks for the connection of every persona that waits, one pass at a time in this page. It never rejects. */
+  private takeOthers(): Promise<void> {
+    this.taking ??= this.takeEach().finally(() => {
+      this.taking = undefined
+    })
+    return this.taking
+  }
+
+  private async takeEach(): Promise<void> {
+    let wait: number | undefined
+    while (wait === undefined) {
+      this.readSeveral()
+      if (this.waiting === undefined) break
+      // The lock of the first persona: no other tab trades its refresh token meanwhile, or asks for the same persona.
+      wait = await this.holder(this.waiting.from).underLock(() => this.takeNext()).catch(() => BUSY_WAIT_MS)
+    }
+    if (wait !== undefined) this.takeLater(wait)
+    this.announce()
+  }
+
+  private takeLater(wait: number): void {
+    const timer = setTimeout(() => {
+      this.later = undefined
+      void this.takeOthers()
+    }, wait)
+    this.later = timer
+    // In Node a timer keeps the process alive. What is left is asked for at the next start.
+    if (typeof timer === 'object') timer.unref()
+  }
+
+  /** Asks for the next persona that waits. Answers how long to wait before going on, or undefined to go on at once. */
+  private async takeNext(): Promise<number | undefined> {
+    this.readSeveral()
+    const { waiting, issuer } = this
+    const next = waiting?.personas[0]
+    if (waiting === undefined || next === undefined) return undefined
+    const refreshToken = this.holder(waiting.from).newest()?.refreshToken
+    const now = this.time()
+    if (issuer === undefined || refreshToken === undefined || now >= waiting.until) {
+      this.wait(waiting, [])
+      return undefined
+    }
+    const rest = waiting.personas.slice(1)
+    if (next.sentAt !== undefined && (next.repeated === true || now - next.sentAt > REPEAT_WITHIN_MS)) {
+      // The answer is lost. Asking again could end every connection, so the person adds this one with a new start().
+      this.wait(waiting, rest)
+      return undefined
+    }
+    // While this persona waits, what the app holds for it is of an earlier approval.
+    const replaces = this.holder(next.storage).newest()?.refreshToken
+    this.wait(waiting, [next.sentAt === undefined ? { ...next, sentAt: now } : { ...next, repeated: true }, ...rest])
+    let token: Token
+    try {
+      token = await exchangeForPersona({
+        tokenEndpoint: issuer.tokenEndpoint,
+        clientId: this.options.clientId,
+        resource: next.storage,
+        refreshToken,
+        fetch: this.options.fetch,
+        now: this.options.now,
+        timeoutMs: this.options.timeoutMs,
+      })
+    } catch (error) {
+      return this.notTaken(waiting, refreshToken, error)
+    }
+    if (!this.stillWaits(waiting)) {
+      // The person signed out meanwhile, here or in another tab. Not when another tab took this persona with the
+      // repeat, which only happens without Web Locks: both answers are one connection at the server.
+      const held = this.holder(next.storage).newest()?.refreshToken
+      if (held === undefined || held === replaces) this.revoke(issuer, token)
+      return undefined
+    }
+    this.holder(next.storage).hold(token, issuer)
+    this.revoke(issuer, { refreshToken: replaces })
+    this.list({ subject: waiting.subject, storage: next.storage, ...(next.name === undefined ? {} : { name: next.name }) })
+    // As the store has the others now: without Web Locks another tab may have asked for one of them meanwhile.
+    this.wait(waiting, (this.waiting?.personas ?? []).filter(({ storage }) => storage !== next.storage))
+    return undefined
+  }
+
+  /** What to do after a request for the first persona of `waiting` that gave no connection. */
+  private async notTaken(waiting: Waiting, sent: string, error: unknown): Promise<number | undefined> {
+    const status = error instanceof OAuthError ? error.status : undefined
+    // No answer, so the server may have given the connection: one repeat, soon.
+    if (status === undefined || status >= 500) return REPEAT_AFTER_MS
+    if (!this.stillWaits(waiting)) return undefined
+    if (status === 429) {
+      this.wait(waiting, waiting.personas)
+      return BUSY_WAIT_MS
+    }
+    // Without Web Locks a refresh can cross this request. Then it asks again with the newest refresh token. With them
+    // a refresh waits for the lock that is held here, so it must not be waited for.
+    const first = this.holder(waiting.from)
+    if (first.locks() === undefined) await first.refreshing
+    const newest = first.newest()?.refreshToken
+    if (!this.stillWaits(waiting)) return undefined
+    this.wait(waiting, newest === undefined || newest === sent ? waiting.personas.slice(1) : waiting.personas)
+    return undefined
+  }
+
+  /** Whether the approval that a request was sent for is still the one that waits, here and in the store. */
+  private stillWaits({ from, until }: Waiting): boolean {
+    this.readSeveral()
+    return this.waiting?.from === from && this.waiting.until === until
+  }
+
+  /** Writes which personas of an approval still wait. */
+  private wait(waiting: Waiting, personas: WaitingPersona[]): void {
+    this.waiting = personas.length === 0 ? undefined : { ...waiting, personas }
+    this.keepSeveral()
+  }
+}
+
+/** The token to end a connection with: a refresh token ends its whole family at the server. */
+function lasting({ accessToken, refreshToken }: { accessToken?: string, refreshToken?: string }): string | undefined {
+  return refreshToken ?? accessToken
+}
+
+/** The folder of a storage, which every address in that storage starts with. */
+function folderOf(storage: string): string {
+  return new URL('.', storage).href
+}
+
+/** The connections of `list` whose storage `other` does not have. */
+function notIn(other: Connection[], list: Connection[]): Connection[] {
+  const storages = new Set(other.map(({ storage }) => storage))
+  return list.filter(({ storage }) => !storages.has(storage))
 }
 
 /** Whether an absolute address is on the origin. A relative address has no origin to match. */
@@ -1294,11 +1828,16 @@ export function bearerFetch(source: TokenSource, origin: string, inner: typeof f
     const headers = new Headers(init?.headers ?? (wrapped ? input.headers : undefined))
     headers.delete('Authorization')
     const ours = sameOrigin(url, target)
-    const token = ours && source.fresh !== undefined ? await source.fresh() : source.token()
+    // The address as it is sent: without `..`, and with the origin in lower case.
+    const address = ours ? new URL(url).href : url
+    const holder = source.sourceFor?.(address) ?? source
+    const token = ours && holder.fresh !== undefined ? await holder.fresh() : holder.token()
     if (token !== undefined && ours) {
       headers.set('Authorization', `Bearer ${token}`)
     }
-    return wrapped ? inner(new Request(input, { ...init, headers })) : inner(url, { ...init, headers })
+    const answer = await (wrapped ? inner(new Request(input, { ...init, headers })) : inner(url, { ...init, headers }))
+    if (answer.status === 401 && token !== undefined && ours) holder.refused?.(token, address)
+    return answer
   }
 }
 
@@ -1349,6 +1888,7 @@ function checkIssuer(metadata: Record<string, unknown>, issuerUrl: string): Issu
     issParameterSupported: metadata.authorization_response_iss_parameter_supported === true,
     ...(typeof pushed === 'string' ? { pushedAuthorizationRequestEndpoint: pushed } : {}),
     ...(revocation === undefined ? {} : { revocationEndpoint: revocation }),
+    ...(metadata.multiple_personas_supported === true ? { multiplePersonasSupported: true } : {}),
   }
 }
 
@@ -1393,7 +1933,7 @@ const PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
  * Pushes the request (RFC 9126) with what the app asks for, and returns the address to send the
  * person to: the authorization endpoint with the client id and the `request_uri` only.
  */
-async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number, assignee?: string): Promise<string> {
+async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number, { assignee, multiplePersonas }: { assignee?: string, multiplePersonas: boolean }): Promise<string> {
   const endpoint = issuer.pushedAuthorizationRequestEndpoint
   if (endpoint === undefined) {
     throw discoveryFailed('The issuer names no pushed authorization request endpoint')
@@ -1415,9 +1955,10 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
     datatypes: item.datatypes,
     actions: item.actions,
     ...(item.purpose === undefined ? {} : { purpose: item.purpose }),
+    ...(multiplePersonas ? { multiple_personas: true } : {}),
   }))
   // The same entries again for the app itself: the server takes one answer for all of it, so they ask the same. The
-  // purpose is said once, because the server limits how long the request may be.
+  // purpose is said once, because the server limits how long the request may be, and so is that it takes several personas.
   const forItself = assignee === undefined ? [] : details.map(({ type, datatypes, actions }) => ({ type, datatypes, actions, assignee }))
   body.set('authorization_details', JSON.stringify([...details, ...forItself]))
   let response: Response
@@ -1560,8 +2101,14 @@ function idTokenPersona(idToken: string, issuer: string | undefined, clientId: s
   // Without the claim, `name` is the persona's only when the subject is the persona: a person's `name` is their own.
   const fallback = PERSON_SUBJECT.test(payload.sub) ? undefined : payload.name
   const given = PERSONA_NAME_CLAIM in payload ? payload[PERSONA_NAME_CLAIM] : fallback
-  const name = typeof given === 'string' ? given.trim() : ''
-  return { subject: payload.sub, ...(name === '' || name.length > MAX_NAME_LENGTH ? {} : { name }) }
+  const name = shortName(given)
+  return { subject: payload.sub, ...(name === undefined ? {} : { name }) }
+}
+
+/** A name that is short text, trimmed. Anything else is no name. */
+function shortName(value: unknown): string | undefined {
+  const name = typeof value === 'string' ? value.trim() : ''
+  return name === '' || name.length > MAX_NAME_LENGTH ? undefined : name
 }
 
 /** Reads a kept session record, taking only fields of the expected type. Anything else is dropped. */
@@ -1577,11 +2124,13 @@ function keptRecord(raw: unknown): Kept {
   const current = keptToken(object(record.current))
   if (current !== undefined) {
     kept.current = current
-    const found = object(record.found)
-    if (text(found.subject) && text(found.storage)) {
-      kept.found = { subject: found.subject, storage: found.storage, ...(text(found.name) ? { name: found.name } : {}) }
-    }
+    const found = keptConnection(record.found)
+    if (found !== undefined) kept.found = found
   }
+  const personas = keptList(record.personas).map(keptConnection).filter(persona => persona !== undefined)
+  if (personas.length > 0) kept.personas = personas
+  const waiting = keptWaiting(object(record.waiting))
+  if (waiting !== undefined) kept.waiting = waiting
   if (hintable(record.persona)) {
     kept.persona = record.persona
     if (hintable(record.storage)) kept.storage = record.storage
@@ -1592,6 +2141,24 @@ function keptRecord(raw: unknown): Kept {
 /** Whether the server takes the value as a `login_hint`. */
 function hintable(value: unknown): value is string {
   return text(value) && value.length <= MAX_LOGIN_HINT_LENGTH && !/\s/u.test(value)
+}
+
+function keptList(value: unknown): unknown[] {
+  return Array.isArray(value) ? value as unknown[] : []
+}
+
+function keptConnection(value: unknown): Connection | undefined {
+  const { subject, storage, name } = object(value)
+  if (!text(subject) || !text(storage)) return undefined
+  return { subject, storage, ...(text(name) ? { name } : {}) }
+}
+
+function keptWaiting({ from, subject, until, personas }: Record<string, unknown>): Waiting | undefined {
+  const others = keptList(personas).map(object).flatMap(({ storage, name, sentAt, repeated }): WaitingPersona[] => text(storage)
+    ? [{ storage, ...(text(name) ? { name } : {}), ...(typeof sentAt === 'number' ? { sentAt } : {}), ...(repeated === true ? { repeated } : {}) }]
+    : [])
+  if (!text(from) || !text(subject) || typeof until !== 'number' || others.length === 0) return undefined
+  return { from, subject, until, personas: others }
 }
 
 function text(value: unknown): value is string {

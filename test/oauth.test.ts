@@ -1528,6 +1528,27 @@ describe('signing out while an answer is on its way (fake OP)', () => {
     expect(session().connection()).toBeUndefined()
   })
 
+  it('ends both connections when another tab connected again, since the store then has neither', async () => {
+    const { op, store, session } = setup()
+    const [s, other] = [session(), session()]
+    await connect(op, s)
+    await connect(op, other)
+    const [first, second] = [...op.refreshTokens.keys()]
+    s.disconnect()
+    await settled()
+    expect(revoked(op).sort()).toEqual([first, second].sort())
+    expect(store.items.size).toBe(0)
+  })
+
+  it('ends what another tab connected when this one was opened before it', async () => {
+    const { op, session } = setup()
+    const s = session()
+    await connect(op, session())
+    s.disconnect()
+    await settled()
+    expect(revoked(op)).toEqual([lastRefreshToken(op)])
+  })
+
   it('stays signed out when another tab signed out during the refresh', async () => {
     const { op, store, wire, clock, session } = setup()
     const s = session()

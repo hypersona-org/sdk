@@ -76,6 +76,23 @@ await todos.ready
 todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 ```
 
+## Work in several personas
+
+A person can keep work and home apart in two personas. An app that shows both side by side asks for that with `multiplePersonas: true`. `session.personas()` then lists every persona the app is connected to, each with a connection of its own:
+
+```js
+const session = new OAuthSession({ issuer: base, clientId, redirectUri, store: localStorage, access, multiplePersonas: true })
+
+for (const persona of session.personas()) {
+  const todos = await createClient(persona).shape(todoShape)
+  console.log(persona.name, await todos.list())
+}
+```
+
+Switching to another persona is choosing another entry, so it sends nothing. `session.start({ persona: 'ask' })` lets the person add one, and the session fires `personas-changed` when one comes or goes. Without the option an app works in one persona.
+
+How many the person can pick at once depends on the server. One that says `multiple_personas_supported` in its metadata shows a switch for each persona on the approval page. https://app.hypersona.org does not offer that yet (December 2026): there each approval is for one persona, so the list starts with one entry. `start({ persona: 'ask' })` then opens the page where the person switches the app to another persona, and the session adds that one to the list and keeps the first. The code above is the same for both.
+
 ## Act while the person is away (a service)
 
 A server of yours, such as one that writes a digest each morning, can work on a person's data with nobody signed in. It signs in with its own key, once the person allowed that. [Work while the person is away](https://developer.hypersona.org/how-to/sign-in-as-a-service/) shows every step; in short:
@@ -138,7 +155,7 @@ for (const { start } of occurrences(event, january)) console.log(event.summary, 
 
 ## Share with someone
 
-`findHandle('@sam', { issuer })` looks a person up by their handle. `client.share({ things, to, returnTo, state })` asks the person to share a document, a collection or kinds with them and answers the Hypersona page to send them to: nothing is shared until they confirm there. `state` is required: `shareOutcome(location.href, { issuer, state })` reads the way back (`sent` or `cancelled`) and takes none without the state the app kept, so use the kept state up and clear the address bar before reading it. `change: true` only suggests change; the page may offer looking only. `client.sharedByMe()` lists the shares the app started, with `to` only when the person kept the handle the app filled in, and rights `look`, `change`, `add` and `remove`. `client.sharedWithMe()` lists what others share with the person (handles in both lists come without the `@` that `findHandle` puts in front), and `createClient({ storage, auth: session.visit(storage) })` opens one of those storages with a short visit token, which signing out ends. On that storage read with `shape(Todo, { anywhere: true }).in(collection)`: a plain `shape(Todo)` looks for a home folder there and answers 404.
+`findHandle('@sam', { issuer })` looks a person up by their handle. `client.share({ things, to, returnTo, state })` asks the person to share a document, a collection or kinds with them and answers the Hypersona page to send them to: nothing is shared until they confirm there. `state` is required: `shareOutcome(location.href, { issuer, state })` reads the way back (`sent` or `cancelled`) and takes none without the state the app kept, so use the kept state up and clear the address bar before reading it. `change: true` only suggests change; the page may offer looking only. `client.sharedByMe()` lists the shares the app started, with `to` only when the person kept the handle the app filled in, and rights `look`, `change`, `add` and `remove`. `client.sharedWithMe()` lists what others share with the person (handles in both lists come without the `@` that `findHandle` puts in front), and `createClient({ storage, auth: session.visit(storage) })` opens one of those storages with a short visit token, which signing out ends (with `multiplePersonas`, `persona.visit(storage)` for what is shared with that persona). On that storage read with `shape(Todo, { anywhere: true }).in(collection)`: a plain `shape(Todo)` looks for a home folder there and answers 404.
 
 ## Let a coding agent do it
 
