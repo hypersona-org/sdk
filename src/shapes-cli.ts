@@ -542,6 +542,9 @@ function init(file: string, options: Record<string, string>, base: string, io: S
   return 0
 }
 
+/** The first version of a new package. ShapeHub and a grant take a whole major version as one kind, 0.x too. */
+export const STARTER_VERSION = '1.0.0'
+
 /** A small package with one shape, written for the address it will be published at. */
 export function starter(base: string, developer: string, slug: string): string {
   // A new package is named at ShapeHub's own address: https://shapehub.org/{developer}/{slug} on the hosted service.
@@ -550,14 +553,14 @@ export function starter(base: string, developer: string, slug: string): string {
 @prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
 @prefix schema: <https://schema.org/> .
-@prefix :       <${home}/0.1.0#> .
+@prefix :       <${home}/${STARTER_VERSION}#> .
 
-# The package. Its address is ${home}/0.1.0.
+# The package. Its address is ${home}/${STARTER_VERSION}.
 # A published version never changes: to change something, raise hsd:packageVersion
 # and the version in the ":" prefix above, then publish again.
 <${home}> a hsd:Package ;
     hsd:slug "${slug}" ;
-    hsd:packageVersion "0.1.0" ;
+    hsd:packageVersion "${STARTER_VERSION}" ;
     hsd:contains :Thing .
 
 # One kind of document. Rename Thing, and give it the class your documents have.
