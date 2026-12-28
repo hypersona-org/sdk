@@ -1785,4 +1785,53 @@ describe('a later change after a refused one, when someone else changed the row 
     expect(stored(resource)).toMatchObject({ name: 'Buy rice milk', endTime })
     expect(synced.conflict(key)?.mine).toEqual({ name: 'Buy oat milk' })
   })
+  /** Two rows changed together, of which the second is refused, and then more changes of the row that is not. */
+  async function changedTogether(isFirst: boolean, more: Partial<Todo>[], { theirs, isReopened = false }: { theirs?: Partial<Todo>, isReopened?: boolean } = {}) {
+    const row = await withRow()
+    const { key } = row
+    let { synced } = row
+    const other = synced.insert({ ...milk, name: 'Buy bread' }).key
+    await until(() => synced.pending() === 0, 'the second row')
+    const resource = synced.rows.get(synced.currentKey(key))!.resource!
+    await pause(300)
+    const refusedKey = synced.currentKey(other)
+    fake.offline = true
+    synced.batch(() => {
+      if (isFirst) synced.update(key, { name: 'Buy soy milk' })
+      synced.update(refusedKey, { name: 'Refused' })
+      if (!isFirst) synced.update(key, { name: 'Buy soy milk' })
+    })
+    for (const change of more) synced.update(key, change)
+    await pause(100)
+    if (theirs !== undefined) fake.update(resource, JSON.stringify({ ...stored(resource), ...theirs }))
+    let refusals = 0
+    connection = body => body.includes('Refused') && refusals++ === 0 ? 'refuse' : undefined
+    if (isReopened) synced.close()
+    fake.offline = false
+    if (isReopened) synced = await reload(synced)
+    await synced.refresh()
+    synced.retryNow()
+    await until(() => refusals > 0 && synced.pending() === 0, 'all to be sent')
+    await pause(200)
+    return { synced, key: synced.currentKey(key), resource }
+  }
+
+  it.each([false, true])('leaves their value when another row of the same batch was refused, opened again: %s', async (isReopened) => {
+    const { synced, key, resource } = await changedTogether(true, [{ actionStatus: 'CompletedActionStatus' }], { theirs: { endTime }, isReopened })
+    expect(stored(resource)).toMatchObject({ name: 'Buy soy milk', endTime, actionStatus: 'CompletedActionStatus' })
+    expect(synced.conflict(key)).toBeUndefined()
+  })
+
+  it.each([false, true])('asks when both changed the same property of such a row, opened again: %s', async (isReopened) => {
+    const mine = '2026-12-09T08:00:00.000Z'
+    const { synced, key, resource } = await changedTogether(true, [{ endTime: mine }], { theirs: { endTime }, isReopened })
+    expect(stored(resource)).toMatchObject({ name: 'Buy soy milk', endTime })
+    expect(synced.conflict(key)?.mine).toEqual({ endTime: mine })
+  })
+
+  it.each([false, true])('asks nothing about a value of their own that an earlier change took along, opened again: %s', async (isReopened) => {
+    const { synced, key, resource } = await changedTogether(false, [{ endTime }, { name: 'Buy oat milk' }], { isReopened })
+    expect(synced.conflict(key)).toBeUndefined()
+    expect(stored(resource)).toMatchObject({ name: 'Buy oat milk', endTime })
+  })
 })
