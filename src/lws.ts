@@ -456,11 +456,13 @@ export class Lws {
   /**
    * Replaces the content. `conformsTo` names the shape version the content was written for: when the resource
    * declares an older version of the same shape at the same major version, the server moves the declaration to it in
-   * the same write and checks the content against it. It declares nothing on a resource of another kind.
+   * the same write and checks the content against it. It declares nothing on a resource of another kind. LWS lets a
+   * `PUT` change content only, unless the request asks for its links with `Prefer: set-linkset`, so it does.
    */
   async replace(iri: string, body: string, contentType: string, ifMatch: string, conformsTo: string[] = []): Promise<string> {
     const headers = new Headers({ 'Content-Type': contentType, 'If-Match': ifMatch })
     conformsTo.forEach(shape => headers.append('Link', `<${shape}>; rel="${CONFORMS_TO}"`))
+    if (conformsTo.length > 0) headers.set('Prefer', 'set-linkset')
     const response = await this.request(iri, { method: 'PUT', headers, body })
     return response.headers.get('ETag') ?? ''
   }

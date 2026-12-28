@@ -153,6 +153,19 @@ describe('denial codes', () => {
   })
 })
 
+describe('a replace', () => {
+  it('asks for its links only when it has any, since a PUT otherwise changes content alone', async () => {
+    const sent: Headers[] = []
+    const lws = new Lws(async (_input, init = {}) => {
+      sent.push(new Headers(init.headers))
+      return new Response(null, { status: 204, headers: { ETag: '"2"' } })
+    })
+    await lws.replace('http://storage.example/doc', 'text', 'text/plain', '"1"')
+    await lws.replace('http://storage.example/doc', '{}', 'application/ld+json', '"1"', ['http://hub.example/todo@1.5.0#Todo'])
+    expect(sent.map(headers => headers.get('Prefer'))).toEqual([null, 'set-linkset'])
+  })
+})
+
 describe('container listings', () => {
   const LWS_JSON = 'application/ld+json; profile="https://www.w3.org/ns/lws/v1"'
 

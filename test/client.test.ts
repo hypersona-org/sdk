@@ -62,6 +62,7 @@ describe('typed Todo collection (fixture server)', () => {
     await todos.update(created, { ...open, name: 'Changed' })
     const put = fake.requests.find(request => request.method === 'PUT' && request.url === created.resource)
     expect(put?.headers.get('Link')).toBe(`<${todoShape.iri}>; rel="http://purl.org/dc/terms/conformsTo"`)
+    expect(put?.headers.get('Prefer')).toBe('set-linkset')
   })
 
   it('refuses a stale etag with the server problem', async () => {
