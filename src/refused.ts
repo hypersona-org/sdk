@@ -29,7 +29,8 @@ export interface Removal {
 export type Redo<T> =
   | { type: 'insert', row: Row<T> }
   | { type: 'folder', folder: Folder }
-  | { type: 'update', key: string, patch: Patch }
+  /** `base` has what these properties were before the change. An entry of an earlier SDK has none. */
+  | { type: 'update', key: string, patch: Patch, base?: Patch }
   | { type: 'delete', key: string }
 
 /** A change of the same batch that was not sent, because one before it was refused. */
