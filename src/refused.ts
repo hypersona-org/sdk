@@ -44,6 +44,14 @@ export interface Later<T> {
   seen?: { data: Record<string, unknown>, rest?: Rest }
 }
 
+/** What a question was about. One of an earlier SDK has none of it. */
+export interface About<T> {
+  /** The version of the row that the person was asked about. */
+  etag?: string
+  /** The row as this device wanted it, for a change. */
+  wanted?: Row<T>
+}
+
 /** A refused write, or a conflict that kept the stored value. */
 export interface Kept<T> {
   id: string
@@ -52,7 +60,9 @@ export interface Kept<T> {
   redo: Redo<T>[]
   /** What `retry` does after that. */
   later?: Later<T>[]
-  conflict?: { key: string, kind: KeptConflict<T>['kind'], mine: Patch }
+  conflict?: { key: string, kind: KeptConflict<T>['kind'], mine: Patch } & About<T>
+  /** The versions of the rows that `redo` removes, by key. An entry of an earlier SDK has none. */
+  etags?: Record<string, string>
   /** The refused change, by its id in the outbox. */
   change?: string
   /** The addresses of the rows named here by the key they had before they were stored. */
