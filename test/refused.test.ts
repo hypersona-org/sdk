@@ -937,7 +937,7 @@ describe('an app that decides at once, in onStatus (THU-1339)', () => {
     return { page: tab(), key, resource }
   }
   /** Sends what waits, and calls `decide` the first time that `isTold`, from the listener itself. */
-  async function decideAtOnce(page: Synced<Todo>, isTold: () => boolean, decide: () => void) {
+  async function decideAtOnce(page: Synced<Todo>, isTold: () => boolean, decide: () => void, ends = () => page.flush()) {
     let once = false
     page.onStatus(() => {
       if (once || !isTold()) return
@@ -949,7 +949,7 @@ describe('an app that decides at once, in onStatus (THU-1339)', () => {
     page.retryNow()
     await until(() => once, 'the app to be told')
     await pause(300)
-    await page.flush()
+    await ends()
   }
   const changedElsewhere = (resource: string) =>
     fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body) as Todo, name: 'Buy rice milk', actionStatus: 'CompletedActionStatus' }))
@@ -995,6 +995,72 @@ describe('an app that decides at once, in onStatus (THU-1339)', () => {
     changedElsewhere(resource)
     await decideAtOnce(page, () => page.conflict(key) !== undefined, () => page.useMine(key))
     expect(saved()).toEqual([])
+    expect(page.conflict(key)).toBeUndefined()
+  })
+
+  describe('while a change to another row is lost on the way', () => {
+    type Changes = (synced: Synced<Todo>, key: string, other: string) => void
+    const renames: Changes = (synced, key, other) => {
+      synced.update(key, { name: 'Buy oat milk' })
+      synced.update(other, { name: 'Buy six eggs' })
+    }
+    const removes: Changes = (synced, key, other) => {
+      synced.remove(key)
+      synced.update(other, { name: 'Buy six eggs' })
+    }
+    const both = ['Buy oat milk', 'Buy six eggs']
+    it.each<[string, Changes, number, string[]]>([
+      ['a change', renames, 0, both],
+      ['a removal', removes, 0, ['Buy six eggs']],
+      ['a batch, which is sent again', (synced, ...keys) => synced.batch(() => renames(synced, ...keys)), 0, both],
+      ['a batch, answered while it waits to be sent again', (synced, ...keys) => synced.batch(() => renames(synced, ...keys)), 600, both],
+    ])('useMine holds: %s', async (_what, change, after, wanted) => {
+      const { synced, key } = await withRow()
+      const resource = documents()[0]![0]
+      const other = synced.insert({ ...milk, name: 'Buy eggs' })
+      await until(() => synced.currentKey(other.key) !== other.key, 'the new key')
+      await pause(250)
+      fake.offline = true
+      change(synced, key, synced.currentKey(other.key))
+      await pause(100)
+      changedElsewhere(resource)
+      connection = body => body.includes('Buy six eggs') ? 'drop' : undefined
+      let answered = false
+      await decideAtOnce(synced, () => synced.conflict(key) !== undefined, () => {
+        setTimeout(() => {
+          answered = true
+        }, after)
+        if (after === 0) synced.useMine(key)
+        else setTimeout(() => synced.useMine(key), after)
+      }, () => until(() => answered, 'the answer'))
+      await pause(100)
+      connection = undefined
+      await until(() => {
+        synced.retryNow()
+        return synced.pending() === 0
+      }, 'all to be sent')
+      await pause(300)
+      expect(saved()).toEqual(wanted)
+      expect(synced.conflict(key)).toBeUndefined()
+    })
+  })
+
+  it.each([[false], [true]])('useMine for every question ends, after two changes of one property (made by an earlier page: %s)', async (reloads) => {
+    const { page, key, resource } = await changedOffline(reloads, (synced, row) => {
+      synced.update(row, { name: 'Buy soy milk' })
+      synced.update(row, { name: 'Buy oat milk' })
+    })
+    changedElsewhere(resource)
+    let answers = 0
+    page.onStatus(() => {
+      if (page.conflict(key) === undefined || answers === 100) return
+      answers++
+      page.useMine(key)
+    })
+    await decideAtOnce(page, () => page.conflict(key) !== undefined, () => undefined)
+    await until(() => page.pending() === 0, 'all to be sent')
+    expect(answers).toBeLessThan(100)
+    expect(saved()).toEqual(['Buy oat milk'])
     expect(page.conflict(key)).toBeUndefined()
   })
 })

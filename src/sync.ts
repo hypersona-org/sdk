@@ -242,7 +242,7 @@ export interface Synced<T> {
    * device, so they are here again after a reload: a refused insert is in no row, and this is where an app finds it.
    */
   failures(): FailedWrite<T>[]
-  /** Writes this device's values of a kept conflict after all. */
+  /** Writes this device's values of a kept conflict after all, once no other change of the row waits to be sent. */
   useMine(key: string): void
   /**
    * Sends a failed write again, and after it the writes of its `batch` that were not sent. One of those that changes or
@@ -421,7 +421,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The addresses that changes in the outbox carry for the first keys they name, when another tab made the row. */
   const firstKeys = new Map<string, string>()
   const addressOf = (key: string): string | undefined => firstKeys.get(key) ?? tabOutbox?.addressOf(key)
-  /** The changes of earlier pages and closed tabs that this one sends, by where the outbox has them, with the first keys they name. */
+  /** The changes of earlier pages and closed tabs that this one sends, by where the outbox has them, with the keys they name. */
   const others = new Map<string, string[]>()
   /** The addresses such changes name their rows by. */
   const addressed = new Set<string>()
@@ -596,7 +596,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         const named = (row: unknown) => ({ ...(row as Row<T>), key: here, resource: address })
         return { ...mutation, key: here, globalKey: mutation.globalKey.replace(key, here), modified: named(mutation.modified), original: named(mutation.original) } as typeof mutation
       })
-      others.set(isUnder(change), mutations.map(mutation => String(mutation.key)).filter(key => key.startsWith('urn:uuid:')))
+      others.set(isUnder(change), mutations.map(mutation => String(mutation.key)))
       return { ...change, mutations, metadata: { ...change.metadata, addresses: [...addresses] } }
     })
   }
@@ -2332,14 +2332,23 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const key = current(given)
     const kept = conflicts.get(key)
     if (kept === undefined) return
-    // `onStatus` tells of a conflict a moment before this device's change is off the screen: what is made again then
-    // changes nothing, and would be lost (THU-1339).
+    const { kind, mine } = kept
     const shown = rows.get(key)?.data as Record<string, unknown> | undefined
-    const isShown = kept.kind === 'delete' ? shown === undefined : shown !== undefined && Object.entries(kept.mine).some(([name, value]) => same(shown[name], value))
-    if (isShown && (queued.has(key) || others.size > 0)) {
+    const held = stored.get(key)
+    const isRemoved = kind === 'delete' && shown === undefined
+    if (isRemoved && held === undefined) {
+      cleared(key)
+      return
+    }
+    // The value still shows for a moment after its change ended: made again then, it would change nothing, and be lost.
+    const theirs = held === undefined ? {} : toKeys(held.data) as Record<string, unknown>
+    const isShown = isRemoved || (shown !== undefined && Object.entries(mine).some(([name, value]) => same(shown[name], value) && !same(theirs[name], value)))
+    // An answer sent behind a waiting change of the row would lose to it, and be asked again without end (THU-1339).
+    if (queued.has(key) || isTaken(key) || isShown) {
       again.set(given, () => {
-        // Not a later conflict, which the person has not seen.
-        if (conflicts.get(current(given)) === kept) useMine(given)
+        // Not a later question, which the person has not seen. The same one can be noted anew: a batch is sent again.
+        const now = conflicts.get(current(given))
+        if (now?.kind === kind && same(now.mine, mine)) useMine(given)
       })
       if (!queued.has(key)) askAgain()
       return
