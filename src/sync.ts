@@ -1884,13 +1884,15 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (!stored.has(key) && mutation.type === 'delete') dropLater(key)
       if (mutation.type === 'delete') return await removeStored(home, key, asRemoved(mutation.original as Row<T>, removal, change.moved))
       if (!stored.has(key)) refuseWithInsert(mutation, change)
-      if (rebase.delete(key) && stored.has(key)) {
+      const isRebased = rebase.delete(key)
+      const under = refusedUnder(key)
+      if (isRebased && under.length === 0 && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
-        // The row as this device wants it, with the earlier change that was refused.
+        // The row as this device wants it, with the earlier change that could not be sent: nothing says what that was.
         whole = { mine: changedFrom(now, (mutation.modified.data ?? {})), original: now }
         return await updateStored(home, key, whole.mine, now, sent(), true)
       }
-      whole = onRefused(key, mutation)
+      whole = onRefused(mutation, under)
       await updateStored(home, key, whole.mine, whole.original, sent())
     }
     catch (error) {
@@ -1899,23 +1901,24 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
-  /** A change of the row that was not sent, because one before it in its batch was refused. */
-  const notSentOf = (key: string) => [...failures.values()].flatMap(({ kept }) => redoAfter(kept)).find(redo => redo.type === 'update' && current(redo.key) === key) as Extract<Redo<T>, { type: 'update' }> | undefined
+  /** The changes of the row that were refused, or not sent after a refused one, the last one first. */
+  const refusedUnder = (key: string) => [updateIn(refusedBefore(key)), ...[...failures.values()].flatMap(({ kept }) => redoAfter(kept))]
+    .flatMap(redo => redo?.type === 'update' && redo.base !== undefined && current(redo.key) === key ? [{ wanted: fromPatch(redo.patch), base: fromPatch(redo.base) }] : [])
+    .reverse()
 
   /**
-   * A change of an earlier page, made on top of one that was then refused or not sent. It takes that one along, as a
-   * later change does on the page that made both, and is compared with the row before it.
+   * A change that was made on top of one that was then refused or not sent. It takes that one along, and is compared
+   * with the row before it: what someone else changed meanwhile stays, or is a question.
    */
-  const onRefused = (key: string, mutation: PendingMutation<Row<T>>) => {
-    const mine = changesOf(mutation)
-    const original = ((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>
-    const { patch, base: before } = updateIn(refusedBefore(key)) ?? notSentOf(key) ?? {}
-    if (patch === undefined || before === undefined) return { mine, original }
-    const wanted = fromPatch(patch)
-    const base = fromPatch(before)
-    const under = Object.keys(wanted).filter(name => same(original[name], wanted[name]))
-    const of = (values: Record<string, unknown>) => Object.fromEntries(under.map(name => [name, values[name]]))
-    return { mine: { ...of(wanted), ...mine } as typeof mine, original: { ...original, ...of(base) } }
+  const onRefused = (mutation: PendingMutation<Row<T>>, under: ReturnType<typeof refusedUnder>) => {
+    let mine: Record<string, unknown> = changesOf(mutation)
+    let original = ((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>
+    for (const { wanted, base } of under) {
+      const names = Object.keys(wanted).filter(name => same(original[name], wanted[name]))
+      mine = { ...Object.fromEntries(names.map(name => [name, wanted[name]])), ...mine }
+      original = { ...original, ...Object.fromEntries(names.map(name => [name, base[name]])) }
+    }
+    return { mine: mine as Partial<Record<keyof T & string, unknown>>, original }
   }
 
   /** The entry that has the insert of a new row that is not stored: one that was refused, or not sent after one. */

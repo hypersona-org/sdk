@@ -1749,3 +1749,40 @@ describe('a refused change with a later one of the same row waiting (THU-1344)',
     })
   })
 })
+
+describe('a later change after a refused one, when someone else changed the row (THU-1347)', () => {
+  const endTime = '2026-12-05T08:00:00.000Z'
+  const stored = (resource: string) => JSON.parse((fake.resources.get(resource) as { body: string }).body) as Todo
+
+  /** Two changes of one row made offline, of which the first is refused. The page reads what someone else stored first. */
+  async function changedMeanwhile(first: Partial<Todo>, theirs: Partial<Todo>) {
+    const { synced, key } = await withRow()
+    const resource = documents()[0]![0]
+    fake.offline = true
+    synced.update(key, first)
+    synced.update(key, { name: 'Buy oat milk' })
+    await pause(100)
+    fake.update(resource, JSON.stringify({ ...stored(resource), ...theirs }))
+    let refusals = 0
+    connection = () => refusals++ === 0 ? 'refuse' : undefined
+    fake.offline = false
+    await synced.refresh()
+    synced.retryNow()
+    await until(() => refusals > 0 && synced.pending() === 0, 'all to be sent')
+    await pause(200)
+    return { synced, key, resource }
+  }
+
+  it('leaves their value of another property', async () => {
+    const { synced, key, resource } = await changedMeanwhile({ name: 'Buy soy milk' }, { endTime })
+    expect(stored(resource)).toMatchObject({ name: 'Buy oat milk', endTime })
+    expect(synced.conflict(key)).toBeUndefined()
+    expect(synced.failures()).toEqual([])
+  })
+
+  it('asks about a property that both changed, and stores the rest', async () => {
+    const { synced, key, resource } = await changedMeanwhile({ endTime }, { name: 'Buy rice milk' })
+    expect(stored(resource)).toMatchObject({ name: 'Buy rice milk', endTime })
+    expect(synced.conflict(key)?.mine).toEqual({ name: 'Buy oat milk' })
+  })
+})
