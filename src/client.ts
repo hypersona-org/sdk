@@ -1,3 +1,5 @@
+import { postShare, readSharedByMe, readSharedWithMe, shareRequest } from './sharing.js'
+import type { ShareOptions, SharedByMe, SharedWithMe, StartedShare } from './sharing.js'
 import { atHubFile, choiceNamed, kindOf, registered, sameVersion, servedBy, slashForm } from './shape-iri.js'
 import { folderTitles } from './plural.js'
 import type { Authors, CreateOptions, Fetched, ListingPage, Member, Storage as StorageDescription } from './lws.js'
@@ -89,7 +91,7 @@ export interface Remembered {
 export type Rest = Record<string, unknown[]>
 
 /** The key in `Rest` that keeps what nested nodes hold beyond the shape. The SDK never writes it to a document. */
-const NESTED = '@nested'
+export const NESTED = '@nested'
 
 /** What one nested node held beyond its shape when it was read. */
 interface NestedRest {
@@ -164,10 +166,14 @@ export interface Collection<T> {
   /**
    * Reads every member. Members that hold no node of this shape's class are skipped, as are members that are not RDF
    * or cannot be parsed; `options.skipped` hears of each. A member that is of this class but invalid (missing required
-   * value, status outside the enumeration) makes the call reject with a ShapeMismatchError, so stored data is never
-   * silently dropped.
+   * value, text where a choice belongs) makes the call reject with a ShapeMismatchError, so stored data is never
+   * silently dropped. A choice the binding does not know reads as its address (see `read`).
    */
   list(options?: ListOptions): Promise<Entity<T>[]>
+  /**
+   * Reads one document. A choice the binding has no short name for, such as one a newer version of the shape added, reads
+   * as its full address although the generated type lists the short names only. `update` writes it back unchanged.
+   */
   read(resource: string): Promise<Entity<T>>
   /** Reads the resource again only when it changed since `etag`. */
   readIfChanged(resource: string, etag: string): Promise<Entity<T> | 'unchanged'>
@@ -228,11 +234,28 @@ export interface Client {
    */
   createContainer(parent: string, title: string, options?: CreateOptions): Promise<TitledContainer>
   /**
-   * Who created a resource and who changed it last: each the person (their persona's identifier) and the app or agent
+   * Who created a resource and who changed it last: each the person (their identifier, or that of
+   * the persona the write was made in) and the app or agent
    * that wrote, read from the server's own links. A client sees them only on what it may read.
    */
   authors(resource: string): Promise<Authors>
   shape<T>(binding: ShapeBinding<T>, options?: ShapeOptions<T>): Promise<Collection<T>>
+  /**
+   * Asks the person to share `things` with someone (THU-1175): posts an LWS access request on the person's storage and
+   * answers the page to send them to. Nothing is shared until the person confirms there; they come back to `returnTo`,
+   * which `shareOutcome` reads. Needs the app's own grant token (`auth`).
+   */
+  share(options: ShareOptions): Promise<StartedShare>
+  /**
+   * What other people share with the person, as far as this app may read it, by storage and by the sharer's handle.
+   * `permission` is false until the person lets the app see it. Open a storage with `session.visit(storage)`.
+   */
+  sharedWithMe(): Promise<SharedWithMe>
+  /**
+   * The shares this app started, newest first, as far as its grant still reads them. Whether the other person accepted
+   * is never told; keep your own marker when the person comes back with `sent`.
+   */
+  sharedByMe(): Promise<SharedByMe[]>
 }
 
 export function createClient(options: ClientOptions): Client {
@@ -261,13 +284,13 @@ export function createClient(options: ClientOptions): Client {
     return allowed.has(originOf(at)) ? json(at, 'manual') : Promise.reject(new ContextNotAllowedError(url))
   })
 
+  const foldersIn = async (parent: string) => (await contents(lws, parent, loadContext)).containers
+
   return {
     base,
     persona,
     lws,
-    async containers(parent) {
-      return (await contents(lws, parent, loadContext)).containers
-    },
+    containers: foldersIn,
     contents(parent) {
       return contents(lws, parent, loadContext)
     },
@@ -276,6 +299,18 @@ export function createClient(options: ClientOptions): Client {
     },
     authors(resource) {
       return lws.authors(resource)
+    },
+    async share(shareOptions) {
+      const storage = `${base}/p/${encodeURIComponent(persona)}/storage`
+      // Only an ask that names kinds needs the storage root; the others are built without a read.
+      const root = shareOptions.things.some(thing => !('item' in thing) && !('collection' in thing)) ? (await lws.storage(base, persona)).root : storage
+      return postShare(doFetch, base, persona, shareRequest(storage, root, shareOptions))
+    },
+    sharedWithMe() {
+      return readSharedWithMe(doFetch, base, persona)
+    },
+    sharedByMe() {
+      return readSharedByMe(doFetch, base, persona)
     },
     async shape<T>(binding: ShapeBinding<T>, shapeOptions: ShapeOptions<T> = {}): Promise<Collection<T>> {
       const title = folderTitles(binding.name, shapeOptions.container)[0]!
@@ -302,7 +337,10 @@ export function createClient(options: ClientOptions): Client {
         return wire(remembered)
       }
       // The catalog and the storage description do not depend on each other: ask for both at once.
-      const [listing, storage] = await Promise.all([json(`${base}/shapes`) as Promise<Listing>, lws.storage(base, persona)])
+      const [listing, storage] = await Promise.all([
+        shared(lws, 'shapes', () => json(`${base}/shapes`) as Promise<Listing>),
+        storageOf(lws, base, persona),
+      ])
       const listed = listing.packages
         .filter(pkg => pkg.slug === binding.package.slug && pkg.version === binding.package.version)
         .flatMap(pkg => pkg.shapes)
@@ -319,7 +357,7 @@ export function createClient(options: ClientOptions): Client {
       if (context === undefined) {
         throw new LwsError({ status: 404, detail: `${base}/shapes lists no ${binding.package.slug} ${binding.package.version} package with a ${binding.name} shape` })
       }
-      const folder: HomeFolder = shapeOptions.anywhere ? { container: storage.root } : await homeContainer(lws, storage, binding.iri, folderTitles(binding.name, shapeOptions.container), loadContext)
+      const folder: HomeFolder = shapeOptions.anywhere ? { container: storage.root } : await homeContainer(lws, storage, binding.iri, folderTitles(binding.name, shapeOptions.container), foldersIn)
       const found: Found = {
         context,
         container: folder.container,
@@ -448,9 +486,12 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     return body
   }
 
-  const write = (data: T, id: string, rest?: Rest): { text: string } => {
+  /** `before` is the data the document held: a choice it holds that the binding does not know is not refused when it is written back. */
+  const write = (data: T, id: string, rest?: Rest, before?: T): { text: string } => {
     const body = document(data, id, rest)
-    const violations = [...tooShort(binding, body), ...notDecimal(binding, body), ...(wiring.validate?.(body) ?? [])]
+    const unknown = unknownChoices(binding.properties, before)
+    const violations = [...tooShort(binding, body), ...notDecimal(binding, body),
+      ...(wiring.validate?.(body) ?? []).filter(violation => !unknown.has(valueAt(body, violation.path)))]
     if (violations.length > 0) {
       throw new ClientViolationError(violations)
     }
@@ -560,7 +601,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
     },
     async update(entity, data) {
       // Nodes of this document are written as `#fragments` of it, as they would be in a new one.
-      const { text } = write(data, entity.id === entity.resource ? '' : entity.id, entity.rest === undefined ? undefined : restFor(entity.rest, entity.resource))
+      const { text } = write(data, entity.id === entity.resource ? '' : entity.id, entity.rest === undefined ? undefined : restFor(entity.rest, entity.resource), entity.data)
       const etag = await lws.replace(entity.resource, text, JSON_LD, entity.etag, [binding.iri])
       return { resource: entity.resource, id: entity.id, etag, data, ...kept(await written(entity.resource, text, entity.rest)), raw: { text, mediaType: JSON_LD } }
     },
@@ -710,7 +751,7 @@ function readNode(triples: Triple[], node: Term, properties: Readonly<Record<str
     }
     const decoded = found.map(object => property.kind === 'node'
       ? readNode(triples, object, property.properties ?? {}, resource)
-      : decode(name, property.kind, property.values, object.value, resource))
+      : decode(name, property, object, resource))
     data[name] = property.many ? decoded : decoded[0]
   }
   return data
@@ -911,8 +952,9 @@ function trimTrailingSlashes(value: string): string {
   return value.slice(0, end)
 }
 
-function decode(name: string, kind: string, values: Readonly<Record<string, string>> | undefined, value: string, resource: string): unknown {
-  switch (kind) {
+function decode(name: string, property: PropertyBinding, object: Term, resource: string): unknown {
+  const { value } = object
+  switch (property.kind) {
     case 'string':
     case 'date':
     case 'dateTime':
@@ -925,15 +967,57 @@ function decode(name: string, kind: string, values: Readonly<Record<string, stri
     case 'number':
       return Number(value)
     case 'enum': {
-      const short = choiceNamed(values ?? {}, value)
-      if (short === undefined) {
-        throw new ShapeMismatchError('outside-enumeration', `${resource} holds ${value} for ${name}, which is outside the shape's enumeration`)
+      const short = choiceNamed(property.values ?? {}, value)
+      if (short !== undefined) return short
+      // An address the binding does not know may be a choice of a newer version: the item stays, with the address as its value.
+      if (object.kind !== 'iri') {
+        throw new ShapeMismatchError('outside-enumeration', `${resource} holds ${value} for ${name}, which is no choice of the shape's enumeration`)
       }
-      return short
+      return value
     }
     default:
-      throw new Error(`${name} has unknown kind ${kind}`)
+      throw new Error(`${name} has unknown kind ${property.kind}`)
   }
+}
+
+/** The choices in `data` that the binding has no short name for, so `decode` gave their address. */
+function unknownChoices(properties: Readonly<Record<string, PropertyBinding>>, data: unknown): Set<unknown> {
+  const fields = (data ?? {}) as Record<string, unknown>
+  return new Set(Object.entries(properties).flatMap(([name, property]) => {
+    const values = [fields[name]].flat().filter(value => value !== undefined)
+    if (property.kind === 'node') return values.flatMap(value => [...unknownChoices(property.properties ?? {}, value)])
+    return property.kind === 'enum' ? values.filter(value => !Object.hasOwn(property.values ?? {}, value as string)) : []
+  }))
+}
+
+/** The value a violation's `path` points at, such as `actionStatus` or `steps/0/unit`. */
+function valueAt(body: Record<string, unknown>, path: string): unknown {
+  return path.split('/').reduce<unknown>((at, key) => (at as Record<string, unknown> | undefined)?.[key], body)
+}
+
+/** What each client is asking the server now, for the kinds that are opened meanwhile. */
+const lookups = new WeakMap<Lws, Map<string, Promise<unknown>>>()
+
+/**
+ * One answer for every kind that asks the same while the question is out. An app opens all its kinds at once, and each
+ * needs the catalog, the storage description and the folders of the storage: asked per kind, that is several hundred
+ * requests before the first row (THU-1209). Nothing is kept once the answer is in, so a later look asks again.
+ */
+function shared<T>(lws: Lws, question: string, ask: () => Promise<T>): Promise<T> {
+  const asking = lookups.get(lws) ?? new Map<string, Promise<unknown>>()
+  lookups.set(lws, asking)
+  const under = asking.get(question)
+  if (under !== undefined) return under as Promise<T>
+  const answer = ask().finally(() => {
+    if (asking.get(question) === answer) asking.delete(question)
+  })
+  asking.set(question, answer)
+  return answer
+}
+
+/** The storage description, asked once for all kinds opened together. */
+export function storageOf(lws: Lws, base: string, persona: string): Promise<StorageDescription> {
+  return shared(lws, 'storage', () => lws.storage(base, persona))
 }
 
 /** The folder an app keeps a shape in, and what it still owes the server before it writes there. */
@@ -955,8 +1039,11 @@ export interface HomeFolder {
  * collection that is still read. With no home yet, the app reads that folder and the first create claims the home.
  * A grant without CREATE on the shape, or a server that keeps no homes, falls back to the folder titled `titles[0]`
  * (or an earlier title), made when absent.
+ *
+ * `foldersIn` is the client's own `containers`: kinds that open together share the listing, so it cannot read titles
+ * with less than any of them needs.
  */
-export async function homeContainer(lws: Lws, storage: StorageDescription, shape: string, titles: string[], loadContext: ContextLoader): Promise<HomeFolder> {
+export async function homeContainer(lws: Lws, storage: StorageDescription, shape: string, titles: string[], foldersIn: Client['containers']): Promise<HomeFolder> {
   // The folders from before: those titled as the app named them, and every collection the server says holds the kind.
   const before = (containers: TitledContainer[]): string[] => [...new Set([
     ...titles.flatMap(title => containers.filter(container => container.title === title).map(container => container.container)),
@@ -965,7 +1052,7 @@ export async function homeContainer(lws: Lws, storage: StorageDescription, shape
   // The folder the server marks as the home (THU-761): the home even where the homes endpoint does not answer.
   const marked = (containers: TitledContainer[]): string | undefined =>
     containers.find(container => container.homeOf?.some(held => sameVersion(held, shape)))?.container
-  const listing = contents(lws, storage.root, loadContext).then(found => found.containers)
+  const listing = shared(lws, `folders ${storage.root}`, () => foldersIn(storage.root))
   if (storage.homes === undefined) {
     const containers = await listing
     return { container: marked(containers) ?? before(containers)[0] ?? await createTitled(lws, storage.root, titles[0]!) }
@@ -1056,6 +1143,8 @@ async function createTitled(lws: Lws, parent: string, title: string, options: Cr
   const metadata = await lws.describedBy(container)
   const current = await lws.read(metadata)
   await lws.replace(metadata, `<${container}> <${DCTERMS_TITLE}> ${JSON.stringify(title)} .\n`, 'text/turtle', current.etag)
+  // A listing still under way may have missed this folder: whoever looks from here on asks again.
+  lookups.delete(lws)
   return container
 }
 

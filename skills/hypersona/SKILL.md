@@ -109,6 +109,7 @@ Node 22 or later, or any current browser. The package is ESM with TypeScript typ
 | `@hypersona-org/sdk/connect` | Defines the `<hypersona-connect>` button element. No dependencies. |
 | `@hypersona-org/sdk/connect-button.css`, `@hypersona-org/sdk/assets/connect-glyph-brand.svg`, `.../connect-glyph-surface.svg` | The same button as plain CSS and SVG, for a page with no JavaScript. |
 | `@hypersona-org/sdk/sync` | `openSync`: a copy of one kind on the device that works offline (step 6). Needs `@tanstack/db` and `@tanstack/offline-transactions` installed next to the SDK. |
+| `@hypersona-org/sdk/recurrence` | `occurrences`: the times a repeating event happens in a range of dates (step 6). |
 | `@hypersona-org/sdk/todo` | A ready binding for the `todo` 1.0.0 shape. |
 | `hypersona` (bin) | `hypersona pull` writes bindings from `hypersona.json`; `init`, `build`, `check`, `publish` and `release` make your own package ([Add a kind](#9-add-a-kind)). |
 | `hypersona-typegen` (bin) | Generates a typed binding from one downloaded schema and context. |
@@ -137,7 +138,7 @@ Read the client ID from configuration, so the same code runs in both places, as 
 }
 ```
 
-Until Hypersona reviews the app, only the account that registered it and the people it invites by email can connect it: on the app's page in the developer area, **My circle** under Who can use it. Other accounts see a Hypersona page that says the app is not reviewed yet, and are not sent back to the app. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
+Until Hypersona reviews the app, only the account that registered it and the people it invites by email can connect it: on the app's page in the developer area, **People you invite** under Who can use it. Other accounts see a Hypersona page that says the app is not reviewed yet, and are not sent back to the app. A registered app's redirect origins are allowed for cross-origin requests; any other origin gets HTTP 403 on the preflight, which the browser reports only as `TypeError: Failed to fetch`.
 
 ## 4. Discover the server
 
@@ -187,7 +188,7 @@ Keep `await` inside a function, as `start` does. A bundler's default build, such
 
 On press the element fires `hypersona-connect` (cancelable), shows its waiting state, calls `session.start()` and sends the person to Hypersona. If `start` fails it fires `hypersona-connect-error` with `detail.error` and `detail.problem`, can be pressed again, and shows one line under the button: what failed, this page's address, and a link to the developer area where the app's redirect URIs are registered (cancel the event to show your own). A dead Connect in development usually means the page's address is not a redirect URI of the app yet. The person signs in, picks a persona and approves on the consent screen, then comes back to `redirectUri`.
 
-After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the persona's identifier, its storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier, and do not read `name` from the ID token yourself: there it can be the name of the person, not of the persona. Pass `storage` to `createClient` as it is; never cut the persona id out of the address:
+After `complete`, `session.connection()` gives `{ subject, storage, name? }`: the identifier the person signed in as, the persona's storage address `{base}/p/{personaId}/storage`, and the persona's name when Hypersona shared one. Show the name; do not treat it as an identifier, and do not read `name` from the ID token yourself: there it can be the name of the person, not of the persona. Pass `storage` to `createClient` as it is; never cut the persona id out of the address:
 
 ```js
 const connection = session.connection()        // undefined until complete() has run
@@ -196,7 +197,7 @@ const { storage, name } = connection
 const client = createClient({ storage, auth: session })   // takes the server and the persona from storage
 ```
 
-The session remembers that persona and names it (`login_hint`) the next time `start` runs, so a person whose token expired comes back to the same persona. For a switch persona button call `session.start({ persona: 'ask' })`, or put `persona="ask"` on a second `<hypersona-connect>`. When the person picks another persona, the session fires `persona-changed`; drop what you kept from the old storage there. Key anything you keep per persona by `connection.storage`, never by `subject`: one identifier can connect several storages:
+The session remembers that persona and names its storage (`login_hint`) the next time `start` runs, so a person whose token expired comes back to the same persona. For a switch persona button call `session.start({ persona: 'ask' })`, or put `persona="ask"` on a second `<hypersona-connect>`. When the person picks another persona, the session fires `persona-changed`; drop what you kept from the old storage there. Key anything you keep per persona by `connection.storage`, never by `subject`: one identifier can connect several storages:
 
 ```js
 session.addEventListener('persona-changed', () => { /* clear lists and caches of the old persona */ })
@@ -205,6 +206,28 @@ session.addEventListener('persona-changed', () => { /* clear lists and caches of
 Pass `persona: 'ask'` to `new OAuthSession` to ask on every connection instead (shared devices). `start({ review: true })` lets the person change what the app may do. `disconnect()` signs out at once, asks the server in the background to revoke the tokens, and forgets the persona too, also when a refresh or `complete()` is still waiting (that `complete()` rejects with `no_pending_authorization`); after a lost connection use `disconnect({ keepPersona: true })` so the person comes back to the same persona.
 
 `examples/connect.html`, next to this file, is a complete page: https://developer.hypersona.org/skill/examples/connect.html, or `node_modules/@hypersona-org/sdk/skills/hypersona/examples/connect.html` once the SDK is installed. `examples/client.json` beside it (https://developer.hypersona.org/skill/examples/client.json) is a client metadata document.
+
+### A server that works while the person is away
+
+For code that runs on a server with no person signed in (a nightly sync, a morning digest), use `ServiceSession` instead of `OAuthSession`, and pass it as `auth` to `createClient`. It needs three things:
+
+- **A key in the app's client ID document.** The app hosts the document itself, at an `https` address that is its client id. Next to the usual fields it has `"id"`, the same address, and `"authentication"`, a list with `{ "id": "{clientId}#key-1", "type": "JsonWebKey", "controller": "{clientId}", "publicKeyJwk": { … } }`. The private key (P-256 or P-384) stays in the server's secret store, never in the repository or a browser bundle. A document Hypersona hosts cannot list a key.
+- **The person's yes.** Pass `whileAway: true` next to `access` to the app's `OAuthSession`. The connect screen then asks "Works while you're away", and the person can stop it later in Apps & assistants.
+- **The storage, learned on the server.** Run `start` and `complete` on the server, with a `store` per visitor behind an `HttpOnly` cookie, and keep `connection().storage` with the user's record. Never accept a storage address from the browser: anyone could send another person's, and the server would work on that person's data.
+
+```js
+import { ServiceSession, createClient } from '@hypersona-org/sdk'
+
+const auth = new ServiceSession({ issuer: 'https://app.hypersona.org', clientId, storage, key: privateJwk, keyId: 'key-1' })
+const client = createClient({ storage, auth })
+```
+
+An `OAuthError` with code `invalid_grant` means the person did not allow it, stopped it, disconnected the app, or their access ended. Skip that person, note it, and tell them the next time they open the app. Do not keep connecting with `whileAway: true`:
+
+- Someone who said no is asked again at every such connect, with the switch on. Leave `whileAway` out for them until they choose the feature in your app.
+- Someone who stopped it is not asked again, and connecting changes nothing. Only they can switch it back on, on the app's page in Apps & assistants or on the page that `start({ review: true })` opens.
+
+Hypersona takes 60 token requests a minute from one network address, and each person takes one. In a loop over many people, spread them out, and when `error.status` is 429, wait a minute and try the same person again. Catch every other error per person, so that one failure does not stop the rest.
 
 ## 6. Read and write a shape
 
@@ -234,7 +257,7 @@ await groceries.create({ name: 'Buy oat milk', actionStatus: 'PotentialActionSta
 const mine = await groceries.list()               // only this folder's to-dos
 ```
 
-**Who wrote it.** When several apps and agents write the same kind, `client.authors(resource)` says who created a record and who changed it last, each as the person (`person`, their persona's identifier) and the app or agent it went through (`app`, its client id, absent when the person wrote it directly). Either is absent when the server names no writer, for example for a record older than 22 Nov 2026.
+**Who wrote it.** When several apps and agents write the same kind, `client.authors(resource)` says who created a record and who changed it last, each as the person (`person`, their identifier, or that of the persona the write was made in) and the app or agent it went through (`app`, its client id, absent when the person wrote it directly). Either is absent when the server names no writer, for example for a record older than 22 Nov 2026.
 
 ```js
 const [todo] = await todos.list()
@@ -258,9 +281,25 @@ todos.update(row.key, { starred: true })         // shown at once, stored in the
 - `todos.rows` is a TanStack DB collection: render it with `useLiveQuery` or any other query. A row's `key` is its resource, the same on every device. A row added here is keyed by a `urn:uuid:` until it is stored and no other change is being sent; that key keeps working in every method, and `currentKey(key)` gives the new one: look rows up with `rows.get(todos.currentKey(key))`.
 - On a device with no copy yet, rows come in as they are read, the last changed first, before `ready` resolves. Draw `todos.rows` from the start, so a person with thousands of rows sees the first ones within moments; wait for `ready` only for what needs them all, such as an "it is empty" text or adding first rows.
 - Writes wait in an outbox while the device is offline and are retried, in every tab the app is open in; a create never stores twice. What a closed tab left is sent by another tab, or when the app opens again. That holds too when the app has moved to another version of the kind with the same first number: it takes the copy and the waiting writes along. Show `status(key)` (`synced`, `saving`, `waiting`, `failed`, `conflict`) where it helps the person. For one line such as "2 changes waiting", read `pending()` in an `onStatus` listener: the last call reads 0. While a write waits, what other apps store still shows; a row with the same values as the waiting one shows once the write is over.
-- When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. A write refused for good is `failed`, with `failure(key)` giving the server's `detail` and `code` (such as `quota_exceeded` when the storage is full): show it, then `retry(key)` or `dismiss(key)`.
+- When both sides changed the same property, the stored value stays and the row is `conflict`: offer `useMine(key)`. So does a row that was removed here while someone else changed it: it comes back with their change, `conflict(key).kind` is `delete`, and `useMine(key)` removes it after all. A write refused for good is `failed`, with `failure(key)` giving the server's `detail` and `code` (such as `quota_exceeded` when the storage is full): show it, then `retry(key)` or `dismiss(key)`. The writes after it in the same `batch` were not sent either (`notSent`): `retry` sends them too, except a change to a row that has changed since, and `dismiss` drops them, as does a new change to the refused row in place of `retry`. A later change to that row that was waiting already takes the refused one along, and the rest is sent after it. Refused writes and conflicts stay on the device until the person decides, also after a reload. A refused new row is in no row, so list `failures()` when the app opens and whenever `onStatus` tells: each has its `key`, the `detail` and the row as it was `wanted`.
 - Changes made elsewhere arrive on their own. When the token is no longer accepted, `onAuthRequired` is called and the writes wait: connect again, then call `retryNow()`.
-- On disconnect or a persona switch, call `todos.disconnect()`: it removes this device copy and its outbox, also what an earlier version of the kind left. Another open tab goes on sending what it has, but keeps none of it on the device any more. It also works on a sync that was closed before. The copy holds the person's data, never a token.
+- On disconnect or a persona switch, call `todos.disconnect()`: it removes this device copy, its outbox and what was refused, also what an earlier version of the kind left. Another open tab goes on sending what it has, but keeps none of it on the device any more. It also works on a sync that was closed before. The copy holds the person's data, never a token.
+
+**Show repeating events.** An `Event` of the `calendar` package that repeats is one document with a `recurrence`, the value of an RRULE in an .ics file. Never show it on its `start` alone, and do not expand the rule yourself: `occurrences` gives the times it happens in the range on screen, the same in every app.
+
+```js
+import { occurrences } from '@hypersona-org/sdk/recurrence'
+
+const week = { from: new Date(2027, 0, 11), to: new Date(2027, 0, 18) }   // `to` is not in the range
+const times = events.flatMap(({ data }) => occurrences(data, week).map(time => ({ ...data, ...time })))
+```
+
+- It reads `start`, `end`, `recurrence`, `timeZone`, `allDay` and `exceptions`; an event without a rule gives its one time. Pull `calendar` 1.1.0 or later, because 1.0.0 has no `timeZone`, `allDay` or `exceptions`.
+- On a server, add the person's zone to the range, such as `timeZone: 'Europe/Brussels'`. In a browser it is the device's.
+- For an all-day event, take the day from the text of `start` (`start.slice(0, 10)`), not from `new Date(start)`, which is another day in some time zones.
+- A time the clocks skip, such as 02:30 on the night they go forward, does not happen that day, as RFC 5545 says. Some calendar apps show it an hour later. An all-day event never misses a day.
+- A rule made to be slow is stopped after about a second. A file can hold many of them, so an app that takes in calendar files of others also limits how many repeating events it takes from one file, and stops working them out after a few seconds.
+- When you write events: put a cancelled time's start in `exceptions`. For a time that moved, put its original start in `exceptions` and write the new time as an event of its own without a `recurrence`.
 
 ## 7. Handle every refusal
 
@@ -287,6 +326,8 @@ Other answers:
 - **507** with `code` `quota_exceeded`: the storage is full. Nothing was written. Ask the person to delete what they no longer need; sync marks the write `failed` instead of retrying it.
 
 In the SDK: a non-OK storage answer is `LwsError` (`status`, `code`, and `problem` with `type`, `instance`, `retryAfter` and `detail`); a failed pre-check before sending is `ClientViolationError`; a stored document that does not fit the binding is `ShapeMismatchError`; an OAuth failure is `OAuthError` (`code`). None of their messages contain a token, code or verifier.
+
+A choice your generated type does not know, such as a status a newer version of the kind added, is no error. The item is read with the full address of that choice as its value, although the TypeScript type lists the short names only, and an update writes it back unchanged. So never index a table of labels with a choice without a fallback: show the item with the last part of the address (after `#` or `/`), and offer the choices you know. Run `npx hypersona pull` after moving to the newer version to get its choices.
 
 ## 8. Connect an agent over MCP
 
@@ -333,9 +374,9 @@ A worked example, a reading log for developer name `noor`:
 @prefix rdfs:   <http://www.w3.org/2000/01/rdf-schema#> .
 @prefix xsd:    <http://www.w3.org/2001/XMLSchema#> .
 @prefix schema: <https://schema.org/> .
-@prefix log:    <{base}/shapes/noor/reading-log/1.0.0#> .
+@prefix log:    <https://shapehub.org/noor/reading-log/1.0.0#> .
 
-<{base}/shapes/noor/reading-log> a hsd:Package ;
+<https://shapehub.org/noor/reading-log> a hsd:Package ;
     hsd:slug "reading-log" ;
     hsd:packageVersion "1.0.0" ;
     rdfs:label "Reading log" ;
@@ -360,7 +401,48 @@ log:Reading-finished a hsd:Property ;
     hsd:maxCount 1 .
 ```
 
-Then `create_resource` with `shape` `{base}/shapes/noor/reading-log@1.0.0#Reading`, `mediaType` `text/turtle` and content `<> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .` (`<>` is the new resource itself)
+Then `create_resource` with `shape` `https://shapehub.org/noor/reading-log@1.0.0#Reading`, `mediaType` `text/turtle` and content `<> a <https://schema.org/ReadAction> ; <https://schema.org/name> "Middlemarch" .` (`<>` is the new resource itself)
+
+## 10. Share with someone
+
+An app never shares by itself. It asks, and the person checks and confirms on a page of Hypersona. Show a Share button where a thing is open, with a field for a handle.
+
+```ts
+import { findHandle, shareOutcome } from '@hypersona-org/sdk'
+
+// As the person types: say whether the handle exists. One answer for every miss, so say "No one uses @x".
+const found = await findHandle(typed, { issuer: '{base}' })
+
+// On Share: keep a new state of your own (required), then send the person to the page Hypersona answers.
+const state = crypto.randomUUID()
+sessionStorage.setItem('share-state', state)
+const { approval } = await client.share({
+  things: [{ collection: listAddress }], // or { item }, or { kinds: [shape IRIs] }
+  to: found?.subject,                    // leave out to let the person type it there
+  change: false,                         // true suggests "Can change"; the person decides, and the page may offer looking only
+  returnTo: '{one of your registered redirect addresses}',
+  state,
+})
+location.assign(approval)
+
+// Back at returnTo: use the state up and clear the address bar before reading, so a reload says nothing again.
+const back = new URL(location.href)
+if (back.searchParams.has('outcome')) {
+  const state = sessionStorage.getItem('share-state')
+  sessionStorage.removeItem('share-state')
+  history.replaceState(null, '', back.pathname)
+  try {
+    if (shareOutcome(back.href, { issuer: '{base}', state })?.outcome === 'sent') showToast('Shared. They see it once they accept.')
+  } catch {
+    // Another server, another state or none kept: not this person's answer. Say nothing.
+  }
+}
+```
+
+- Name only what the app's own grant reads; anything else refuses the whole ask with a plain 404. At most 20 things, 5 asks waiting and 30 an hour (429 with `retryAfter`).
+- Never take an email address: Hypersona writes to nobody an app picks. The way back says only `sent` or `cancelled`, never who or what.
+- What the app shared: `await client.sharedByMe()` lists the shares it started, read again each time (`to` only when the person kept the handle, so say "Shared with someone else" without it; `rights` are `look`, `change`, `add`, `remove`; no accepted state, gone after 44 days). What others share with the person: `await client.sharedWithMe()` answers `{ permission, shared: [{ storage, from: { handle }, things }] }` (handles in the two lists come without `@`, `findHandle` answers them with it); a collection or item may carry the sharer's `title` (show it as text, and have a fallback when it is absent). `permission` is false until the person lets the app see it; show "Turn on in Hypersona" then.
+- To open a shared storage, give it a visit token: `const other = createClient({ storage, auth: session.visit(storage) })`. Reads, and changes where the sharer allowed them, go through it; a stopped share closes the next read with a 404, and signing out ends the visit. Read a shared list with `other.shape(Todo, { anywhere: true }).in(collection)`: a plain `other.shape(Todo)` looks for a home folder on their storage and answers 404.
 
 ## Check your work
 
@@ -371,3 +453,4 @@ Then `create_resource` with `shape` `{base}/shapes/noor/reading-log@1.0.0#Readin
 - A 403 or 404 with a denial code shows the server's sentence, and the app keeps working.
 - A 422 shows which field is wrong.
 - No token in the console, the address bar, or a commit.
+- A Share button sends the person to Hypersona to confirm, and coming back shows the outcome once.

@@ -76,6 +76,29 @@ await todos.ready
 todos.insert({ name: 'Water the plants', actionStatus: 'PotentialActionStatus', dateCreated: new Date().toISOString() })
 ```
 
+## Act while the person is away (a service)
+
+A server of yours, such as one that writes a digest each morning, can work on a person's data with nobody signed in. It signs in with its own key, once the person allowed that. [Work while the person is away](https://developer.hypersona.org/how-to/sign-in-as-a-service/) shows every step; in short:
+
+1. Host your [client ID document](https://developer.hypersona.org/reference/client-id-document/) yourself, and add its own address as `id` and your public key under `authentication`.
+2. Ask when the person connects: pass `whileAway: true` next to `access` to `OAuthSession`. The connect screen then has a step with the switch "Works while you're away". Finish the connection on your server and keep `connection().storage`. Never take a storage address from a browser: your server would work on the data of whoever's address it was given.
+3. Read and write with a `ServiceSession`:
+
+```js
+import { ServiceSession, createClient } from '@hypersona-org/sdk'
+
+const session = new ServiceSession({
+  issuer: 'https://app.hypersona.org',
+  clientId: 'https://digest.example/client.json', // your client ID document
+  storage,                                        // connection().storage, kept when the person connected
+  key: privateJwk,                                // P-256 or P-384, from your server's secret store
+  keyId: 'key-1',                                 // the key's id in the document: https://digest.example/client.json#key-1
+})
+const client = createClient({ storage, auth: session })
+```
+
+The session signs a one-minute token, exchanges it for a 5-minute token to that one storage, and renews it when needed. It throws an `OAuthError` with code `invalid_grant` when the person did not allow this, stopped it, disconnected your app, or their access ended. One network address gets 60 tokens a minute, so when `error.status` is 429, wait and try that person again. Keep the private key on the server: never ship it to a browser.
+
 ## Use any kind from ShapeHub
 
 The package ships a binding for `todo` 1.0.0, enough for a first to-do. For a newer version, or any other kind, such as calendar events, the `hypersona` command line writes the types and the binding from what ShapeHub serves:
@@ -101,6 +124,21 @@ Next: import { eventShape } from './kinds/Event.js', then client.shape(eventShap
 In a terminal the same words come with colour, a spinner while it waits on ShapeHub, and a link to the docs page for the step. In CI, in a pipe or when a coding agent runs it, the output is plain; `--plain`, `--no-color` (or `NO_COLOR`) and `--quiet` choose that yourself, and `--json` prints one JSON object. Run in a terminal with no flags, `init` asks whether you publish a package of your own.
 
 The same command line checks and publishes a shape package of your own, with a publish key you make at `/admin/developer/publish-keys` on Hypersona. In a build, the [ShapeHub GitHub Action](https://github.com/hypersona-org/shapehub-action) runs it for you. `npx hypersona help` lists every command, and `npx hypersona help <command>` explains one.
+
+## Show repeating events on the right days
+
+A repeating event is one document with its repeat rule as text. `occurrences` turns the rule into dates for the range you show, so your app shows the event on the same days as every other app. It keeps the event's hour when the clocks change, leaves out skipped times, and puts an all-day event on the same day in every time zone.
+
+```js
+import { occurrences } from '@hypersona-org/sdk/recurrence'
+
+const january = { from: new Date(2027, 0, 1), to: new Date(2027, 1, 1) }
+for (const { start } of occurrences(event, january)) console.log(event.summary, start)
+```
+
+## Share with someone
+
+`findHandle('@sam', { issuer })` looks a person up by their handle. `client.share({ things, to, returnTo, state })` asks the person to share a document, a collection or kinds with them and answers the Hypersona page to send them to: nothing is shared until they confirm there. `state` is required: `shareOutcome(location.href, { issuer, state })` reads the way back (`sent` or `cancelled`) and takes none without the state the app kept, so use the kept state up and clear the address bar before reading it. `change: true` only suggests change; the page may offer looking only. `client.sharedByMe()` lists the shares the app started, with `to` only when the person kept the handle the app filled in, and rights `look`, `change`, `add` and `remove`. `client.sharedWithMe()` lists what others share with the person (handles in both lists come without the `@` that `findHandle` puts in front), and `createClient({ storage, auth: session.visit(storage) })` opens one of those storages with a short visit token, which signing out ends. On that storage read with `shape(Todo, { anywhere: true }).in(collection)`: a plain `shape(Todo)` looks for a home folder there and answers 404.
 
 ## Let a coding agent do it
 

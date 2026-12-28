@@ -13,6 +13,8 @@ import type { LeaderElection, StorageAdapter } from '@tanstack/offline-transacti
 const LOOK_EVERY = 10_000
 /** How often a disconnect looks again for changes that another tab was just moving. One more look is enough for one tab. */
 const CLEAR_PASSES = 10
+/** How long a disconnect waits, in all, for tabs that write their last changes. A tab the browser froze never ends that. */
+const LEAVING_MS = 1_000
 const TAB = 'tab '
 /** What the executor puts before the id of a change it stores, and the SDK before the first key of a row it stored. */
 const CHANGE = 'tx:'
@@ -21,6 +23,11 @@ const ADDRESS = 'address:'
 /** The name of the lock, or channel, a sync's leading tab holds. */
 export function leaderName(scope: string): string {
   return `hypersona-leader ${scope}`
+}
+
+/** The name of the lock a tab of the sync named `scope` holds while it writes its last changes. */
+function leavingName(scope: string): string {
+  return `hypersona-leaving ${scope}`
 }
 
 /** The outbox of the sync named `scope` that a stored key belongs to, or none when it is another sync's. */
@@ -65,6 +72,8 @@ export class TabOutbox implements LeaderElection {
   private readonly held: (() => void)[] = []
   /** What is in this tab's outbox, as last read or written here. */
   private readonly kept = new Map<string, string>()
+  /** The addresses of the rows and folders that the change being sent has stored. */
+  private readonly stored = new Map<string, string>()
   /** What this tab wrote to the device or read there. */
   private readonly onDevice = new Set<string>()
   /** Set once another tab disconnected: from then on this one has its outbox in memory only. */
@@ -79,7 +88,12 @@ export class TabOutbox implements LeaderElection {
   private mine: string
   private leading = false
   private closed = false
+  /** Set while this tab has the lock of the place where it leaves its changes. */
+  private inPlace = false
   private looking: Promise<void> | undefined
+  /** Set while changes are moved here: the addresses come first, and must stay for the changes that follow. */
+  private moving = false
+  private tidying: Promise<void> = Promise.resolve()
 
   /**
    * `beforeTaking` runs before this tab sends what another one left: the rows it changes may be new to this tab. The
@@ -110,13 +124,16 @@ export class TabOutbox implements LeaderElection {
         // this one hears of it in a moment. It must not put the change back.
         // Told while that was read, or the change is done: it stays off the device too.
         if (this.onDevice.has(key) && (await queue.get(key) === null || this.inMemory || !this.kept.has(key))) return
-        await queue.set(key, change)
+        const written = await this.whileMine(() => queue.set(key, change))
+        // A change that is not kept anywhere yet, made just before this tab closed: left for another tab to find.
+        if (!written && key.startsWith(CHANGE) && !this.onDevice.has(key)) await adapter.set(`${closedQueue(scope)}|${key}`, change)
         this.onDevice.add(key)
       },
       delete: async (key) => {
         this.kept.delete(key)
         this.onDevice.delete(key)
-        if (!this.inMemory) await queue.delete(key)
+        if (!this.inMemory) await this.whileMine(() => queue.delete(key))
+        if (key.startsWith(CHANGE)) this.stored.clear()
         // A take-over under way brings addresses before the changes that need them: after it, then.
         if (key.startsWith(CHANGE)) void (this.looking ?? Promise.resolve()).then(() => this.tidy()).catch(() => undefined)
       },
@@ -129,9 +146,60 @@ export class TabOutbox implements LeaderElection {
     }
   }
 
+  /**
+   * Writes to this tab's outbox. A closed tab still hears what became of a change it was sending, and writes only while
+   * no other tab has its outbox: one that has may be sending the same change by then, with another one made on top of
+   * it, and needs both to stay until it is done itself (THU-1225). Another tab may have had it for a while and closed
+   * again, and left a change of a row that this one stored: the row's address goes with the write, or that change would
+   * name a row nobody knows (THU-1281). False when nothing was written.
+   */
+  private async whileMine(write: () => Promise<void>): Promise<boolean> {
+    if (!this.closed || this.inPlace) return write().then(() => true)
+    return this.locks.request(leaderName(this.mine), { ifAvailable: true }, async (lock) => {
+      if (lock === null) return false
+      // Asked for at once, and carried out in this order. One after the other, a tab that opens meanwhile could read the
+      // keys in between, find the lock taken, and leave these changes until its next look.
+      await Promise.all([...[...this.stored].map(([key, address]) => this.queue.set(ADDRESS + key, address)), write()])
+      return true
+    })
+  }
+
+  /**
+   * Closes this tab, and has `write` put its last changes in its outbox. A tab that closes before it had one writes them
+   * in one place of its own, under one lock: another tab may have the shared one and not look there again, and two
+   * tabs that each took a part would leave one with a change of a row it does not know (THU-1301).
+   */
+  leave<R>(write: () => Promise<R>): Promise<R> {
+    const written = this.writeLast(write)
+    // The write does not wait for this lock: the page may be gone in a moment. A disconnect does, see `clear`.
+    void this.locks.request(leavingName(this.scope), () => written).catch(() => undefined)
+    return written
+  }
+
+  private writeLast<R>(write: () => Promise<R>): Promise<R> {
+    if (this.held.length > 0 || this.closed) {
+      const written = write()
+      this.releaseLeadership()
+      return written
+    }
+    this.mine = closedQueue(this.scope)
+    this.releaseLeadership()
+    return this.locks.request(leaderName(this.mine), async () => {
+      this.inPlace = true
+      try {
+        return await write()
+      }
+      finally {
+        this.inPlace = false
+      }
+    })
+  }
+
   async requestLeadership(): Promise<boolean> {
     await this.found
-    if (!await this.hold(this.scope)) {
+    const shared = !this.closed && await this.hold(this.scope)
+    if (this.closed) return false
+    if (!shared) {
       this.mine = closedQueue(this.scope)
       // Without a lock another tab would take this one for closed and send its changes too.
       if (!await this.hold(this.mine)) return false
@@ -182,6 +250,11 @@ export class TabOutbox implements LeaderElection {
     return this.looking
   }
 
+  /** Says where a row or folder was just stored, for the changes that a tab opened since may have made to it. */
+  noteStored(key: string, address: string): void {
+    this.stored.set(key, address)
+  }
+
   /**
    * Keeps the address of a row or folder that was just stored, next to the changes that may still name it by the key it
    * had before: the tab that made it can close, and the device copy is another tab's by then. Gone with the last change.
@@ -193,6 +266,25 @@ export class TabOutbox implements LeaderElection {
   /** The address the row or folder with this first key got, if a change still waits that may need it. */
   addressOf(key: string): string | undefined {
     return this.kept.get(ADDRESS + key)
+  }
+
+  /**
+   * Looks on the device, in the outbox of every tab, for the addresses of rows and folders that this tab does not have.
+   * A tab can close while its new row is being stored: the address comes after another tab took over its changes. Kept
+   * in memory only, so nothing is written after a disconnect: the device has it where it was found.
+   */
+  async findAddresses(keys: string[]): Promise<void> {
+    // Twice: another tab can move an address between the list and the read.
+    for (let pass = 0; pass < 2; pass++) {
+      const wanted = keys.filter(key => !this.kept.has(ADDRESS + key))
+      if (wanted.length === 0 || this.inMemory) return
+      const there = (await this.adapter.keys()).filter(key => queueOf(key, this.scope) !== undefined)
+      await sequentially(wanted, async (key) => {
+        const at = there.find(stored => stored.endsWith(`|${ADDRESS}${key}`))
+        const address = at === undefined ? null : await this.adapter.get(at)
+        if (address !== null) this.kept.set(ADDRESS + key, address)
+      })
+    }
   }
 
   /** Another tab disconnected: this one goes on with what it has, and keeps nothing on the device any more. */
@@ -208,8 +300,15 @@ export class TabOutbox implements LeaderElection {
     this.closed = true
     await this.looking
     const all = scoped(this.adapter, this.scope)
+    const signal = AbortSignal.timeout(LEAVING_MS)
+    // A tab that closed a moment ago may still write its last changes, and hears nothing any more (THU-1303).
+    const tabsLeft = () => this.locks.request(leavingName(this.scope), { signal }, () => undefined).catch(() => undefined)
+    await tabsLeft()
     // A tab that takes over a closed one's changes can keep its own of a change after the keys were read: look again.
-    for (let pass = 0; pass < CLEAR_PASSES && (await all.keys()).length > 0; pass++) await all.clear()
+    for (let pass = 0; pass < CLEAR_PASSES && (await all.keys()).length > 0; pass++) {
+      await all.clear()
+      await tabsLeft()
+    }
   }
 
   /** What an earlier page kept. The executor reads the changes themselves. */
@@ -220,7 +319,16 @@ export class TabOutbox implements LeaderElection {
   }
 
   /** Forgets the addresses once no change is left that may need them. */
-  private async tidy(): Promise<void> {
+  private tidy(): Promise<void> {
+    this.tidying = this.tidying.then(() => this.forgetAddresses()).catch(() => undefined)
+    return this.tidying
+  }
+
+  private async forgetAddresses(): Promise<void> {
+    if (this.moving) return
+    // In the outbox of any tab: another one may have taken over the change that needs an address kept here.
+    const waits = (key: string) => key.startsWith(CHANGE, (queueOf(key, this.scope)?.length ?? key.length) + 1)
+    if ((await this.adapter.keys()).some(waits)) return
     const keys = await this.storage.keys()
     if (keys.some(key => key.startsWith(CHANGE))) return
     await sequentially(keys.filter(key => key.startsWith(ADDRESS)), key => this.storage.delete(key))
@@ -242,6 +350,13 @@ export class TabOutbox implements LeaderElection {
 
   /** Moves what tabs that are gone left into this tab's outbox. True when there was something. */
   private async takeOver(): Promise<boolean> {
+    this.moving = true
+    // One that began before must not remove an address that is moved here now.
+    await this.tidying
+    return this.moveHere().finally(() => { this.moving = false })
+  }
+
+  private async moveHere(): Promise<boolean> {
     let found = false
     const left = new Set((await this.adapter.keys()).flatMap(key => queueOf(key, this.scope) ?? []))
     // Moving a change onto itself would remove it.

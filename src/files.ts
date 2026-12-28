@@ -7,7 +7,7 @@
 import { atForm, choiceNamed, compatibleWith, kindOf, sameVersion } from './shape-iri.js'
 import { DataFactory, Parser, Writer } from 'n3'
 import type { Quad, Quad_Object } from 'n3'
-import { adopting, homeContainer, inParallel, type Client, type Collection, type Entity, type HomeFolder, type ListOptions } from './client.js'
+import { adopting, homeContainer, inParallel, storageOf, type Client, type Collection, type Entity, type HomeFolder, type ListOptions } from './client.js'
 import { folderTitles } from './plural.js'
 import type { CreateOptions, Fetched, Member } from './lws.js'
 import { LwsError } from './lws.js'
@@ -58,8 +58,8 @@ interface Versions {
 /** Reads and writes files of `kind` as entities. The `etag` of an entity covers the body and the metadata. */
 export async function fileCollection<D>(client: Client, kind: FileKind<D>, options: FileCollectionOptions = {}): Promise<Collection<FileData<D>>> {
   const { lws } = client
-  const storage = await lws.storage(client.base, client.persona)
-  const folder: HomeFolder = options.anywhere ? { container: storage.root } : await homeContainer(lws, storage, kind.iri, folderTitles(kind.name, options.container), noContexts)
+  const storage = await storageOf(lws, client.base, client.persona)
+  const folder: HomeFolder = options.anywhere ? { container: storage.root } : await homeContainer(lws, storage, kind.iri, folderTitles(kind.name, options.container), parent => client.containers(parent))
   return files(client, kind, {
     container: folder.container,
     ...(folder.adopt === undefined ? {} : { adopt: folder.adopt }),
@@ -248,7 +248,13 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
       return read(entity.resource)
     },
     async remove(entity) {
-      await lws.remove(entity.resource, parseVersions(entity.etag).body)
+      const versions = parseVersions(entity.etag)
+      // The server checks the version of the body only, and the metadata goes with the file: a title someone else gave it, say.
+      if (versions.metadata !== undefined && versions.metadataEtag !== undefined
+        && await lws.readIfChanged(versions.metadata, versions.metadataEtag, TURTLE) !== 'unchanged') {
+        throw new LwsError({ status: 412, detail: `The metadata of ${entity.resource} changed` })
+      }
+      await lws.remove(entity.resource, versions.body)
     },
     async metadata(resource) {
       const { iri, fetched } = await metadataOf(resource)
@@ -270,9 +276,6 @@ function parseVersions(etag: string): Versions {
   }
   return { body: etag }
 }
-
-/** Metadata documents link no JSON-LD contexts here: they are read as Turtle. */
-const noContexts = (url: string): Promise<unknown> => Promise.reject(new Error(`No context is loaded for metadata: ${url}`))
 
 /** The body as text. A file's body is always text here. */
 function bodyOf(fields: Record<string, unknown>): string {

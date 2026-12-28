@@ -9,19 +9,23 @@
  */
 import { createCollection } from '@tanstack/db'
 import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
-import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
-import type { LeaderElection, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
+import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, OfflineTransactionAPI, OutboxManager, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
+import type { CreateOfflineTransactionOptions, LeaderElection, OfflineConfig, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
-import { ClientViolationError, inParallel, restFor } from './client.js'
+import { ClientViolationError, NESTED, inParallel, restFor } from './client.js'
 import { LwsError } from './lws.js'
-import type { Member, StorageNotification, Subscription } from './lws.js'
+import type { Member, StorageNotification } from './lws.js'
 import type { ShapeBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
 import type { FileData, FileKind } from './files.js'
 import { checkDetails, fileCollection } from './files.js'
 import { kindOf, slashForm } from './shape-iri.js'
-import { forgetOtherVersions, liveName, syncName, takeOverOtherVersions } from './earlier-versions.js'
+import { forgetOtherVersions, syncName, takeOverOtherVersions } from './earlier-versions.js'
 import type { SyncParts } from './earlier-versions.js'
+import { liveStream, longer, refuses } from './live.js'
+import type { Listener } from './live.js'
+import { RefusedChanges, fromPatch, toPatch } from './refused.js'
+import type { Kept, KeptKey, Later, Redo, Removal } from './refused.js'
 import { StoredRows } from './stored-rows.js'
 import { TabOutbox, leaderName, scoped, sequentially } from './tab-outbox.js'
 
@@ -31,26 +35,20 @@ const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 const MUTATION = 'hypersona'
 /** Tells the other tabs that one of them disconnected; any other message says that the device copy changed. */
 const DISCONNECTED = 'disconnected'
+/** Each retry of a refused write makes its idempotency key a little longer; past this a new one is made. */
+const LONGEST_KEY = 100
+/** Tells them that the list of refused changes on the device changed. */
+const REFUSED = 'refused'
 const SNAPSHOT_VERSION = 1
 /** How many other tabs a copy names, the latest: closed ones need no place. */
 const TABS_NAMED = 50
-/** Waits before opening a stream again: the first, and the longest after failures in a row. */
-const LIVE_RETRY = 1_000
-const LIVE_RETRY_MAX = 60_000
-/** How often in a row a page tries again after another took the subscription it made room for. */
-const LIVE_ROOM_TRIES = 5
-/** A page whose own subscription was removed this often within `LIVE_REST` leaves the places to others for a while. */
-const LIVE_PUSHED = 2
-const LIVE_REST = 10 * 60_000
 /** On a first load, how long after its start the first rows show, and at most how long between later groups of them. */
 const SHOW_FIRST = 200
 const SHOW_NEXT = 2_000
 /** On a first load, how often the rows so far are saved, so that a page closed halfway goes on from there. */
 const SAVE_PARTIAL = 5_000
-/** A subscription this close to its end is made anew rather than opened. */
-const LIVE_RENEW = 5 * 60_000
-/** The scope of the election of the one sync in a page that holds the event stream. */
-const STREAMS = 'hypersona event stream'
+/** How long a sync waits to read after something that is most likely not for it, when it has no `refreshEvery`. */
+const PASSED = 30_000
 
 /** One document of the shape, as the app reads it. */
 export interface Row<T> {
@@ -87,7 +85,7 @@ export interface Folder {
 /**
  * Where a row or folder stands. `saving`: a write is under way. `waiting`: it could not be stored yet (offline, the
  * server busy, the connection ended) and is retried. `failed`: the server refused it for good. `conflict`: someone else
- * changed the same property, and the stored value is shown.
+ * changed the same property, or a row that was removed here, and the stored value is shown.
  */
 export type SyncStatus = 'synced' | 'saving' | 'waiting' | 'failed' | 'conflict'
 
@@ -126,6 +124,14 @@ export interface FailedWrite<T = unknown> {
    * not there), so an app that keeps showing the change until the person decides shows this.
    */
   wanted?: Row<T>
+  /** The folder that was to be made, when the write was one of `addFolder`. */
+  wantedFolder?: Folder
+  /**
+   * The writes after it in the same `batch`, which were not sent: `retry` sends them too, and `dismiss` drops them.
+   * When a later change of the refused row waited already, that one decides, and they are sent after it. A row or
+   * folder that was to be made has its `wanted` or `wantedFolder`.
+   */
+  notSent?: Pick<FailedWrite<T>, 'key' | 'kind' | 'wanted' | 'wantedFolder'>[]
 }
 
 /**
@@ -183,8 +189,9 @@ export interface SyncOptions<T> {
   refreshEvery?: number
   /**
    * Hears changes made elsewhere as they happen, over the storage's event stream (`EventStreamSubscription`), and reads
-   * them at once. While no stream is open, the checks of `refreshEvery` go on. Default true; a server that offers no
-   * event stream is checked every `refreshEvery`.
+   * them at once. The syncs of one client share one stream, and one tab of the browser holds it and tells the others.
+   * While a tab holds no stream, its checks of `refreshEvery` go on. Default true; a server that offers no event stream is checked every
+   * `refreshEvery`.
    */
   live?: boolean
   /** Tells other tabs of this app about changes. Default true where `BroadcastChannel` exists. */
@@ -231,9 +238,19 @@ export interface Synced<T> {
   status(key: string): SyncStatus
   conflict(key: string): KeptConflict<T> | undefined
   failure(key: string): FailedWrite<T> | undefined
-  /** Writes this device's values of a kept conflict after all. */
+  /**
+   * Every write the server refused for good and the person did not decide on yet. They are kept on the
+   * device, so they are here again after a reload: a refused insert is in no row, and this is where an app finds it.
+   */
+  failures(): FailedWrite<T>[]
+  /** Writes this device's values of a kept conflict after all, once no other change of the row waits to be sent. */
   useMine(key: string): void
-  /** Sends a failed write again. */
+  /**
+   * Sends a failed write again, and after it the writes of its `batch` that were not sent. One of those that changes or
+   * removes a row that has changed since is left out, so that the newer change is not lost. A new change to the row in
+   * place of a retry drops those writes, as `dismiss` does. Does nothing when there is
+   * nothing to send, as for a row that was deleted elsewhere.
+   */
   retry(key: string): void
   /** Forgets a failed write or a kept conflict. */
   dismiss(key: string): void
@@ -248,11 +265,11 @@ export interface Synced<T> {
   /** Waits until every write so far is stored, failed or in conflict. */
   flush(): Promise<void>
   /**
-   * Removes the device copy, the outbox and the remembered addresses of this persona, and stops. Other open tabs go on
+   * Removes the device copy, the outbox, the refused changes and the remembered addresses of this persona, and stops. Other open tabs go on
    * with what they show and still have to send, but keep none of it on the device until they are loaded again.
    */
   disconnect(): Promise<void>
-  /** Stops timers and listeners. The device copy stays. */
+  /** Stops timers and listeners. The device copy stays, and so does what is not sent yet: the next page sends it. */
   close(): void
 }
 
@@ -269,11 +286,6 @@ interface Stored<T> {
   other?: true
   data: T
   rest?: Rest
-}
-
-/** A subscription as the device keeps it, with the home container it was made for. */
-interface KeptSubscription extends Subscription {
-  home: string
 }
 
 interface Snapshot<T> {
@@ -294,6 +306,8 @@ type Handles = {
   /** True when the rows show, or a promise for when they will: TanStack DB holds them back while a write waits. */
   commit: () => true | Promise<void>
 }
+
+const DELETED_ELSEWHERE = 'This was deleted elsewhere.'
 
 /**
  * Server errors that the same write gets again: 501 and 505 do not change, and 507 (the storage is full) changes only
@@ -373,14 +387,27 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const queued = new Map<string, number>()
   /** Counts the writes made to each row, so a refused one is not put back over a newer one. */
   const made = new Map<string, number>()
+  /** What each row was before the changes to it that are queued: a removal after one of them that is refused finds it so. */
+  const shownBefore = new Map<string, Record<string, unknown>[]>()
+  const noteShown = (key: string, data: T | undefined) => {
+    const known = queued.has(key) || batched !== undefined ? shownBefore.get(key) ?? [] : []
+    if (data !== undefined) shownBefore.set(key, [...known, data as Record<string, unknown>])
+  }
   /** Rows whose earlier change was refused before it was sent: the next change to them builds on what is stored. */
   const rebase = new Set<string>()
+  /** The rows of a change of this page that were done, stored or a question, before a later row of it failed, by its id. */
+  const doneBefore = new Map<string, Set<string>>()
   const countQueued = (keys: string[], by: 1 | -1) => {
     for (const key of keys) {
       const left = (queued.get(key) ?? 0) + by
       if (left > 0) queued.set(key, left)
-      else queued.delete(key)
+      else {
+        queued.delete(key)
+        shownBefore.delete(key)
+      }
     }
+    // Once the write that ended is off the screen too.
+    if (by === -1 && again.size > 0) queueMicrotask(retryAgain)
     if (queued.size > 0) return
     // What waited until TanStack DB shows synced rows again.
     toRekey.forEach(rekeySoon)
@@ -397,11 +424,17 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The addresses that changes in the outbox carry for the first keys they name, when another tab made the row. */
   const firstKeys = new Map<string, string>()
   const addressOf = (key: string): string | undefined => firstKeys.get(key) ?? tabOutbox?.addressOf(key)
+  /** The changes of earlier pages and closed tabs that this one sends, by where the outbox has them, with the keys they name. */
+  const others = new Map<string, string[]>()
+  /** The addresses such changes name their rows by. */
+  const addressed = new Set<string>()
+  const isTaken = (key: string) => [...others.values()].some(keys => keys.includes(key))
   /** Rows and folders the server stored since they were made here, keyed anew once no write of theirs is left. */
   const toRekey = new Set<string>()
 
-  const conflicts = new Map<string, KeptConflict<T>>()
-  const failures = new Map<string, FailedWrite<T> & { attempt: () => void }>()
+  /** By the key the row has here; `at` is where the device has it. */
+  const conflicts = new Map<string, KeptConflict<T> & { at: KeptKey }>()
+  const failures = new Map<string, { failure: FailedWrite<T>, kept: Kept<T> }>()
   const listeners = new Set<() => void>()
   let rowHandles: Handles | undefined
   let folderHandles: Handles | undefined
@@ -511,12 +544,70 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const unsubscribeRows = rows.subscribeChanges(() => undefined)
   const unsubscribeFolders = folders.subscribeChanges(() => undefined)
 
+  /** What to do once the outbox holds a change, by the key it has there. */
+  const onceKept = new Map<string, () => Promise<void>>()
+  /** The changes the outbox has not been asked to write yet, by where it will have them: what `close()` leaves there. */
+  const unwritten = new Map<string, OfflineTransaction>()
+  const tellingWhenKept = (storage: StorageAdapter | undefined): StorageAdapter | undefined => storage && {
+    ...storage,
+    set: async (key, change) => {
+      unwritten.delete(key)
+      await storage.set(key, change)
+      await onceKept.get(key)?.()
+    },
+    delete: async (key) => {
+      await storage.delete(key)
+      // Once the change is off the screen too.
+      if (others.has(key)) {
+        setTimeout(() => {
+          others.delete(key)
+          toRekey.forEach(rekeySoon)
+        }, 0)
+      }
+    },
+  }
+
+  /** The changes made on this page, by where the outbox has them. */
+  const ownChanges = new Set<string>()
+
+  /**
+   * The changes the outbox holds, as this page shows them. One that an earlier page or a closed tab made can name a row
+   * by the key it had before it was stored. When this page has the row by its address, it would show twice: the change
+   * names it that way too. Not while its create waits as well: that one makes the row under its first key here.
+   * The outbox gets the change as it is named here when a try fails, so a later page can meet it by either key: the
+   * change keeps the pair of them.
+   */
+  const takenOver = (changes: OfflineTransaction[]): OfflineTransaction[] => {
+    const isUnder = (change: OfflineTransaction) => `tx:${change.id}`
+    const made = new Set(changes.flatMap(change => change.mutations.filter(mutation => mutation.type === 'insert').map(mutation => String(mutation.key))))
+    return inOrder(changes).map((change) => {
+      if (ownChanges.has(isUnder(change)) || others.has(isUnder(change))) return change
+      const addresses = new Map((change.metadata as { addresses?: [string, string][] } | undefined)?.addresses)
+      const firstOf = new Map([...addresses].map(([key, address]) => [address, key]))
+      const mutations = change.mutations.map((mutation) => {
+        const key = String(mutation.key)
+        if (mutation.type === 'insert') return mutation
+        const isFirst = key.startsWith('urn:uuid:')
+        const first = isFirst ? key : firstOf.get(key)
+        const address = isFirst ? addresses.get(key) ?? addressOf(key) ?? aliases.get(key) : key
+        if (address === undefined) return mutation
+        if (first !== undefined) addresses.set(first, address)
+        const here = first !== undefined && (made.has(first) || stored.has(first)) ? first : stored.keyAt(address) ?? address
+        if (here === address) addressed.add(address)
+        if (first !== undefined && here !== first) aliases.set(first, here)
+        if (here === key) return mutation
+        const named = (row: unknown) => ({ ...(row as Row<T>), key: here, resource: address })
+        return { ...mutation, key: here, globalKey: mutation.globalKey.replace(key, here), modified: named(mutation.modified), original: named(mutation.original) } as typeof mutation
+      })
+      others.set(isUnder(change), mutations.map(mutation => String(mutation.key)))
+      return { ...change, mutations, metadata: { ...change.metadata, addresses: [...addresses] } }
+    })
+  }
+
   /** Set by the live updates below; leadership can change before they are wired. */
   let leadershipChanged: (leader: boolean) => void = () => undefined
-  // Which sync holds the event stream is elected apart from the outbox, once for all the syncs of the app's origin, in
-  // every tab: each stream keeps a connection open, and a browser opens six to one host, so a stream per sync left the
-  // page's other requests waiting for good. The others check every `refreshEvery`, as before, until the stream is
-  // theirs. The lock is taken below, once the live updates are wired.
+  // Which page holds the event stream is elected apart from the outbox, once for all the syncs of the app's origin
+  // (`LiveStream`).
   const locks = options.leaderElection === undefined ? webLocks() : undefined
   const ownStream = locks !== undefined
   const adapter = options.outbox ?? defaultOutbox()
@@ -526,21 +617,24 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   // What an earlier page left under another version of the shape, before the copy and the outbox are read.
   const found = takeOverOtherVersions(parts, places).catch(() => undefined)
   const tabOutbox = locks === undefined || adapter === undefined ? undefined : new TabOutbox(adapter, id, locks, () => loadSnapshot(), found)
+  const mutate: OfflineConfig['mutationFns'][string] = async ({ transaction, idempotencyKey }) => {
+    const { addresses, moved, ids, removals } = transaction.metadata as { addresses?: [string, string][], moved?: true, ids?: Record<string, string>, removals?: [number, Removal][] }
+    addresses?.forEach(([key, address]) => firstKeys.set(key, address))
+    return persist(transaction.mutations as PendingMutation[], { id: transaction.id, idempotencyKey, ...(moved === undefined ? {} : { moved }), ...(ids === undefined ? {} : { ids }), ...(removals === undefined ? {} : { removals }) })
+  }
+  const collections: OfflineConfig['collections'] = { [`${id} rows`]: rows, [`${id} folders`]: folders }
+  const outboxStorage = tellingWhenKept(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id)))
   const executor: OfflineExecutor = startOfflineExecutor({
-    collections: { [`${id} rows`]: rows, [`${id} folders`]: folders },
-    mutationFns: { [MUTATION]: async ({ transaction, idempotencyKey }) => {
-      const { addresses, moved } = transaction.metadata as { addresses?: [string, string][], moved?: true }
-      addresses?.forEach(([key, address]) => firstKeys.set(key, address))
-      return persist(transaction.mutations as PendingMutation[], idempotencyKey, moved)
-    } },
+    collections,
+    mutationFns: { [MUTATION]: mutate },
     // The outbox is scoped to this sync, so disconnecting one persona or shape leaves the others' writes alone.
-    ...withOutbox(tabOutbox?.storage ?? (adapter === undefined ? undefined : scoped(adapter, id))),
+    ...withOutbox(outboxStorage),
     // One leader per sync, not one per page: TanStack's default lock name is shared by every executor of the origin, so
     // a second sync in the same page never led, and its writes ran beside each other with no outbox (THU-547).
     ...withLeader(tabOutbox ?? leadsAfter(found, options.leaderElection ?? defaultLeader(id))),
     ...(options.onlineDetector === undefined ? {} : { onlineDetector: options.onlineDetector }),
     shouldRetry: error => error instanceof RetryableError ? true : undefined,
-    beforeRetry: inOrder,
+    beforeRetry: takenOver,
     onLeadershipChange: (leader) => {
       if (!ownStream) leadershipChanged(leader)
     },
@@ -694,7 +788,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const rekeySoon = (key: string) => {
     if (!toRekey.has(key)) return
     setTimeout(() => {
-      if (closed || !toRekey.has(key) || queued.size > 0 || statuses.has(key)) return
+      if (closed || !toRekey.has(key) || queued.size > 0 || isTaken(key) || statuses.has(key)) return
       toRekey.delete(key)
       const entry = stored.get(key)
       if (entry !== undefined) rekeyRow(key, entry)
@@ -752,9 +846,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const channel = (options.broadcast ?? true) && typeof BroadcastChannel !== 'undefined' ? new BroadcastChannel(id) : undefined
   let saving: ReturnType<typeof setTimeout> | undefined
+  /** Whether this tab knows which waiting changes are its own. */
+  let outboxRead = false
+  const refused = new RefusedChanges<T>(store, id, webLocks(), () => {
+    if (!closed) channel?.postMessage(REFUSED)
+  })
 
   /** Whether a row or folder is stored and only waits for its new key. */
-  const awaitsKey = (key: string) => toRekey.has(key) && !queued.has(key) && !statuses.has(key)
+  const awaitsKey = (key: string) => toRekey.has(key) && !queued.has(key) && !isTaken(key) && !statuses.has(key)
 
   /** The rows, folders and aliases to save: what waits for its new key has it in the copy, for a later page or another tab. */
   const copied = (): Pick<Snapshot<T>, 'rows' | 'folders' | 'aliases' | 'writes'> => {
@@ -802,13 +901,23 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       const address = stored.get(key)?.resource ?? folderRows.get(key)?.container
       if (address !== undefined) waiting.set(address, key)
     }
+    const aliased: [string, string][] = []
+    // Another tab that made the row can still have it under its first key: here it has the one that the waiting changes name.
+    for (const [key, address] of [...copy.rows.map(entry => [entry.key, entry.resource]), ...copy.folders.map(folder => [folder.key, folder.container])]) {
+      if (address === undefined || !key!.startsWith('urn:uuid:') || toRekey.has(key!) || stored.has(key!) || folderRows.has(key!)) continue
+      if (isTaken(key!)) toRekey.add(key!)
+      else if (addressed.has(address)) {
+        waiting.set(key!, address)
+        aliased.push([key!, address])
+      }
+    }
     if (waiting.size === 0) return copy
     const here = (key: string) => waiting.get(key) ?? key
     return {
       ...copy,
       rows: copy.rows.map(entry => ({ ...entry, key: here(entry.key), ...(entry.folder === undefined ? {} : { folder: here(entry.folder) }) })),
       folders: copy.folders.map(folder => ({ ...folder, key: here(folder.key) })),
-      ...(copy.aliases === undefined ? {} : { aliases: copy.aliases.filter(([from]) => !toRekey.has(from)) }),
+      aliases: [...(copy.aliases ?? []).filter(([from]) => !toRekey.has(from)), ...aliased],
     }
   }
 
@@ -912,12 +1021,17 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     await found
     await tabOutbox?.letGo().catch(() => undefined)
     // A copy that was being saved when the other tab removed it.
-    await store.delete(id).catch(() => undefined)
+    await Promise.all([store.delete(id), refused.stop()]).catch(() => undefined)
   }
 
   channel?.addEventListener('message', (event: MessageEvent<unknown>) => {
     if (event.data === DISCONNECTED) {
       void letGo()
+      return
+    }
+    if (event.data === REFUSED) {
+      // Before that, whose outbox a change is in cannot be told, and the list is read then anyway.
+      if (outboxRead) void loadRefused().catch(() => undefined)
       return
     }
     // Another tab wrote or read: take its copy instead of asking the server again.
@@ -1150,6 +1264,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     })
     adopt({ version: SNAPSHOT_VERSION, rows: next, folders: nextFolders })
     haveAll = true
+    // Made here and stored, and never keyed anew: the page closed before that, and the copy still had the first key.
+    for (const entry of stored.values()) {
+      if (entry.key.startsWith('urn:uuid:') && entry.key !== nodeOf(entry)) toRekey.add(entry.key)
+    }
+    toRekey.forEach(rekeySoon)
     // A copy taken over while it ran may include writes this read came too early for.
     theirs = included
     fresh = true
@@ -1169,7 +1288,37 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   // ---- Writing ----------------------------------------------------------------------------------------------------
 
-  const classify = (error: unknown, keys: string[], kind: FailedWrite['kind'], attempt: () => void, wanted?: Row<T>): never => {
+  /** A change that is being sent. */
+  interface Change {
+    /** Its id in the outbox. */
+    id: string
+    idempotencyKey: string
+    /** Set for one that another version of the binding made. */
+    moved?: true
+    /** The idempotency keys of its new rows and folders, by key, where they do not follow from their places in it. */
+    ids?: Record<string, string>
+    /** What the person saw of the rows it removes, by the place of each removal in it. */
+    removals?: [number, Removal][]
+    /** The changes after it in the same batch, which are not sent when it is refused. */
+    after?: NotSent[]
+  }
+
+  interface NotSent {
+    mutation: PendingMutation
+    /** Its own idempotency key. */
+    id: string
+  }
+
+  /** What was sent, to record it when it is refused. */
+  interface Sent {
+    /** What the app sees of it. */
+    write: FailedWrite<T>
+    redo: Redo<T>
+    change: Change
+  }
+
+  const classify = (error: unknown, { write, redo, change }: Sent): never => {
+    const keys = [write.key]
     if (error instanceof LwsError) {
       const status = error.status
       if (status === 401) {
@@ -1178,17 +1327,17 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         throw new RetryableError('The connection to Hypersona has ended', status)
       }
       // 409 on a create is the server still working on the same Idempotency-Key; any other 409 is a real conflict.
-      const inFlight = status === 409 && kind === 'insert'
+      const inFlight = status === 409 && write.kind === 'insert'
       if (status === 408 || inFlight || status === 425 || status === 429 || (status >= 500 && !FINAL_5XX.has(status))) {
         setStatus(keys, 'waiting')
         throw new RetryableError(error.message, status)
       }
-      record(keys, { kind, status, ...(error.problem.detail === undefined ? {} : { detail: error.problem.detail }),
-        ...(error.code === undefined ? {} : { code: error.code }), ...(wanted === undefined ? {} : { wanted }) }, attempt)
+      refuse({ ...write, status, ...(error.problem.detail === undefined ? {} : { detail: error.problem.detail }),
+        ...(error.code === undefined ? {} : { code: error.code }) }, [redo], change)
       throw new NonRetriableError(error.message)
     }
     if (error instanceof ClientViolationError || error instanceof ShapeMismatchError || error instanceof RangeError) {
-      record(keys, { kind, detail: error.message, ...(wanted === undefined ? {} : { wanted }) }, attempt)
+      refuse({ ...write, detail: error.message }, [redo], change)
       throw new NonRetriableError(error.message)
     }
     // A network failure: fetch rejects with a TypeError, and other errors are treated alike.
@@ -1196,10 +1345,434 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     throw new RetryableError(error instanceof Error ? error.message : String(error))
   }
 
-  const record = (keys: string[], failure: Omit<FailedWrite<T>, 'key'>, attempt: () => void) => {
-    for (const key of keys) failures.set(key, { key, ...failure, attempt })
+  // ---- What was refused -------------------------------------------------------------------------------------------
+
+  const addressesOf = (keys: string[]): [string, string][] => keys.flatMap((key) => {
+    const address = stored.get(key)?.resource
+    return address === undefined || address === key ? [] : [[key, address]]
+  })
+
+  /**
+   * What an entry keeps of the changes that were not sent, because one before them in the batch was refused. A change to
+   * a new row that is not stored either goes into the insert that an entry has of it.
+   */
+  const laterOf = (after: NotSent[]): Later<T>[] => after.filter(({ mutation }) => !intoInsert(mutation)).map(({ mutation, id }) => {
+    const redo = redoOf(mutation)
+    if (redo.type !== 'update' && redo.type !== 'delete') return { redo, id }
+    const { data, rest } = mutation.original as Row<T>
+    const seen = toAddresses(data as Record<string, unknown>)
+    if (redo.type === 'delete') return { redo, id, seen: { data: seen, ...(rest === undefined ? {} : { rest }) } }
+    const names = [...Object.keys(redo.patch.set), ...redo.patch.unset]
+    return { redo, id, seen: { data: Object.fromEntries(names.map(name => [name, seen[name]])) } }
+  })
+
+  /** Whether the row is still as it was when a change that was not sent was made on it. */
+  const isAsSeen = ({ redo, seen }: Later<T>): boolean => {
+    if (redo.type !== 'update' && redo.type !== 'delete') return true
+    const key = current(redo.key)
+    // The row does not show a newer change that was refused too, or that waits for the person.
+    if (failures.has(key) || conflicts.has(key)) return false
+    const row = rows.get(key) as Row<T> | undefined
+    if (row === undefined || seen === undefined) return false
+    const now = toAddresses(row.data as Record<string, unknown>)
+    if (redo.type === 'delete') return Object.keys(changedFrom(seen.data, now)).length === 0 && same(seen.rest, row.rest)
+    return [...Object.keys(redo.patch.set), ...redo.patch.unset].every(name => same(seen.data[name], now[name]))
+  }
+
+  /** A failure as the app sees it. */
+  const shownFailure = (key: string, { failure, kept }: { failure: FailedWrite<T>, kept: Kept<T> }): FailedWrite<T> => {
+    const notSent = kept.later?.map(({ redo }) => {
+      if (redo.type === 'insert') return { key: redo.row.key, kind: redo.type, wanted: redo.row }
+      if (redo.type === 'folder') return { key: redo.folder.key, kind: 'insert' as const, wantedFolder: redo.folder }
+      return { key: current(redo.key), kind: redo.type }
+    })
+    return { ...failure, key, ...(notSent === undefined ? {} : { notSent }) }
+  }
+
+  const mutationsOf = (after: NotSent[] = []) => after.map(({ mutation }) => mutation)
+
+  /** Marks writes as failed and keeps them on the device, with what `retry` sends for them together. */
+  const record = (writes: FailedWrite<T>[], redo: Redo<T>[], change?: Change, later = laterOf(change?.after ?? [])) => {
+    const keys = writes.map(write => write.key)
+    refused.drop(keys.flatMap(forget))
+    // Two tabs that were refused the same request keep one entry, and a retry of it is again the same request.
+    const id = change === undefined || change.idempotencyKey.length > LONGEST_KEY ? crypto.randomUUID() : change.idempotencyKey
+    keys.forEach(key => ending.delete(key))
+    const kept: Kept<T> = { id, failures: writes, redo, ...(later.length === 0 ? {} : { later }), addresses: [...addressesOf(keys), ...addressesIn(mutationsOf(change?.after))],
+      ...(change === undefined ? {} : { change: change.id }) }
+    writes.forEach(failure => failures.set(failure.key, { failure, kept }))
+    refused.put(kept)
     setStatus(keys, 'failed')
   }
+
+  /** Refuses a change that is sent now. What an earlier refusal of the row kept stays with it. */
+  const refuse = (write: FailedWrite<T>, given: Redo<T>[], change: Change) => {
+    const before = refusedBefore(write.key)
+    const earlier = updateIn(before)
+    const redo = given.map((one): Redo<T> => one.type !== 'update' || earlier === undefined ? one : {
+      ...one,
+      patch: toPatch({ ...fromPatch(earlier.patch), ...fromPatch(one.patch) }),
+      ...(one.base === undefined || earlier.base === undefined ? {} : { base: toPatch({ ...fromPatch(one.base), ...fromPatch(earlier.base) }) }),
+    })
+    const later = laterOf(change.after ?? [])
+    // Another tab that was refused the same batch kept the same changes.
+    const kept = (before?.later ?? []).filter(one => !later.some(other => same(other.redo, one.redo)))
+    record([write], redo, change, [...kept, ...later])
+    if (before !== undefined) addAddresses(failures.get(write.key)!.kept, before.addresses)
+  }
+  const addAddresses = (kept: Kept<T>, addresses: [string, string][]) => {
+    kept.addresses = [...kept.addresses, ...addresses]
+    refused.put(kept)
+  }
+
+  const recordConflict = (key: string, kind: KeptConflict<T>['kind'], mine: Record<string, unknown>) => {
+    refused.drop(forget(key))
+    const kept: Kept<T> = { id: crypto.randomUUID(), failures: [], redo: [], conflict: { key, kind, mine: toPatch(mine) }, addresses: addressesOf([key]) }
+    conflicts.set(key, { key, kind, mine: mine as KeptConflict<T>['mine'], at: [kept.id, key] })
+    refused.put(kept)
+    setStatus([key], 'conflict')
+  }
+
+  /** What the device has of a row that this tab is still sending: how that ends decides on it. */
+  const hidden = new Map<string, { at: KeptKey, failed?: { failure: FailedWrite<T>, kept: Kept<T> } }[]>()
+
+  /** Takes a row's failure and conflict out of memory, and answers where the device has them. */
+  const forget = (key: string): KeptKey[] => {
+    const failed = failures.get(key)
+    const conflict = conflicts.get(key)
+    failures.delete(key)
+    conflicts.delete(key)
+    const others = (hidden.get(key) ?? []).map(({ at }) => at)
+    hidden.delete(key)
+    return [...(failed === undefined ? [] : [[failed.kept.id, failed.failure.key] as KeptKey]), ...(conflict === undefined ? [] : [conflict.at]), ...others]
+  }
+
+  /** The change of a row that was refused before the one that is sent now, also one that an earlier page left. */
+  const refusedBefore = (key: string) => {
+    const left = hidden.get(key) ?? []
+    const last = left.findLast(({ failed }) => failed !== undefined)
+    if (last?.failed !== undefined && !failures.has(key) && !conflicts.has(key)) {
+      failures.set(key, last.failed)
+      hidden.set(key, left.filter(one => one !== last))
+    }
+    return failures.get(key)?.kept
+  }
+
+  /** The one property change that an entry sends again, if that is what it has. */
+  const updateIn = (kept?: Kept<T>) => {
+    const [redo, more] = kept?.redo ?? []
+    return redo?.type === 'update' && more === undefined ? redo : undefined
+  }
+
+  /** The row is stored as this device wants it: nothing of it is refused or in conflict any more. */
+  const cleared = (key: string) => {
+    refused.drop(forget(key))
+    setStatus([key], 'synced')
+  }
+
+  /** Whether an earlier change of the row still waits for the person, when these properties of it are stored. */
+  const leavesSome = (key: string, names: string[]): boolean => {
+    const redo = updateIn(refusedBefore(key))
+    const failed = redo && Object.keys(fromPatch(redo.patch))
+    if ([...failed ?? [], ...Object.keys(conflicts.get(key)?.mine ?? {})].some(name => !names.includes(name))) return true
+    return failed === undefined && failures.has(key) && !ending.has(key)
+  }
+
+  /** The key a row has here, which the device may name by an earlier one. */
+  const keptKeyHere = (key: string, addresses: Map<string, string>): string => {
+    const now = current(key)
+    const address = addresses.get(key)
+    if (now !== key || stored.has(key) || address === undefined) return now
+    const here = stored.keyAt(address) ?? address
+    aliases.set(key, here)
+    return here
+  }
+
+  /**
+   * Whether the outbox still has the refused change, or already the one that takes its place: what it sends decides.
+   * One marked as refused is only taken out, not sent: a page can close between the mark and that.
+   */
+  const inOutbox = (waiting: OfflineTransaction[], entry: Kept<T>, key: string): boolean => waiting.some((change) => {
+    if (change.outboxPhase === 'rejection-pending') return false
+    const { replaces } = change.metadata as { replaces?: KeptKey[] }
+    return entry.change === change.id || replaces?.some(([id, name]) => id === entry.id && name === key)
+  })
+
+  const showKept = (entry: Kept<T>, waiting: OfflineTransaction[]) => {
+    const addresses = new Map(entry.addresses)
+    // Those of the changes that were not sent name rows that are on no list of failures.
+    if (entry.later !== undefined) addresses.forEach((_, key) => keptKeyHere(key, addresses))
+    // One that is shown already may have changed in the tab that has it.
+    const known = (key: string) => failures.get(key)?.kept.id === entry.id || conflicts.get(key)?.at[0] === entry.id
+    const free = (key: string) => known(key) || (!failures.has(key) && !conflicts.has(key) && !statuses.has(key) && !queued.has(key))
+    for (const failure of entry.failures) {
+      const key = keptKeyHere(failure.key, addresses)
+      if (ending.has(key)) continue
+      if (!known(key) && inOutbox(waiting, entry, failure.key)) refused.drop([[entry.id, failure.key]])
+      else if (free(key)) {
+        failures.set(key, { failure, kept: entry })
+        setStatus([key], 'failed')
+      }
+      else hidden.set(key, [...hidden.get(key) ?? [], { at: [entry.id, failure.key], failed: { failure, kept: entry } }])
+    }
+    if (entry.conflict === undefined) return
+    const { key: was, kind, mine } = entry.conflict
+    const key = keptKeyHere(was, addresses)
+    if (!known(key) && inOutbox(waiting, entry, was)) refused.drop([[entry.id, was]])
+    else if (free(key)) {
+      conflicts.set(key, { key, kind, mine: fromPatch(mine) as KeptConflict<T>['mine'], at: [entry.id, was] })
+      setStatus([key], 'conflict')
+    }
+    else hidden.set(key, [...hidden.get(key) ?? [], { at: [entry.id, was] }])
+  }
+
+  /** Shows what an earlier page or another tab left refused, and forgets what another tab decided on. */
+  const loadRefused = async (): Promise<void> => {
+    // The outbox first: a change that is sent while the list is read counts as waiting, and is not shown as refused.
+    const waiting = await executor.peekOutbox().catch(() => [])
+    const list = await refused.load()
+    if (list === undefined || closed) return
+    const { entries, decided } = list
+    const over = [
+      ...[...failures].filter(([, { failure, kept }]) => decided([kept.id, failure.key])),
+      ...[...conflicts].filter(([, { at }]) => decided(at)),
+    ].map(([key]) => key)
+    over.forEach(forget)
+    setStatus(over.filter(key => ['failed', 'conflict'].includes(statuses.get(key) ?? '')), 'synced')
+    hidden.clear()
+    entries.forEach(entry => showKept(entry, waiting))
+  }
+
+  /** Whether the executor has read its outbox, or found that it has none. */
+  let started = false
+  const starting = executor.waitForInit().catch(() => undefined).then(() => {
+    started = true
+  })
+
+  /**
+   * A transaction that the outbox holds until it is sent. Until the executor has read its outbox, it would send a change
+   * at once and undo it when that fails, with every later change of the same row (THU-1278). Such a change waits for the
+   * outbox, and is sent at once only where there is none. TanStack has no public way in: where a version of it lacks
+   * `persistTransaction`, a change made that early is sent at once.
+   *
+   * The executor takes a change a moment after it is made, and refuses it once the sync is closed. `leaveUnwritten`
+   * leaves such a change on the device, for the next page to send (THU-1301).
+   */
+  const offlineTransaction = (given: Omit<CreateOfflineTransactionOptions, 'mutationFnName' | 'autoCommit'>) => {
+    const whole = { ...given, mutationFnName: MUTATION, autoCommit: false }
+    const inside = executor as unknown as { persistTransaction?: (change: OfflineTransaction) => Promise<void> }
+    if ((started && !executor.isOfflineEnabled) || typeof inside.persistTransaction !== 'function') return executor.createOfflineTransaction(whole)
+    return new OfflineTransactionAPI(whole, mutate, async (change) => {
+      unwritten.set(`tx:${change.id}`, change)
+      if (!started) await starting
+      // The outbox may be cleared already: the change would stay in it.
+      if (disconnecting) throw new NonRetriableError('This sync is disconnected')
+      if (executor.isOfflineEnabled) return inside.persistTransaction?.(change)
+      if (await leaving.get(change.id)) throw new NonRetriableError('This sync is closed')
+      // Sent from here on: a later close must not leave it in an outbox as well.
+      unwritten.delete(`tx:${change.id}`)
+      const { id, mutations, metadata, idempotencyKey } = change
+      await mutate({ transaction: { id, mutations, metadata } as unknown as Parameters<typeof mutate>[0]['transaction'], idempotencyKey })
+      executor.resolveTransaction(id, undefined)
+    }, executor)
+  }
+
+  /** The changes that `close()` left on the device, by id, and whether they are there. */
+  const leaving = new Map<string, Promise<boolean>>()
+  const leaveUnwritten = () => {
+    if (outboxStorage === undefined || disconnecting || unwritten.size === 0) return
+    const outbox = new OutboxManager(outboxStorage, collections)
+    const left = [...unwritten.values()]
+    const write = () => Promise.all(left.map(change => outbox.add(change).then(() => true, () => false)))
+    const written = (tabOutbox === undefined ? write() : tabOutbox.leave(write)).catch((): boolean[] => [])
+    left.forEach((change, index) => leaving.set(change.id, written.then(kept => kept[index] === true)))
+  }
+
+  const updateOf = (key: string, mine: Record<string, unknown>, original: Record<string, unknown>): Redo<T> =>
+    ({ type: 'update', key, patch: toPatch(mine), base: toPatch(Object.fromEntries(Object.keys(mine).map(name => [name, original[name]]))) })
+
+  const redoOf = (mutation: PendingMutation): Redo<T> => {
+    if ((mutation.collection as unknown) === folders) return { type: 'folder', folder: mutation.modified as unknown as Folder }
+    const change = mutation as unknown as PendingMutation<Row<T>>
+    const key = String(change.key)
+    if (change.type === 'insert') return { type: 'insert', row: change.modified }
+    if (change.type === 'delete') return { type: 'delete', key }
+    return updateOf(key, changesOf(change), ((change.original as Row<T>).data ?? {}))
+  }
+
+  /** A write as the app sees it when it failed. */
+  const writeOf = (mutation: PendingMutation): FailedWrite<T> => {
+    const write = { key: String(mutation.key), kind: mutation.type }
+    if (mutation.type === 'delete') return write
+    return (mutation.collection as unknown) === folders
+      ? { ...write, wantedFolder: mutation.modified as unknown as Folder }
+      : { ...write, wanted: mutation.modified as unknown as Row<T> }
+  }
+
+  const makeAgain = (redo: Redo<T>, again?: Again) => {
+    if (redo.type === 'insert') insertAgain(redo.row, again)
+    else if (redo.type === 'folder') addFolderAgain(redo.folder, again)
+    else if (redo.type === 'update') update(redo.key, fromPatch(redo.patch) as Partial<Record<keyof T & string, unknown>>)
+    else remove(redo.key)
+  }
+
+  /** What to do for rows once nothing of them is being sent, by the key the app gave. */
+  const again = new Map<string, () => void>()
+  /** One timer for all of them: a timer for each would start as many again for every row that waits. */
+  let asking: ReturnType<typeof setTimeout> | undefined
+  const retryAgain = () => {
+    const all = [...again.values()]
+    again.clear()
+    if (!closed) all.forEach(one => one())
+  }
+  /** For a change of an earlier page or another tab, which is not counted as queued here. */
+  const askAgain = () => {
+    asking ??= setTimeout(() => {
+      asking = undefined
+      retryAgain()
+    }, 100)
+  }
+
+  /** Whether what was to be made is stored, as when another tab sent it again. */
+  const isMade = (redo: Redo<T>): boolean => {
+    if (redo.type === 'insert') return stored.has(current(redo.row.key))
+    return redo.type === 'folder' && folderRows.get(current(redo.folder.key))?.container !== undefined
+  }
+
+  /** Whether a new row or folder is on the screen, but not stored: a change that this tab took over makes it. */
+  const isBeingSent = (redo: Redo<T>): boolean => {
+    if (isMade(redo)) return false
+    if (redo.type === 'insert') return rows.has(current(redo.row.key))
+    return redo.type === 'folder' && folders.has(current(redo.folder.key))
+  }
+
+  /** Whether the refused change of an earlier page is still on the screen: made again now, it would change nothing (THU-1339). */
+  const isLeaving = ({ change }: Kept<T>): boolean => change !== undefined && others.has(`tx:${change}`)
+
+  const retry = (given: string) => {
+    const kept = failures.get(current(given))?.kept
+    if (kept === undefined) return
+    const { redo, later = [] } = kept
+    if (redo.length + later.length === 0) return
+    const keys = [...failures].filter(([, failed]) => failed.kept === kept).map(([key]) => key)
+    // `onStatus` tells of a refusal a moment before the refused change is off the screen.
+    if (keys.some(key => ending.has(key))) return
+    if (keys.some(key => queued.has(key))) {
+      again.set(given, () => retry(given))
+      return
+    }
+    // Likewise one of an earlier page, and a later change that such a page left: it goes into what is sent here.
+    if (isLeaving(kept) || keys.some(isTaken) || redo.some(isBeingSent) || isRestBusy(kept)) {
+      again.set(given, () => retry(given))
+      askAgain()
+      return
+    }
+    const left = redo.filter(one => !isDone(one))
+    if (left.some(isGone)) {
+      record(keys.map((key) => {
+        const { code: _code, ...failure } = failures.get(key)!.failure
+        return { ...failure, key, status: 404, detail: DELETED_ELSEWHERE }
+      }), [], undefined, later)
+      return
+    }
+    makeAll(kept, left)
+    // What needed no sending.
+    keys.filter(key => failures.get(key)?.kept === kept).forEach(cleared)
+  }
+
+  /** As this device wants it already: also a row to remove that was deleted elsewhere since. */
+  const isDone = (redo: Redo<T>) => isMade(redo) || (redo.type === 'delete' && isGone(redo))
+  const isGone = (redo: Redo<T>) => (redo.type === 'update' || redo.type === 'delete') && !rows.has(current(redo.key))
+
+  /** Makes these changes of an entry again, with what was not sent after them. */
+  const makeAll = (kept: Kept<T>, left: Redo<T>[], replaces: KeptKey[] = []) => {
+    const { redo, later = [] } = kept
+    // The same request from every tab that sends this entry again, so the server stores a new row once.
+    // What was not sent keeps the key it had, so one that is stored after all is not stored again either.
+    const rest = later.filter(one => !isDone(one.redo) && isAsSeen(one))
+    const all = [...left, ...rest.map(({ redo: one, first }) => first === undefined || one.type !== 'insert' ? one : { ...one, row: first })]
+    const keyed = [...redo.map((one, index) => ({ redo: one, id: `${kept.id}.${index}` })), ...later]
+    const ids = Object.fromEntries(keyed.flatMap(({ redo: one, id }) => {
+      if (one.type === 'insert') return [[one.row.key, id]]
+      return one.type === 'folder' ? [[one.folder.key, id]] : []
+    }))
+    const sameRequest = { idempotencyKey: kept.id, ids, replaces }
+    if (all.length === 0) refused.drop(replaces)
+    const [only, more] = all
+    if (only !== undefined && more === undefined && (only.type === 'insert' || only.type === 'folder')) makeAgain(only, sameRequest)
+    else if (all.length > 0) batch(() => all.forEach(one => makeAgain(one)), sameRequest)
+    // With its own key a new row goes as it went before, so what was changed on it since comes after it.
+    rest.forEach(({ redo: one, first }) => {
+      if (first !== undefined && one.type === 'insert') update(one.row.key, changedFrom(first.data as Record<string, unknown>, one.row.data as Record<string, unknown>))
+    })
+  }
+
+  /**
+   * How rows end whose refused change was followed by a later one that already waited. The person can't choose any more
+   * what becomes of the changes that were not sent after the refused one, so they are sent (THU-1344). Until they can
+   * be, the row is not over: the entry stays, for the later changes of their rows and for the next page.
+   */
+  const ending = new Map<string, { kept: Kept<T>, end: () => void }>()
+  let askingEnds: ReturnType<typeof setTimeout> | undefined
+  /** Whether the last read for them failed: they wait for the network then. */
+  let unread = false
+
+  /** Ends a row with `end`. `question` is what the person is asked then: until that, the entry has it for the next page. */
+  const endsLater = (key: string, end: () => void, question?: Redo<T>) => {
+    const kept = refusedBefore(key)
+    if (kept?.later === undefined || [...failures.values()].some(({ failure, kept: one }) => one === kept && failure !== failures.get(key)?.failure)) {
+      end()
+      return
+    }
+    kept.redo = question === undefined ? [] : [question]
+    refused.put(kept)
+    ending.set(key, { kept, end })
+    endRows()
+  }
+
+  const endRows = () => {
+    clearTimeout(askingEnds)
+    askingEnds = undefined
+    if (closed) return
+    // A row can be older on the device than the one that was changed: only the row as it is now tells whether it changed.
+    if (!fresh && reading === undefined) {
+      refresh().then(() => {
+        unread = false
+      }, () => {
+        unread = true
+      })
+    }
+    for (const [given, { kept, end }] of ending) {
+      const key = current(given)
+      const failed = failures.get(key)
+      if (failed?.kept !== kept) {
+        // Dismissed, or decided on in another tab.
+        ending.delete(given)
+        end()
+      }
+      else if (fresh && !isLeaving(kept) && !isRestBusy(kept)) {
+        ending.delete(given)
+        makeAll(kept, [], [[kept.id, failed.failure.key]])
+        failures.delete(key)
+        end()
+      }
+      else {
+        const status = (unread && !fresh) || restKeys(kept).some(one => statuses.get(one) === 'waiting') ? 'waiting' : 'saving'
+        if (statuses.get(key) !== status) setStatus([key], status)
+      }
+    }
+    if (ending.size > 0) askingEnds = setTimeout(endRows, unread && !fresh ? 5_000 : 100)
+  }
+
+  /** The rows and folders of the changes that were not sent. */
+  const restKeys = ({ later = [] }: Kept<T>) => later.map(({ redo }) => {
+    if (redo.type === 'insert') return current(redo.row.key)
+    return current(redo.type === 'folder' ? redo.folder.key : redo.key)
+  })
+
+  /** Whether later changes of those rows are still to be sent: they take the change along, or go into the insert. */
+  const isRestBusy = (kept: Kept<T>) =>
+    restKeys(kept).some(key => queued.has(key) || isTaken(key)) || (kept.later ?? []).some(({ redo }) => isBeingSent(redo))
 
   /** The write before this one, so writes are stored one after the other even when no outbox orders them. */
   let lastWrite: Promise<void> = Promise.resolve()
@@ -1209,34 +1782,43 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * one (no Web Locks and another tab leads, or no storage) gets plain transactions, which run at once: an update could
    * then be sent before the insert it changes was stored, find the row unknown and be dropped.
    */
-  const persist = (mutations: PendingMutation[], idempotencyKey: string, moved?: true): Promise<void> => {
-    const turn = lastWrite.then(() => persistNow(mutations, idempotencyKey, moved))
+  const persist = (mutations: PendingMutation[], change: Change): Promise<void> => {
+    const turn = lastWrite.then(() => persistNow(mutations, change))
     lastWrite = turn.catch(() => undefined)
     return turn
   }
 
-  const persistNow = async (mutations: PendingMutation[], idempotencyKey: string, moved?: true): Promise<void> => {
+  const persistNow = async (mutations: PendingMutation[], change: Change): Promise<void> => {
     // Before counting as running: a read that finds a write running sets its result aside, and this waits for a read.
     await known
     running++
     try {
+      const unknown = unknownIn(mutations)
+      if (unknown.length > 0) await tabOutbox?.findAddresses(unknown).catch(() => undefined)
       // One after the other: a folder is made before the rows that go in it.
       let reached = 0
-      await sequentially(mutations, (mutation, index) => {
+      const all = mutations.map((mutation, index) => ({ mutation, id: change.ids?.[String(mutation.key)] ?? `${change.idempotencyKey}.${index}` }))
+      await sequentially(all, ({ mutation, id }, index) => {
         reached = index
-        const key = `${idempotencyKey}.${index}`
+        const part = { ...change, idempotencyKey: id, after: all.slice(index + 1) }
         return (mutation.collection as unknown) === folders
-          ? persistFolder(mutation as unknown as PendingMutation<Folder>, key)
-          : persistRow(mutation as unknown as PendingMutation<Row<T>>, key, moved)
-      }).catch((error: unknown) => {
+          ? persistFolder(mutation as unknown as PendingMutation<Folder>, part)
+          : persistRow(mutation as unknown as PendingMutation<Row<T>>, part, change.removals?.find(([place]) => place === index)?.[1])
+      }).catch(async (error: unknown) => {
+        if (ownChanges.has(`tx:${change.id}`)) doneBefore.set(change.id, new Set(mutations.slice(0, reached).map(mutation => String(mutation.key))))
         // A write refused for good stops the ones after it, and TanStack DB undoes them on screen: they are as stored.
-        if (error instanceof NonRetriableError) setStatus(mutations.slice(reached + 1).map(mutation => String(mutation.key)), 'synced')
+        // But for one with a refusal of its own, which such a change went into.
+        if (error instanceof NonRetriableError) mutations.slice(reached + 1).map(mutation => String(mutation.key)).forEach(key => setStatus([key], failures.has(key) ? 'failed' : 'synced'))
         if (!(error instanceof RetryableError)) {
+          // On the device before the outbox lets the change go: a page that closes in between loses neither.
+          await refused.settled()
           tellOnceGone()
           showTwins()
         }
         throw error
       })
+      // A conflict, likewise.
+      await refused.settled()
       tellOnceGone()
     }
     finally {
@@ -1246,24 +1828,26 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
-  const persistFolder = async (mutation: PendingMutation<Folder>, idempotencyKey: string) => {
+  const persistFolder = async (mutation: PendingMutation<Folder>, change: Change) => {
     if (mutation.type !== 'insert') return
     const folder = mutation.modified
-    const home = await collection().catch(error => classify(error, [folder.key], 'insert', () => addFolderAgain(folder)))
+    const sent: Sent = { write: writeOf(mutation as unknown as PendingMutation), redo: { type: 'folder', folder }, change }
+    const home = await collection().catch(error => classify(error, sent))
     let made: TitledContainer
     try {
-      made = await client.createContainer(home.container, folder.title, { idempotencyKey })
+      made = await client.createContainer(home.container, folder.title, { idempotencyKey: change.idempotencyKey })
     }
     catch (error) {
-      return classify(error, [folder.key], 'insert', () => addFolderAgain(folder))
+      return classify(error, sent)
     }
     const done: Folder = { key: folder.key, container: made.container, title: folder.title }
     noteWrite(made.container)
     folderRows.set(folder.key, done)
     applyFolders([{ type: 'insert', folder: done }])
     toRekey.add(folder.key)
-    setStatus([folder.key], 'synced')
+    cleared(folder.key)
     saveSoon()
+    tabOutbox?.noteStored(folder.key, made.container)
     if (queued.size > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(folder.key, made.container)
   }
 
@@ -1279,17 +1863,17 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return key
   }
 
-  const persistRow = async (mutation: PendingMutation<Row<T>>, idempotencyKey: string, moved?: true) => {
+  const persistRow = async (mutation: PendingMutation<Row<T>>, change: Change, removal: Removal = {}) => {
     // A write the outbox kept from before the row was keyed anew names its old key.
     let key = current(mutation.key as string)
-    const again = (type: FailedWrite['kind']) => () => {
-      if (type === 'insert') insertAgain(mutation.modified)
-      else if (type === 'update') updateAgain(key, changesOf(mutation))
-      else remove(key)
-    }
-    const kind = mutation.type
-    const wanted = kind === 'delete' ? undefined : mutation.modified
-    const home = await collection().catch(error => classify(error, [key], kind, again(kind), wanted))
+    /** What is sent of a change, when that is more than the change itself: `retry` sends all of it again. */
+    let whole: { mine: Partial<Record<keyof T & string, unknown>>, original: Record<string, unknown> } | undefined
+    const sent = (): Sent => ({
+      write: { ...writeOf(mutation as unknown as PendingMutation), key },
+      redo: whole === undefined ? redoOf(mutation as unknown as PendingMutation) : updateOf(key, whole.mine, whole.original),
+      change,
+    })
+    const home = await collection().catch(error => classify(error, sent()))
     try {
       if (mutation.type === 'insert') {
         const { folder } = mutation.modified
@@ -1297,20 +1881,110 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
           const container = addressOf(current(folder))
           if (container !== undefined) aliases.set(folder, container)
         }
-        return await insertStored(home, key, mutation.modified, idempotencyKey, moved)
+        return await insertStored(home, key, mutation.modified, change.idempotencyKey, change.moved)
       }
       key = await keyHere(home, key, mutation.original as Row<T>)
-      if (mutation.type === 'delete') return await removeStored(home, key, (mutation.original as Row<T>).data)
-      if (rebase.delete(key) && stored.has(key)) {
+      if (!stored.has(key) && mutation.type === 'delete') dropLater(key)
+      if (mutation.type === 'delete') return await removeStored(home, key, asRemoved(mutation.original as Row<T>, removal, change.moved))
+      if (!stored.has(key)) refuseWithInsert(mutation, change)
+      const isRebased = rebase.delete(key)
+      const under = refusedUnder(key)
+      if (isRebased && under.length === 0 && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
-        return await updateStored(home, key, changedFrom(now, (mutation.modified.data ?? {})), now)
+        // The row as this device wants it, with the earlier change that could not be sent: nothing says what that was.
+        whole = { mine: changedFrom(now, (mutation.modified.data ?? {})), original: now }
+        return await updateStored(home, key, whole.mine, now, sent(), true)
       }
-      await updateStored(home, key, changesOf(mutation), ((mutation.original as Row<T>).data ?? {}))
+      whole = onRefused(mutation, under)
+      await updateStored(home, key, whole.mine, whole.original, sent())
     }
     catch (error) {
       if (error instanceof RetryableError || error instanceof NonRetriableError) throw error
-      return classify(error, [key], kind, again(kind), wanted)
+      return classify(error, sent())
     }
+  }
+
+  /** The changes of the row that were refused, or not sent after a refused one, the last one first. */
+  const refusedUnder = (key: string) => [updateIn(refusedBefore(key)), ...[...failures.values()].flatMap(({ kept }) => redoAfter(kept))]
+    .flatMap(redo => redo?.type === 'update' && redo.base !== undefined && current(redo.key) === key ? [{ wanted: fromPatch(redo.patch), base: fromPatch(redo.base) }] : [])
+    .reverse()
+
+  /**
+   * A change that was made on top of one that was then refused or not sent. It takes that one along, and is compared
+   * with the row before it: what someone else changed meanwhile stays, or is a question. What an earlier change took
+   * along is stored already, and is no part of this one.
+   */
+  const onRefused = (mutation: PendingMutation<Row<T>>, under: ReturnType<typeof refusedUnder>) => {
+    let mine: Record<string, unknown> = changesOf(mutation)
+    let original = ((mutation.original as Row<T>).data ?? {}) as Record<string, unknown>
+    const held = stored.get(current(String(mutation.key)))
+    const now = held === undefined ? undefined : toKeys(held.data) as Record<string, unknown>
+    for (const { wanted, base } of under) {
+      const names = Object.keys(wanted).filter(name => same(original[name], wanted[name]) && (now === undefined || !same(now[name], wanted[name])))
+      mine = { ...Object.fromEntries(names.map(name => [name, wanted[name]])), ...mine }
+      original = { ...original, ...Object.fromEntries(names.map(name => [name, base[name]])) }
+    }
+    return { mine: mine as Partial<Record<keyof T & string, unknown>>, original }
+  }
+
+  /** The entry that has the insert of a new row that is not stored: one that was refused, or not sent after one. */
+  const entryOfInsert = (key: string): Kept<T> | undefined =>
+    [...failures.values()].find(({ kept }) => [...kept.redo, ...redoAfter(kept)].some(redo => isInsertOf(redo, key)))?.kept
+  const redoAfter = (kept: Kept<T>): Redo<T>[] => (kept.later ?? []).map(({ redo }) => redo)
+  const isInsertOf = (redo: Redo<T>, key: string): boolean => redo.type === 'insert' && redo.row.key === key
+
+  /** A new row that was not sent, and that was removed since, is not made any more. */
+  const dropLater = (key: string): boolean => {
+    const kept = entryOfInsert(key)
+    if (kept?.later === undefined || !redoAfter(kept).some(redo => isInsertOf(redo, key))) return false
+    kept.later = kept.later.filter(({ redo }) => !isInsertOf(redo, key))
+    refused.put(kept)
+    return true
+  }
+
+  /** Puts a change to a new row that is not stored in the insert that `retry` sends, and answers whether there is one. */
+  const intoInsert = (mutation: PendingMutation): boolean => {
+    const row = (mutation as unknown as PendingMutation<Row<T>>).modified
+    const key = String(mutation.key)
+    const kept = mutation.type === 'insert' ? undefined : entryOfInsert(key)
+    if (kept === undefined) return false
+    if (mutation.type === 'delete') {
+      if (dropLater(key)) return true
+      // The refused row itself: what came after it in its batch still waits for the person.
+      kept.redo = kept.redo.filter(redo => !isInsertOf(redo, key))
+      if (kept.redo.length + redoAfter(kept).length === 0) {
+        cleared(key)
+        return true
+      }
+    }
+    else {
+      const withRow = (redo: Redo<T>): Redo<T> => redo.type === 'insert' && isInsertOf(redo, key) ? { ...redo, row } : redo
+      kept.redo = kept.redo.map(withRow)
+      if (kept.later !== undefined) kept.later = kept.later.map(one => one.redo.type === 'insert' && isInsertOf(one.redo, key) ? { first: one.redo.row, ...one, redo: withRow(one.redo) } : one)
+    }
+    const failed = failures.get(key)
+    if (failed?.kept === kept) {
+      const { wanted: _wanted, ...failure } = failed.failure
+      const now: FailedWrite<T> = mutation.type === 'delete' ? failure : { ...failure, wanted: row }
+      kept.failures = kept.failures.map(one => one === failed.failure ? now : one)
+      failures.set(key, { failure: now, kept })
+    }
+    refused.put(kept)
+    return true
+  }
+
+  /** Refuses a change to a new row that is not stored: its insert holds the change from now on, and its entry what came after. */
+  const refuseWithInsert = (mutation: PendingMutation<Row<T>>, { after = [] }: Change) => {
+    const key = String(mutation.key)
+    const kept = entryOfInsert(key)
+    if (kept === undefined) return
+    intoInsert(mutation as unknown as PendingMutation)
+    const more = laterOf(after)
+    if (more.length > 0) kept.later = [...kept.later ?? [], ...more]
+    kept.addresses = [...kept.addresses, ...addressesIn(mutationsOf(after))]
+    refused.put(kept)
+    setStatus([key], failures.has(key) ? 'failed' : 'synced')
+    throw new NonRetriableError(`${key} is not stored`)
   }
 
   /**
@@ -1326,7 +2000,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (here === undefined) {
       try {
         const now = await home.read(resource)
-        here = now.id
+        // A change of an earlier page shows the row under its first key here, until it is stored.
+        here = isTaken(key) ? key : now.id
+        if (here === key) toRekey.add(key)
         keep({ key: here, resource, id: now.id, etag: now.etag, modified: '', ...(row.folder === undefined ? {} : { folder: current(row.folder) }), data: now.data, rest: now.rest })
       }
       catch (error) {
@@ -1405,8 +2081,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
     keep({ key, resource: entity.resource, id: entity.id, etag: entity.etag, modified: '', folder, data: entity.data, rest: entity.rest })
     toRekey.add(key)
-    setStatus([key], 'synced')
+    cleared(key)
     showTwins()
+    tabOutbox?.noteStored(key, entity.resource)
     if (queued.size > 1 || (queued.get(key) ?? 0) > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(key, entity.resource)
   }
 
@@ -1445,10 +2122,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * Stores this device's changes. `original` is the row as this device saw it when the change was made: the base of
    * the merge, so a value another writer stored in the meantime is a conflict and is never overwritten silently.
    */
-  const updateStored = async (home: Collection<T>, key: string, mine: Partial<Record<keyof T & string, unknown>>, original: Record<string, unknown>) => {
+  const updateStored = async (home: Collection<T>, key: string, mine: Partial<Record<keyof T & string, unknown>>, original: Record<string, unknown>, { write, change }: Sent, whole = false) => {
     const base = stored.get(key)
     if (base === undefined) {
-      record([key], { kind: 'update', detail: 'This was not stored, so it cannot be changed.' }, () => undefined)
+      refuse({ ...write, detail: 'This was not stored, so it cannot be changed.' }, [], change)
       throw new NonRetriableError(`${key} is not stored`)
     }
     const kept: Record<string, unknown> = {}
@@ -1462,7 +2139,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (same(merged, theirs)) {
         // Nothing left to write: either the server already holds it, or the stored values won.
         keep(latest)
-        settle(key, kept, 'update')
+        settle(key, kept, whole ? 'whole row' : Object.keys(mine))
         return
       }
       try {
@@ -1470,7 +2147,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         // The rest as written: nested nodes now match the values just stored (THU-800).
         const { rest: _before, ...stays } = latest
         keep({ ...stays, etag: entity.etag, modified: '', data: entity.data, ...(entity.rest === undefined ? {} : { rest: entity.rest }) })
-        settle(key, kept, 'update')
+        settle(key, kept, whole ? 'whole row' : Object.keys(mine))
       }
       catch (error) {
         if (error instanceof LwsError && error.status === 412) {
@@ -1482,7 +2159,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         }
         if (error instanceof LwsError && error.status === 404) {
           drop(key)
-          record([key], { kind: 'update', status: 404, detail: 'This was deleted elsewhere.' }, () => undefined)
+          refuse({ ...write, status: 404, detail: DELETED_ELSEWHERE }, [], change)
           throw new NonRetriableError(`${key} was deleted`)
         }
         throw error
@@ -1512,46 +2189,86 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return attempt(next, 4)
   }
 
-  /** Removes the row, `seen` being what the person saw when removing it. */
-  const removeStored = async (home: Collection<T>, key: string, seen: T | undefined, tries = 3): Promise<void> => {
+  /**
+   * Answers whether a stored version of a row is the one the person removed. A property may also be as it was before a
+   * change of this device that was refused: nobody else changed it. What the binding does not know (`rest`) counts too,
+   * but for what it says of nested nodes after a change of this device, which may have altered that, and for a row that
+   * was not stored yet. A row that another version of the binding removed was on the screen without the properties that
+   * only this one knows (`moved`).
+   */
+  const asRemoved = (row: Row<T>, { etag, before }: Removal, moved?: true) => (now: { etag: string, data: T, rest?: Rest }): boolean => {
+    if (now.etag === etag) return true
+    const outside = (rest: Rest = {}) => Object.entries(rest).filter(([name]) => before === undefined || name !== NESTED)
+    if (row.resource !== undefined && !moved && !same(outside(row.rest), outside(now.rest))) return false
+    const seen = toAddresses((row.data ?? {}))
+    const earlier = (before ?? []).map(patch => toAddresses(fromPatch(patch)))
+    return Object.entries(changedFrom(seen, now.data as Record<string, unknown>)).every(([name, value]) =>
+      (moved && !(name in seen)) || [seen, ...earlier.filter(values => name in values)].some(values => same(asRead(values[name]), asRead(value))))
+  }
+
+  /**
+   * A value as it compares after it was stored: an empty one is read back as nothing, or the other way round. A file's
+   * metadata keeps no order in a list and no value twice.
+   */
+  const asRead = (value: unknown): unknown => {
+    if (value === null || value === '' || (Array.isArray(value) && value.length === 0)) return undefined
+    return binding.checkEach && Array.isArray(value) ? [...new Set(value.map(String))].sort((one, other) => one.localeCompare(other, 'en')) : value
+  }
+
+  /** Removes the row while it is as the person saw it. One that someone changed since stays, and the person decides. */
+  const removeStored = async (home: Collection<T>, key: string, isAsSeen: ReturnType<typeof asRemoved>, tries = 3): Promise<void> => {
     const latest = stored.get(key)
     if (latest === undefined) {
-      setStatus([key], 'synced')
+      endsLater(key, () => cleared(key))
       return
     }
+    /** The row as the server has it now. */
+    const readAgain = async (): Promise<Stored<T>> => {
+      const now = await home.read(latest.resource)
+      const next = { ...latest, id: now.id, etag: now.etag, modified: '', data: now.data, rest: now.rest }
+      keep(next)
+      return next
+    }
     try {
-      await home.remove(entityOf(latest))
+      // Read again first: another tab may have made the change and the removal, on a newer row than this tab has.
+      if (!isAsSeen(latest) && !isAsSeen(await readAgain())) {
+        endsLater(key, () => recordConflict(key, 'delete', {}), { type: 'delete', key })
+        return
+      }
+      await home.remove(entityOf(stored.get(key) ?? latest))
       drop(key)
-      setStatus([key], 'synced')
+      endsLater(key, () => cleared(key))
     }
     catch (error) {
       if (error instanceof LwsError && error.status === 404) {
         drop(key)
-        setStatus([key], 'synced')
+        endsLater(key, () => cleared(key))
         return
       }
       if (error instanceof LwsError && error.status === 412) {
-        // Changed elsewhere after this device saw it: the stored version stays and the person decides.
-        const now = await home.read(latest.resource)
-        keep({ ...latest, id: now.id, etag: now.etag, modified: '', data: now.data, rest: now.rest })
-        // What the person removed, only newer than what this tab had: another tab made the change and the removal.
-        if (tries > 0 && same(toKeys(now.data), seen)) return removeStored(home, key, seen, tries - 1)
-        conflicts.set(key, { key, kind: 'delete', mine: {} })
-        setStatus([key], 'conflict')
+        // Changed after this device last read it.
+        if (isAsSeen(await readAgain()) && tries > 0) return removeStored(home, key, isAsSeen, tries - 1)
+        endsLater(key, () => recordConflict(key, 'delete', {}), { type: 'delete', key })
         return
       }
       throw error
     }
   }
 
-  const settle = (key: string, kept: Record<string, unknown>, kind: KeptConflict<T>['kind']) => {
+  const settle = (key: string, kept: Record<string, unknown>, stores: string[] | 'whole row') => {
     if (Object.keys(kept).length > 0) {
-      conflicts.set(key, { key, kind, mine: kept as KeptConflict<T>['mine'] })
-      setStatus([key], 'conflict')
+      const mine = { ...(stores === 'whole row' ? {} : leftOther(key, stores)), ...kept }
+      endsLater(key, () => recordConflict(key, 'update', mine), { type: 'update', key, patch: toPatch(mine) })
     }
-    else {
-      setStatus([key], 'synced')
-    }
+    else if (stores === 'whole row' || !leavesSome(key, stores)) endsLater(key, () => cleared(key))
+    else setStatus([key], failures.has(key) ? 'failed' : 'conflict')
+  }
+
+  /** What an earlier change of the row, refused or in conflict, wanted for other properties than these: a new question takes it along. */
+  const leftOther = (key: string, names: string[]) => {
+    const patch = updateIn(failures.get(key)?.kept)?.patch
+    const left = { ...conflicts.get(key)?.mine, ...(patch === undefined ? {} : fromPatch(patch)) }
+    return Object.fromEntries(Object.entries(left).filter(([name]) => !names.includes(name)))
   }
 
   const entityOf = (entry: Stored<T>): Entity<T> => ({
@@ -1564,16 +2281,25 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * The addresses of the stored rows and folders these changes name by the key they had before. Another tab may send
    * the changes, after this one closed, and does not know those keys.
    */
-  const addressesIn = (mutations: PendingMutation[]): [string, string][] => {
+  const addressesIn = (mutations: PendingMutation[]): [string, string][] => namedIn(mutations).flatMap((key) => {
+    const address = stored.get(current(key))?.resource ?? folderRows.get(current(key))?.container ?? addressOf(key)
+    return address === undefined ? [] : [[key, address]]
+  })
+
+  /** The rows and folders these changes name by the key they had before they were stored. */
+  const namedIn = (mutations: PendingMutation[]): string[] => {
     const values = mutations.flatMap((mutation) => {
       const { folder, data } = mutation.modified as { folder?: string, data?: Record<string, unknown> }
       return [mutation.key as string, folder, ...[...references].map(name => data?.[name])]
     })
-    return [...new Set(values)].flatMap((key) => {
-      if (typeof key !== 'string' || !key.startsWith('urn:uuid:')) return []
-      const address = stored.get(current(key))?.resource ?? folderRows.get(current(key))?.container ?? addressOf(key)
-      return address === undefined ? [] : [[key, address]]
-    })
+    return [...new Set(values)].filter((key): key is string => typeof key === 'string' && key.startsWith('urn:uuid:'))
+  }
+
+  /** The first keys of rows and folders that these changes name, and that this tab does not know: not those they make. */
+  const unknownIn = (mutations: PendingMutation[]): string[] => {
+    const made = new Set(mutations.filter(mutation => mutation.type === 'insert').map(mutation => String(mutation.key)))
+    return namedIn(mutations)
+      .filter(key => !made.has(key) && !stored.has(current(key)) && !folderRows.has(current(key)) && addressOf(key) === undefined)
   }
 
   /** Rows made on this page whose create was not sent yet. One from an earlier page may have been. */
@@ -1585,33 +2311,84 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The keys of a `batch` under way: its writes join its one transaction. */
   let batched: string[] | undefined
 
-  const transact = (keys: string[], change: (keys: string[]) => void, retries = 1) => {
+  /** What a transaction has from the one it takes the place of. */
+  interface Again {
+    /** How many times it is still put back when it could not be sent. */
+    retries?: number
+    replaces?: KeptKey[]
+    /** Given when another tab may send the same change. */
+    idempotencyKey?: string
+    /** The idempotency key of each new row and folder in it, by key. */
+    ids?: Record<string, string>
+    /** Given when the person removes a row after they heard that it changed: the stored version is what they decided on. */
+    decided?: true
+  }
+
+  /** What the person sees of a row at the moment they remove it. */
+  const removalOf = (mutation: PendingMutation, decided?: true): Removal => {
+    const key = String(mutation.key)
+    const shown = (mutation.original as Row<T>).data as Record<string, unknown>
+    const held = stored.get(key)
+    const isStored = held !== undefined && Object.keys(changedFrom(toAddresses(shown), held.data as Record<string, unknown>)).length === 0
+    const before = shownBefore.get(key)?.map(data => changedFrom(shown, data)).filter(changes => Object.keys(changes).length > 0).map(toPatch)
+    return { ...(held !== undefined && (isStored || decided) ? { etag: held.etag } : {}), ...(before === undefined ? {} : { before }) }
+  }
+
+  const transact = (given: string[], change: (keys: string[]) => void, { retries = 1, replaces = [], idempotencyKey, ids, decided }: Again = {}) => {
     if (closed) throw new Error('This sync is closed')
     if (batched !== undefined) {
-      batched.push(...keys)
+      batched.push(...given)
       change(batched)
       return
     }
-    // A batch fills `keys` while it runs; a put-back starts it from an empty list again.
-    const given = keys.length
+    // A batch fills the list while it runs; a put-back starts it from an empty list again.
+    const isBatch = given.length === 0
     const addresses: [string, string][] = []
-    const transaction = executor.createOfflineTransaction({ mutationFnName: MUTATION, autoCommit: false, metadata: { addresses, order: ordered++ } })
-    const { mutations } = transaction.mutate(() => change(keys))
+    const removals: [number, Removal][] = []
+    const transaction = offlineTransaction({ metadata: { addresses, replaces, removals, order: ordered++, ...(ids === undefined ? {} : { ids }) }, ...(idempotencyKey === undefined ? {} : { idempotencyKey }) })
+    const { mutations } = transaction.mutate(() => change(given))
+    const changed = new Set(mutations.map(mutation => String(mutation.key)))
+    // Not a row that a batch adds and removes again, or one that stays as it was: nothing of it is sent (THU-1342).
+    const keys = given.filter(key => changed.has(key))
+    const untouched = given.filter(key => !changed.has(key))
+    untouched.filter(key => !queued.has(key)).forEach(key => shownBefore.delete(key))
     addresses.push(...addressesIn(mutations))
-    mutations.filter(mutation => mutation.type === 'insert').forEach(mutation => neverSent.add(String(mutation.key)))
+    mutations.forEach((mutation, place) => {
+      if (mutation.type === 'delete') removals.push([place, removalOf(mutation, decided)])
+    })
+    if (idempotencyKey === undefined) mutations.filter(mutation => mutation.type === 'insert').forEach(mutation => neverSent.add(String(mutation.key)))
     const mine = new Map(keys.map(key => [key, (made.get(key) ?? 0) + 1]))
     mine.forEach((count, key) => made.set(key, count))
     countQueued(keys, 1)
     setStatus(keys, 'saving')
-    keys.forEach(key => failures.delete(key))
+    // What was refused before stays on the device until the outbox holds this change, which takes its place.
+    replaces.push(...given.filter(key => !ending.has(key)).flatMap(forget))
+    setStatus(untouched.filter(key => ['failed', 'conflict'].includes(statuses.get(key) ?? '')), 'synced')
+    const kept = `tx:${transaction.id}`
+    ownChanges.add(kept)
+    const replaced = () => {
+      onceKept.delete(kept)
+      refused.drop(replaces.splice(0))
+    }
+    onceKept.set(kept, async () => {
+      replaced()
+      // A row or folder that was stored while this was written: nothing was seen to need its address then.
+      const known = new Set(addresses.map(([key]) => key))
+      const since = addressesIn(mutations).filter(([key]) => !known.has(key))
+      await sequentially(since, async ([key, address]) => tabOutbox?.keepAddress(key, address))
+    })
     void transaction.commit().then(() => {
+      doneBefore.delete(transaction.id)
+      replaced()
       countQueued(keys, -1)
       // An earlier write of the row ended while this one waited: it left the row 'saving'. Or the row got its new key in
       // between, and an earlier attempt left 'waiting' there.
       const now = [...new Set(keys.flatMap(key => [key, current(key)]))]
-      setStatus(now.filter(key => !queued.has(key) && ['saving', 'waiting'].includes(statuses.get(key) ?? '')), 'synced')
+      setStatus(now.filter(key => !queued.has(key) && !ending.has(key) && ['saving', 'waiting'].includes(statuses.get(key) ?? '')), 'synced')
       keys.forEach(rekeySoon)
     }, (error: unknown) => {
+      const done = doneBefore.get(transaction.id)
+      doneBefore.delete(transaction.id)
       countQueued(keys, -1)
       // A write that failed after it was sent has its reason on the row's status already. One that never reached the
       // sender (the outbox could not keep it, or the executor stopped) left the row 'saving' with nothing under way,
@@ -1625,39 +2402,46 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       const stuck = keys.filter(key => lost(statuses.get(key)) && made.get(key) === mine.get(key))
       if (closed) return
       // The later change was made on top of this one, which will never be stored: it is stored on top of the row as it is.
-      keys.filter(key => made.get(key) !== mine.get(key) && queued.has(key)).forEach(key => rebase.add(key))
-      if (stuck.length === 0) return
+      // Not of a row that was done before another one failed: its later change is compared as any other (THU-1347).
+      keys.filter(key => !done?.has(key) && made.get(key) !== mine.get(key) && queued.has(key)).forEach(key => rebase.add(key))
+      if (stuck.length === 0) {
+        unwritten.delete(kept)
+        replaced()
+        return
+      }
+      const failed = (detail: string, redo: Redo<T>[]) => {
+        unwritten.delete(kept)
+        const lostWrites = new Set(stuck)
+        record(mutations.filter(mutation => lostWrites.has(String(mutation.key))).map(mutation => ({ ...writeOf(mutation), detail })), redo)
+        replaced()
+      }
       // This relies on the outbox keeping the order of writes of a row: a later write is sent only after this one ended.
       // A batch is put back whole or not at all: replaying it would write an older value over a row changed since.
-      if (given === 0 && stuck.length !== keys.length) {
-        record(stuck, { kind: 'update', detail: `${errorText(error)}. Make the change again.` }, () => undefined)
+      if (isBatch && stuck.length !== keys.length) {
+        failed(`${errorText(error)}. Make the change again.`, [])
         return
       }
-      const again = (left?: number) => {
+      if (retries === 0) {
+        failed(errorText(error), mutations.map(redoOf))
+        return
+      }
+      setTimeout(() => {
+        // Until here a close leaves the change itself; from here on it is another one.
+        if (closed) return
+        unwritten.delete(kept)
         // A batch runs anew and makes its new rows under new keys: the earlier keys name nothing any more.
-        if (given === 0) {
-          stuck.forEach(key => failures.delete(key))
-          setStatus(stuck, undefined)
+        if (isBatch) setStatus(stuck, undefined)
+        try {
+          transact(isBatch ? [] : [...stuck], change, { retries: retries - 1, replaces, ...(idempotencyKey === undefined ? {} : { idempotencyKey }), ...(ids === undefined ? {} : { ids }), ...(decided === undefined ? {} : { decided }) })
         }
-        transact(given === 0 ? [] : [...stuck], change, left)
-      }
-      if (retries > 0) {
-        setTimeout(() => {
-          if (closed) return
-          try {
-            again(retries - 1)
-          }
-          catch {
-            record(stuck, { kind: 'update', detail: errorText(error) }, () => undefined)
-          }
-        }, 250)
-        return
-      }
-      record(stuck, { kind: 'update', detail: errorText(error) }, () => again())
+        catch {
+          failed(errorText(error), mutations.map(redoOf))
+        }
+      }, 250)
     })
   }
 
-  const batch = (change: () => void) => {
+  const batch = (change: () => void, again?: Again) => {
     if (batched !== undefined) {
       change()
       return
@@ -1670,12 +2454,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       finally {
         batched = undefined
       }
-    })
+    }, again)
   }
 
-  const insertAgain = (row: Row<T>) => transact([row.key], () => rows.insert(row))
-  const addFolderAgain = (folder: Folder) => transact([folder.key], () => folders.insert(folder))
-  const updateAgain = (key: string, patch: Partial<Record<keyof T & string, unknown>>) => update(key, patch)
+  const insertAgain = (row: Row<T>, again?: Again) => transact([row.key], () => {
+    rows.insert(row)
+    noteShown(row.key, row.data)
+  }, again)
+  const addFolderAgain = (folder: Folder, again?: Again) => transact([folder.key], () => folders.insert(folder), again)
 
   const insert = (data: T, insertOptions: { folder?: string, from?: string } = {}): Row<T> => {
     if (options.anywhere) throw new Error(`This sync reads ${binding.name} wherever it is and has no home to add to`)
@@ -1693,37 +2479,68 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const update = (given: string, patch: Partial<Record<keyof T & string, unknown>>) => {
     const key = current(given)
-    conflicts.delete(key)
-    transact([key], () => rows.update(key, draft => {
-      const data = draft.data as Record<string, unknown>
-      for (const [name, value] of Object.entries(patch)) {
-        if (value === undefined) delete data[name]
-        else data[name] = value
-      }
-    }))
+    transact([key], () => {
+      noteShown(key, rows.get(key)?.data)
+      rows.update(key, draft => {
+        const data = draft.data as Record<string, unknown>
+        for (const [name, value] of Object.entries(patch)) {
+          if (value === undefined) delete data[name]
+          else data[name] = value
+        }
+      })
+    })
   }
 
-  const remove = (given: string) => {
+  const remove = (given: string, again?: Again) => {
     const key = current(given)
-    conflicts.delete(key)
-    transact([key], () => rows.delete(key))
+    transact([key], () => rows.delete(key), again)
+  }
+
+  const useMine = (given: string) => {
+    const key = current(given)
+    const kept = conflicts.get(key)
+    if (kept === undefined) return
+    const { kind, mine } = kept
+    const shown = rows.get(key)?.data as Record<string, unknown> | undefined
+    const held = stored.get(key)
+    const isRemoved = kind === 'delete' && shown === undefined
+    if (isRemoved && held === undefined) {
+      cleared(key)
+      return
+    }
+    // The value still shows for a moment after its change ended: made again then, it would change nothing, and be lost.
+    const theirs = held === undefined ? {} : toKeys(held.data) as Record<string, unknown>
+    const isShown = isRemoved || (shown !== undefined && Object.entries(mine).some(([name, value]) => same(shown[name], value) && !same(theirs[name], value)))
+    // An answer sent behind a waiting change of the row would lose to it, and be asked again without end (THU-1339).
+    if (queued.has(key) || isTaken(key) || isShown) {
+      again.set(given, () => {
+        // Not a later question, which the person has not seen. The same one can be noted anew: a batch is sent again.
+        const now = conflicts.get(current(given))
+        if (now?.kind === kind && same(now.mine, mine)) useMine(given)
+      })
+      if (!queued.has(key)) askAgain()
+      return
+    }
+    if (kept.kind === 'delete') remove(key, { decided: true })
+    else update(key, kept.mine)
   }
 
   // ---- Freshness --------------------------------------------------------------------------------------------------
 
   const every = options.refreshEvery ?? 30_000
   const visible = () => typeof document === 'undefined' || document.visibilityState === 'visible'
-  let listening = false
+  let listener: Listener | undefined
+  const listening = () => events.live(listener)
   const timer = every > 0 ? setInterval(() => {
-    if (visible() && !listening) void refresh().catch(() => undefined)
+    if (visible() && !listening()) void refresh().catch(() => undefined)
   }, every) : undefined
 
   // ---- Live updates -----------------------------------------------------------------------------------------------
 
-  const liveKey = liveName(id)
-  const stopLive = new AbortController()
+  const events = liveStream(client.lws, { store, given: options.store, locks, base: client.base, persona: client.persona })
   let liveTimer: ReturnType<typeof setTimeout> | undefined
   let soon: ReturnType<typeof setTimeout> | undefined
+  let later: ReturnType<typeof setTimeout> | undefined
 
   /** Changes to rows this device holds, read one by one; anything else waits for a whole read. */
   const heardChanges = new Set<string>()
@@ -1734,6 +2551,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const resources = [...heardChanges]
     heardChanges.clear()
     heardOther = false
+    if (whole) {
+      clearTimeout(later)
+      later = undefined
+    }
     if (whole) return refresh()
     if (reading !== undefined) await reading.catch(() => undefined)
     return readChanged(resources)
@@ -1748,11 +2569,27 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }, 100)
   }
 
+  const holdsResource = (resource: string) => [...stored.values()].some(entry => entry.resource === resource)
+
   const heard = (event: StorageNotification) => {
-    const held = [...stored.values()].some(entry => entry.resource === event.object)
-    if (held && event.type.length === 1 && event.type[0] === 'Update') heardChanges.add(event.object)
+    if (holdsResource(event.object) && event.type.length === 1 && event.type[0] === 'Update') heardChanges.add(event.object)
     else heardOther = true
     readSoon()
+  }
+
+  const readWholeSoon = () => {
+    heardOther = true
+    readSoon()
+  }
+
+  /** Something of another kind happened. It can still be for this one, so it is read as late as without a stream. */
+  const passed = () => {
+    if (closed || later !== undefined) return
+    later = setTimeout(() => {
+      later = undefined
+      // A hidden page reads when it shows again.
+      if (visible()) readWholeSoon()
+    }, every > 0 ? every : PASSED)
   }
 
   /** Reads only the resources an event named, with `If-None-Match`. A row gone or no longer of this shape leaves. */
@@ -1787,174 +2624,66 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     saveSoon()
   }
 
-  const keptSubscription = async (): Promise<KeptSubscription | undefined> => {
-    try {
-      const kept = JSON.parse((await store.get(liveKey)) ?? 'null') as Partial<KeptSubscription> | null
-      return typeof kept?.url === 'string' && typeof kept.home === 'string' ? kept as KeptSubscription : undefined
-    }
-    catch {
-      return undefined
-    }
-  }
-
-  /** The subscription this device made before, while it was made for this home container and has a while to go. */
-  const rememberedSubscription = async (container: string): Promise<KeptSubscription | undefined> => {
-    const kept = await keptSubscription()
-    const ends = kept?.expires === undefined ? Number.NaN : Date.parse(kept.expires)
-    return kept?.home === container && ends - Date.now() > LIVE_RENEW ? kept : undefined
-  }
-
-  /** When this page's own subscription was found removed, the times of the last `LIVE_REST`. */
-  let pushedOut: number[] = []
-  const resting = () => {
-    pushedOut = pushedOut.filter(at => at > Date.now() - LIVE_REST)
-    return pushedOut.length >= LIVE_PUSHED
-  }
-
   /**
-   * Subscribes. The server keeps a number of subscriptions per app, and every device that opens the app makes one, so
-   * devices that are gone fill them until theirs end. When the server refuses, this removes the app's subscription
-   * that ends first, most likely one such device left, or this device's own earlier one, and tries once more. A device
-   * whose subscription is removed while it is open makes a new one when its stream ends.
-   *
-   * Two pages that do this at the same moment can remove the same subscription, and then there is room for one of
-   * them. `taken` says that this page was the other: the server holds one that was not there before.
-   *
-   * With more pages open than the server keeps places for, each would push out the next for good. A page that was
-   * pushed out itself a moment ago removes nothing, and `full` says that no place was free.
+   * One tab of a browser hears the stream: the one with the page's lock, or without Web Locks the one TanStack elects
+   * to send the outbox. It shares what it reads with the others through the device copy. Without a channel to share
+   * over, every tab listens.
    */
-  const subscribeMakingRoom = async (endpoint: string, topic: string[], before: KeptSubscription | undefined): Promise<Subscription | 'taken' | 'full'> => {
-    try {
-      return await client.lws.subscribe(endpoint, topic)
-    }
-    catch (error) {
-      if (!(error instanceof LwsError) || error.status !== 422) throw error
-      if (resting()) return 'full'
-      const held = await client.lws.subscriptions(endpoint).catch(() => [])
-      const ends = (subscription: Subscription) => before?.url === subscription.url ? Number.NEGATIVE_INFINITY : Date.parse(subscription.expires ?? '') || Number.POSITIVE_INFINITY
-      const first = [...held].sort((a, b) => ends(a) - ends(b))[0]
-      // Holding none, the refusal is for something else: the caller polls instead.
-      if (first === undefined) throw error
-      await client.lws.unsubscribe(first.url)
-      try {
-        return await client.lws.subscribe(endpoint, topic)
-      }
-      catch (again) {
-        if (!(again instanceof LwsError) || again.status !== 422) throw again
-        const now = await client.lws.subscriptionUrls(endpoint).catch(() => [])
-        // Nobody took the place, so the refusal is for something else: the caller polls instead.
-        if (now.every(url => held.some(earlier => earlier.url === url))) throw again
-        return 'taken'
-      }
-    }
-  }
+  let leading: boolean | undefined
+  const follows = () => !ownStream && channel !== undefined && leading === false
+  let joining = false
 
   /**
    * Hears the home container, and the whole storage when the type search also finds rows elsewhere. The server only
    * sends what the grant may read.
    */
-  const subscription = async (found: Collection<T>): Promise<Subscription | 'taken' | 'full' | undefined> => {
-    const kept = await rememberedSubscription(found.container)
-    if (kept) return kept
-    // A home looked up or remembered with this SDK knows both addresses; one remembered by an earlier one does not.
-    const storage = found.root === undefined ? await client.lws.storage(client.base, client.persona) : found
-    if (storage.notifications === undefined || storage.root === undefined) return undefined
-    // The one it replaces, about to end or made for another home, would only lapse later.
-    const before = await keptSubscription()
-    const made = await subscribeMakingRoom(storage.notifications, [found.search === undefined ? found.container : storage.root], before)
-    if (typeof made === 'string') return made
-    const remembered: KeptSubscription = { ...made, home: found.container }
-    await store.set(liveKey, JSON.stringify(remembered)).catch(() => undefined)
-    if (before !== undefined && before.url !== made.url) await client.lws.unsubscribe(before.url).catch(() => undefined)
-    return remembered
-  }
-
-  /** How long to wait after `waited` when the last attempt failed or ended at once: twice as long, within bounds. */
-  const longer = (waited: number) => Math.min(Math.max(waited * 2, LIVE_RETRY), LIVE_RETRY_MAX)
-
-  /**
-   * One tab of a browser holds the stream: the one TanStack elects to send the outbox. It shares what it reads with the
-   * others through the device copy. Without a channel to share over, every tab listens.
-   */
-  let leading: boolean | undefined
-  let stream: AbortController | undefined
-  const follows = () => channel !== undefined && leading === false
-  /** How often in a row another page took the subscription this one made room for. */
-  let taken = 0
-  /** Whether this page has had a stream on the subscription it holds, so that its end is news. */
-  let wasLive = false
-
-  /** Opens the stream; when it ends, opens it again, after a longer wait each time it failed in a row. */
-  const listen = async (waited: number): Promise<void> => {
+  const join = async (waited: number): Promise<void> => {
     liveTimer = undefined
-    if (closed || follows()) return
-    let next = longer(waited)
-    stream = new AbortController()
-    const stop = stream
-    const ended = () => stop.abort()
-    stopLive.signal.addEventListener('abort', ended)
+    joining = true
     try {
-      const found = await subscription(await collection())
-      if (found === undefined || closed) return
-      if (found === 'taken') {
-        taken += 1
-        if (taken > LIVE_ROOM_TRIES) return
-        // Not at the same moment as the other page again.
-        next *= 0.5 + crypto.getRandomValues(new Uint8Array(1))[0]! / 510
+      const home = await collection()
+      // A home looked up or remembered with this SDK knows both addresses; one remembered by an earlier one does not.
+      const { root, notifications } = home.root === undefined ? await client.lws.storage(client.base, client.persona) : home
+      if (closed || follows() || root === undefined || notifications === undefined) return
+      const holds = (container: string) => (!options.anywhere && container === home.container) || [...folderRows.values()].some(folder => folder.container === container)
+      listener = {
+        id,
+        kind: slashForm(binding.iri),
+        endpoint: notifications,
+        topic: home.search === undefined ? home.container : root,
+        root,
+        shares: channel !== undefined,
+        claims: event => holds(event.object) || (event.container !== undefined && holds(event.container)) || holdsResource(event.object),
+        heard,
+        passed,
+        opened: readWholeSoon,
       }
-      else if (found === 'full') {
-        next = LIVE_RETRY_MAX
-      }
-      else {
-        const opened = Date.now()
-        await client.lws.listen(found.url, heard, {
-          signal: stop.signal,
-          onOpen: () => {
-            listening = true
-            taken = 0
-            wasLive = true
-            // Nothing is sent again for the time no stream was open.
-            heardOther = true
-            readSoon()
-          },
-        })
-        // A stream that held for a while ended as streams do; one that ended at once may have been cut short.
-        if (Date.now() - opened > LIVE_RETRY_MAX) next = LIVE_RETRY
-      }
+      events.join(listener)
     }
     catch (error) {
-      if (error instanceof LwsError) {
-        // Gone, or made for another grant or app: subscribe anew.
-        if (error.status === 404 || error.status === 406) {
-          if (error.status === 404 && wasLive) pushedOut.push(Date.now())
-          wasLive = false
-          await store.delete(liveKey).catch(() => undefined)
-        }
-        else if (error.status === 429) next = Math.max(next, LIVE_RETRY_MAX / 2)
-        // The server will not take a subscription (too many, a topic it refuses, another media type): poll instead.
-        else if (error.status >= 400 && error.status < 500 && error.status !== 401 && error.status !== 408) return
-      }
+      if (closed || follows() || refuses(error)) return
+      const next = longer(waited)
+      liveTimer = setTimeout(() => void join(next), next)
     }
     finally {
-      listening = false
-      stream = undefined
-      stopLive.signal.removeEventListener('abort', ended)
+      joining = false
     }
-    if (closed || follows()) return
-    liveTimer = setTimeout(() => void listen(next), next)
+  }
+  const leave = () => {
+    if (listener !== undefined) events.leave(listener)
+    listener = undefined
   }
   const live = options.live ?? true
+  const joinSoon = () => {
+    if (listener === undefined && liveTimer === undefined && !joining) liveTimer = setTimeout(() => void join(0), 0)
+  }
   leadershipChanged = (leader) => {
     leading = leader
     if (!live || closed) return
-    if (!leader) {
-      stream?.abort()
-      return
-    }
-    if (stream === undefined && liveTimer === undefined) liveTimer = setTimeout(() => void listen(0), 0)
+    if (leader) joinSoon()
+    else leave()
   }
-  if (live) liveTimer = setTimeout(() => void listen(0), 0)
-  const streams = ownStream ? streamLock(leader => leadershipChanged(leader)) : undefined
+  if (live) joinSoon()
   const onVisible = () => {
     if (!visible()) return
     void tabOutbox?.look()
@@ -1974,6 +2703,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     await executor.waitForInit().catch(() => undefined)
     await found
     const fromDevice = await loadSnapshot(true)
+    outboxRead = true
+    await loadRefused().catch(() => undefined)
     markRowsReady()
     markFoldersReady()
     // Without a device copy there is nothing to wait for: the rows come from the server, as before.
@@ -1989,14 +2720,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (timer !== undefined) clearInterval(timer)
     if (liveTimer !== undefined) clearTimeout(liveTimer)
     if (soon !== undefined) clearTimeout(soon)
-    stopLive.abort()
+    if (later !== undefined) clearTimeout(later)
+    leave()
     if (saving !== undefined) clearTimeout(saving)
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
     if (typeof window !== 'undefined') window.removeEventListener('online', onVisible)
     channel?.close()
-    streams?.release()
     unsubscribeRows.unsubscribe()
     unsubscribeFolders.unsubscribe()
+    // Before the outbox is let go of, so before the next page reads it.
+    leaveUnwritten()
     executor.dispose()
   }
 
@@ -2004,20 +2737,22 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const disconnect = async (): Promise<void> => {
     disconnecting = true
     await found
+    await Promise.all(leaving.values())
     // Where the shape lives is remembered per persona; a disconnect forgets it with the copy.
     await home?.then(found => found.forget()).catch(() => undefined)
     // The outbox before stopping, while the executor still runs, so no pending write is sent after this.
     await executor.clearOutbox().catch(() => undefined)
     await tabOutbox?.clear().catch(() => undefined)
+    // The executor has no outbox when the sync was closed before it had one.
+    if (outboxStorage !== undefined && leaving.size > 0) await new OutboxManager(outboxStorage, collections).clear().catch(() => undefined)
     // An app that left its page first has closed this sync and its channel: the other tabs hear it over a new one then.
     if (closed && channel !== undefined) {
       sayDisconnected(id)
     }
     else channel?.postMessage(DISCONNECTED)
     close()
-    const kept = await keptSubscription()
-    if (kept) await client.lws.unsubscribe(kept.url).catch(() => undefined)
-    await Promise.all([store.delete(id), store.delete(liveKey)]).catch(() => undefined)
+    await events.forget(id)
+    await Promise.all([store.delete(id), refused.stop()]).catch(() => undefined)
     const others = await forgetOtherVersions(parts, places).catch(() => [])
     // A tab that still runs an earlier version of the app keeps its copy under that version, and hears it there.
     if (channel !== undefined) others.forEach(sayDisconnected)
@@ -2032,12 +2767,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return fresh
     },
     get live() {
-      return listening
+      return listening()
     },
     insert,
     update,
-    remove,
-    batch,
+    remove: key => remove(key),
+    batch: change => batch(change),
     addFolder(folderTitle) {
       const folder: Folder = { key: `urn:uuid:${crypto.randomUUID()}`, title: folderTitle.trim() }
       folderRows.set(folder.key, folder)
@@ -2046,40 +2781,25 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     },
     currentKey: current,
     status: key => statuses.get(current(key)) ?? 'synced',
-    conflict: key => conflicts.get(current(key)),
-    failure(key) {
-      const failure = failures.get(current(key))
-      if (failure === undefined) return undefined
-      const { attempt: _attempt, ...shown } = failure
-      return shown
+    conflict(given) {
+      const kept = conflicts.get(current(given))
+      return kept && { key: kept.key, kind: kept.kind, mine: kept.mine }
     },
-    useMine(given) {
+    failure(given) {
       const key = current(given)
-      const kept = conflicts.get(key)
-      if (kept === undefined) return
-      conflicts.delete(key)
-      if (kept.kind === 'delete') remove(key)
-      else update(key, kept.mine)
+      const failed = failures.get(key)
+      return failed && shownFailure(key, failed)
     },
-    retry(given) {
-      const key = current(given)
-      const failure = failures.get(key)
-      if (failure === undefined) return
-      failures.delete(key)
-      failure.attempt()
-    },
-    dismiss(given) {
-      const key = current(given)
-      failures.delete(key)
-      conflicts.delete(key)
-      setStatus([key], 'synced')
-    },
+    failures: () => [...failures].map(([key, failed]) => shownFailure(key, failed)),
+    useMine,
+    retry,
+    dismiss: given => cleared(current(given)),
     onStatus(listener) {
       listeners.add(listener)
       return () => listeners.delete(listener)
     },
     // The scheduler keeps the write it is sending in its pending list, so the running one is already counted (THU-845).
-    pending: () => executor.getPendingCount(),
+    pending: () => executor.getPendingCount() + ending.size,
     refresh,
     retryNow() {
       void tabOutbox?.look()
@@ -2127,39 +2847,6 @@ function withLeader(election: LeaderElection | undefined): { leaderElection?: Le
 /** The page's Web Locks, if it has them. Some environments, happy-dom among them, define `navigator.locks` as null. */
 function webLocks(): LockManager | undefined {
   return typeof navigator === 'undefined' ? undefined : (navigator as Navigator & { locks?: LockManager | null }).locks ?? undefined
-}
-
-/**
- * Takes the stream lock and keeps it until released. `changed(false)` comes at once when another sync holds it, and
- * `changed(true)` when this one does, then or once the holder lets go: so the stream is handed over when the sync or
- * tab that held it closes. Without Web Locks there is none, and the outbox's leader holds the stream, as TanStack
- * elects it.
- */
-function streamLock(changed: (leader: boolean) => void): { release: () => void } | undefined {
-  const locks = webLocks()
-  if (locks === undefined) return undefined
-  const stop = new AbortController()
-  let release: () => void = () => undefined
-  const hold = () => {
-    // A sync that closed before the lock came takes it only to let it go, or the lock would stay held for good.
-    if (stop.signal.aborted) return undefined
-    changed(true)
-    return new Promise<void>((resolve) => { release = resolve })
-  }
-  locks.request(STREAMS, { ifAvailable: true }, (lock) => {
-    if (lock !== null) return hold()
-    changed(false)
-    if (stop.signal.aborted) return undefined
-    // Waits in line for the lock; the request is withdrawn when this sync closes first.
-    locks.request(STREAMS, { signal: stop.signal }, () => hold()).catch(() => undefined)
-    return undefined
-  }).catch(() => changed(false))
-  return {
-    release: () => {
-      stop.abort()
-      release()
-    },
-  }
 }
 
 /** Elects a leading tab for this sync alone, under a lock or channel named after it. */

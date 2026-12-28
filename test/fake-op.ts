@@ -72,6 +72,10 @@ export class FakeOp {
   private families = 0
   /** Set to refuse every refresh token, or by a used one that came back. */
   revoked = false
+  /** Visit tokens traded so far (token exchange), by the storage they were asked for. */
+  readonly visits: string[] = []
+  /** Make the token exchange answer with this OAuth error. */
+  visitError: string | undefined
   /** Set to make the token endpoint unreachable, as with no network. */
   offline = false
 
@@ -141,6 +145,7 @@ export class FakeOp {
     if (url === `${BASE}/token`) {
       if (this.offline) throw new TypeError('Failed to fetch')
       const form = new URLSearchParams(body)
+      if (form.get('grant_type') === 'urn:ietf:params:oauth:grant-type:token-exchange') return this.exchanged(form)
       return form.get('grant_type') === 'refresh_token' ? this.refreshed(form) : this.token(form)
     }
     if (url === `${BASE}/revoke`) {
@@ -190,6 +195,18 @@ export class FakeOp {
       ...(this.options.details === undefined ? {} : { authorization_details: this.options.details }),
       ...this.nextRefresh(++this.families),
     })
+  }
+
+  // Token exchange (RFC 8693) for a visit token: checks only the request's form, as the fixture checks nothing real.
+  private exchanged(form: URLSearchParams): Response {
+    if (this.visitError !== undefined) return json({ error: this.visitError }, 400)
+    const valid = form.get('subject_token') === ACCESS_TOKEN
+      && form.get('subject_token_type') === 'urn:ietf:params:oauth:token-type:access_token'
+      && form.get('client_id') === (this.options.clientId ?? CLIENT_ID)
+      && (form.get('resource') ?? '') !== ''
+    if (!valid) return json({ error: 'invalid_grant' }, 400)
+    this.visits.push(form.get('resource')!)
+    return json({ access_token: `fixture-visit-${this.visits.length}-not-a-real-credential`, token_type: 'Bearer', expires_in: 300, issued_token_type: 'urn:ietf:params:oauth:token-type:access_token' })
   }
 
   /** Whether the family of a refresh token has ended, so that none of its tokens works any more. */

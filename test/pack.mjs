@@ -18,7 +18,7 @@ assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/hyp
 for (const required of ['LICENSE', 'README.md', 'CHANGELOG.md', 'SHAPE-FEATURES.md', 'package.json', 'skills/hypersona/SKILL.md', 'skills/hypersona/examples/connect.html', 'skill/SKILL.md', 'skill/examples/connect.html',
   'skills/hypersona/examples/todos.mjs', 'skills/hypersona/examples/client.json', 'skills/hypersona-shapes/SKILL.md', 'assets/connect-button.css', 'assets/connect-glyph-brand.svg',
   'assets/connect-glyph-surface.svg', 'dist/index.js', 'dist/index.d.ts', 'dist/oauth.js', 'dist/connect.js', 'dist/connect.d.ts',
-  'dist/generated/connect-assets.js', 'dist/generated/todo.js']) {
+  'dist/recurrence.js', 'dist/generated/connect-assets.js', 'dist/generated/todo.js']) {
   assert.ok(files.has(required), `the tarball lacks ${required}`)
 }
 for (const file of files) {
