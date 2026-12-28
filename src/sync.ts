@@ -1410,14 +1410,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Marks writes as failed and keeps them on the device, with what `retry` sends for them together. */
   const record = (writes: FailedWrite<T>[], redo: Redo<T>[], change?: Change, later = laterOf(change?.after ?? [])) => {
     const keys = writes.map(write => write.key)
-    refused.drop(keys.flatMap(forget))
+    const replaced = keys.flatMap(forget)
     // Two tabs that were refused the same request keep one entry, and a retry of it is again the same request.
     const id = change === undefined || change.idempotencyKey.length > LONGEST_KEY ? crypto.randomUUID() : change.idempotencyKey
     keys.forEach(key => ending.delete(key))
     const kept: Kept<T> = { id, failures: writes, redo, ...(later.length === 0 ? {} : { later }), addresses: [...addressesOf(keys), ...addressesIn(mutationsOf(change?.after))],
       ...(change === undefined ? {} : { change: change.id }), ...etagsOf(redo) }
     writes.forEach(failure => failures.set(failure.key, { failure, kept }))
-    refused.put(kept)
+    refused.put(kept, replaced)
     setStatus(keys, 'failed')
   }
 
@@ -1449,12 +1449,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   }
 
   const recordConflict = (key: string, kind: KeptConflict<T>['kind'], mine: Record<string, unknown>) => {
-    refused.drop(forget(key))
+    const replaced = forget(key)
     const now = stored.get(key)
     const about: About<T> = now === undefined ? {} : { etag: now.etag, ...(kind === 'delete' ? {} : { wanted: wantedOf(now, mine) }) }
     const kept: Kept<T> = { id: crypto.randomUUID(), failures: [], redo: [], conflict: { key, kind, mine: toPatch(mine), ...about }, addresses: addressesOf([key]) }
     conflicts.set(key, { key, kind, mine: mine as KeptConflict<T>['mine'], about, at: [kept.id, key] })
-    refused.put(kept)
+    refused.put(kept, replaced)
     setStatus([key], 'conflict')
   }
 
