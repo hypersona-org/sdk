@@ -222,6 +222,7 @@ for (const persona of session.personas()) {
 - Say which persona an item is in, and put a new one in the persona on screen or one the person chose. Never write the same item to all of them.
 - A sync on each persona keeps its own copy on the device. Changes made elsewhere arrive at once in one persona at a time, because a page holds one event stream. The syncs of the others check every `refreshEvery` (30 seconds by default) and with `refresh()`.
 - The person may keep it at one, so the app has to work with a single entry. `connection()` is the first entry, and `disconnect()` signs out of all of them.
+- The list is of this device, not of one account. Someone else who signs in on the page adds their persona to it, next to the ones that were there. On a shared device call `disconnect()` before another person connects.
 
 `examples/connect.html`, next to this file, is a complete page: https://developer.hypersona.org/skill/examples/connect.html, or `node_modules/@hypersona-org/sdk/skills/hypersona/examples/connect.html` once the SDK is installed. `examples/client.json` beside it (https://developer.hypersona.org/skill/examples/client.json) is a client metadata document.
 

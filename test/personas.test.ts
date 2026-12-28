@@ -157,6 +157,19 @@ describe('an app in several personas (fake OP)', () => {
     expect(exchanges(op)).toHaveLength(0)
   })
 
+  it('adds a persona of someone else who signs in on the approval page, until the app signs out', async () => {
+    const { op, session } = setup([PERSONAL])
+    const app = session()
+    await connect(op, app)
+    const { op: theirs } = setup([WORK], { subject: `${BASE}/cid/o/someone-else` })
+    const later = session({ fetch: theirs.fetch })
+    await connect(theirs, later, { persona: 'ask' })
+    expect(names(later)).toEqual(['Personal', 'Work'])
+    later.disconnect()
+    expect(names(later)).toEqual([])
+    expect(names(app)).toEqual([])
+  })
+
   it('asks once for several personas when it also asks to work while the person is away', async () => {
     const { op, session } = setup([PERSONAL, WORK])
     await connect(op, session({ whileAway: true }))
