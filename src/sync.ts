@@ -243,13 +243,16 @@ export interface Synced<T> {
    * device, so they are here again after a reload: a refused insert is in no row, and this is where an app finds it.
    */
   failures(): FailedWrite<T>[]
-  /** Writes this device's values of a kept conflict after all, once no other change of the row waits to be sent. */
+  /**
+   * Writes this device's values of a kept conflict after all, once the rows are read and no other change of the row waits
+   * to be sent. For a change of a row that was deleted elsewhere since, `failure(key)` says so then.
+   */
   useMine(key: string): void
   /**
    * Sends a failed write again, and after it the writes of its `batch` that were not sent. One of those that changes or
    * removes a row that has changed since is left out, so that the newer change is not lost. A new change to the row in
-   * place of a retry drops those writes, as `dismiss` does. Does nothing when there is
-   * nothing to send, as for a row that was deleted elsewhere.
+   * place of a retry drops those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does
+   * nothing when there is nothing to send, as for a row that was deleted elsewhere.
    */
   retry(key: string): void
   /** Forgets a failed write or a kept conflict. */
@@ -1272,6 +1275,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // A copy taken over while it ran may include writes this read came too early for.
     theirs = included
     fresh = true
+    if (again.size > 0) queueMicrotask(retryAgain)
     saveSoon()
   }
 
@@ -1649,6 +1653,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Whether the refused change of an earlier page is still on the screen: made again now, it would change nothing (THU-1339). */
   const isLeaving = ({ change }: Kept<T>): boolean => change !== undefined && others.has(`tx:${change}`)
 
+  /** Whether a row that is not on the screen may still be on the server, or was read and is about to show. */
+  const isUnread = (key: string) => !rows.has(key) && (!fresh || stored.has(key))
+
+  /** Does this for a row once every row is read: until then a row that is missing was not deleted elsewhere (THU-1345). */
+  const onceRead = (given: string, what: () => void) => {
+    again.set(given, what)
+    if (fresh) askAgain()
+    else if (reading === undefined) void refresh().catch(() => undefined)
+  }
+
   const retry = (given: string) => {
     const kept = failures.get(current(given))?.kept
     if (kept === undefined) return
@@ -1665,6 +1679,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (isLeaving(kept) || keys.some(isTaken) || redo.some(isBeingSent) || isRestBusy(kept)) {
       again.set(given, () => retry(given))
       askAgain()
+      return
+    }
+    if ([...redo, ...later.map(one => one.redo)].some(one => (one.type === 'update' || one.type === 'delete') && isUnread(current(one.key)))) {
+      onceRead(given, () => retry(given))
       return
     }
     const left = redo.filter(one => !isDone(one))
@@ -2504,8 +2522,22 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const shown = rows.get(key)?.data as Record<string, unknown> | undefined
     const held = stored.get(key)
     const isRemoved = kind === 'delete' && shown === undefined
+    const answerAgain = () => {
+      // Not a later question, which the person has not seen. The same one can be noted anew: a batch is sent again.
+      const now = conflicts.get(current(given))
+      if (now?.kind === kind && same(now.mine, mine)) useMine(given)
+    }
+    if (held === undefined && isUnread(key)) {
+      onceRead(given, answerAgain)
+      return
+    }
     if (isRemoved && held === undefined) {
       cleared(key)
+      return
+    }
+    // Nothing is left to write it to. The app shows that, as for a refused change of such a row.
+    if (held === undefined && shown === undefined) {
+      record([{ key, kind, status: 404, detail: DELETED_ELSEWHERE }], [])
       return
     }
     // The value still shows for a moment after its change ended: made again then, it would change nothing, and be lost.
@@ -2513,11 +2545,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const isShown = isRemoved || (shown !== undefined && Object.entries(mine).some(([name, value]) => same(shown[name], value) && !same(theirs[name], value)))
     // An answer sent behind a waiting change of the row would lose to it, and be asked again without end (THU-1339).
     if (queued.has(key) || isTaken(key) || isShown) {
-      again.set(given, () => {
-        // Not a later question, which the person has not seen. The same one can be noted anew: a batch is sent again.
-        const now = conflicts.get(current(given))
-        if (now?.kind === kind && same(now.mine, mine)) useMine(given)
-      })
+      again.set(given, answerAgain)
       if (!queued.has(key)) askAgain()
       return
     }
