@@ -2,6 +2,33 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.18.0](https://github.com/hypersona-org/sdk/compare/v0.17.1...v0.18.0) (2026-12-28)
+
+
+### Features
+
+* let an app work in several personas at once (THU-1259) ([#107](https://github.com/hypersona-org/sdk/issues/107)) ([1d13396](https://github.com/hypersona-org/sdk/commit/1d13396ce8995c16d3d0b5fd5f66677fe461064e))
+
+
+### Bug Fixes
+
+* ask the server to take the shape a save names ([#111](https://github.com/hypersona-org/sdk/issues/111)) ([d6953b7](https://github.com/hypersona-org/sdk/commit/d6953b7b2e1ebf412dba810242c5610e6e9b32e3))
+* **client:** leave a document out of list() when it is deleted while it reads ([#112](https://github.com/hypersona-org/sdk/issues/112)) ([a3a1980](https://github.com/hypersona-org/sdk/commit/a3a1980cf06cd10221e82797b47d7070f04316ab))
+* **cli:** start a new package at 1.0.0 ([#106](https://github.com/hypersona-org/sdk/issues/106)) ([c7eebd6](https://github.com/hypersona-org/sdk/commit/c7eebd6a308e573d10a082938970333282365c82))
+* **sync:** answer flush() offline when several changes wait ([#113](https://github.com/hypersona-org/sdk/issues/113)) ([b9067dc](https://github.com/hypersona-org/sdk/commit/b9067dc07492b08210724eabcaf8e7a412ac153c))
+* **sync:** keep the newer of two refused changes, and a question when a later change is refused (THU-1348) ([#109](https://github.com/hypersona-org/sdk/issues/109)) ([0c6dfec](https://github.com/hypersona-org/sdk/commit/0c6dfec1d93694bb7f33259ef096df039744596d))
+* **sync:** keep what the person decides on when the page closes at the wrong moment (THU-1348) ([#108](https://github.com/hypersona-org/sdk/issues/108)) ([46f976e](https://github.com/hypersona-org/sdk/commit/46f976eb0c112e17660f90d34347f0856c3b262b))
+* **sync:** leave what someone else changed when a change before was refused ([#103](https://github.com/hypersona-org/sdk/issues/103)) ([021f7d9](https://github.com/hypersona-org/sdk/commit/021f7d95b75dad947cf346cb2d18c3a021caea74))
+* **sync:** say waiting for every change that waits after a reload ([#114](https://github.com/hypersona-org/sdk/issues/114)) ([6e86eb1](https://github.com/hypersona-org/sdk/commit/6e86eb127090292e51c60aa777ec75b34656b5e5))
+* **sync:** show the last of two edits of one millisecond after a reload ([#115](https://github.com/hypersona-org/sdk/issues/115)) ([b0eeb4a](https://github.com/hypersona-org/sdk/commit/b0eeb4ab7415f0d94d9d48829f1f82ca8052f01f))
+* **sync:** wait for the rows when a refused change or a question is answered before they are read (THU-1345) ([#105](https://github.com/hypersona-org/sdk/issues/105)) ([37ae0e2](https://github.com/hypersona-org/sdk/commit/37ae0e2f2fddf21e00e6f25610bc8debc5719176))
+
+
+### Documentation
+
+* **oauth:** say that people share with the person, not with one persona (THU-1259) ([#110](https://github.com/hypersona-org/sdk/issues/110)) ([330258b](https://github.com/hypersona-org/sdk/commit/330258b8d8bbede766813584277b241f45273a19))
+* **skills:** say which field changes need a new major version (THU-781) ([#71](https://github.com/hypersona-org/sdk/issues/71)) ([4e3259b](https://github.com/hypersona-org/sdk/commit/4e3259b5509fd5fb42afb8527203b2f86600bdc3))
+
 ## [0.17.1](https://github.com/hypersona-org/sdk/compare/v0.17.0...v0.17.1) (2026-12-28)
 
 
