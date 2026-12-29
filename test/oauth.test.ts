@@ -889,7 +889,7 @@ describe('a session that is ended while a new connection starts (fake OP)', () =
       if (again && init?.method !== 'POST') void end()
       return answer
     }
-    const open = () => new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: doFetch, store, access: [{ shape: `${BASE}/shapes/todo/1.4.0#Todo`, actions: ['read'] }] })
+    const open = () => new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: doFetch, store, access: { datatypes: [`${BASE}/shapes/todo/1.4.0#Todo`], actions: ['read'] } })
     const s = open()
     await s.complete(op.authorize((await s.start()).href))
     s.disconnect({ keepPersona: true })
