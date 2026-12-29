@@ -72,8 +72,8 @@ Propose a new package only when no listed shape describes the thing at all, not 
 
 **Worked example.** The person asks: "Build me a to-do app that keeps my to-dos in Hypersona."
 
-- After `npm install @hypersona-org/sdk`, `npx hypersona search todo` (or `GET {base}/shapes`) lists package `todo` in versions 1.0.0 to 1.5.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do. 1.2.0 adds the optional `due`, `starred`, `description` and `stepOf`; 1.3.0 a `Status` shape for lists with statuses of their own, which a plain to-do app does not need; 1.4.0 optional `tags`; 1.5.0 only names the kind "To-do" on screens.
-- The pick is the newest, `todo` 1.5.0, shape IRI `https://shapehub.org/hypersona/todo@1.5.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional fields a to-do list shows. A grant covers every 1.x version, so to-dos other apps saved under 1.2.0 or 1.4.0 are found too.
+- After `npm install @hypersona-org/sdk`, `npx hypersona search todo` (or `GET {base}/shapes`) lists package `todo` in versions 1.0.0 to 1.6.0, each with shape `Todo` (target class `https://schema.org/Action`). Nothing else describes a to-do. 1.2.0 adds the optional `due`, `starred`, `description` and `stepOf`; 1.3.0 a `Status` shape for lists with statuses of their own, which a plain to-do app does not need; 1.4.0 optional `tags`; 1.5.0 only names the kind "To-do" on screens; 1.6.0 publishes the four statuses every list starts with as a `StartingStatus` shape, which a plain to-do app does not need either, and leaves `Todo` itself as it was.
+- The pick is the newest, `todo` 1.6.0, shape IRI `https://shapehub.org/hypersona/todo@1.6.0#Todo`: it has `name`, `actionStatus` and `dateCreated`, plus the optional fields a to-do list shows. A grant covers every 1.x version, so to-dos other apps saved under 1.2.0 or 1.4.0 are found too.
 - Add it to `hypersona.json`, which pins the version in `hypersona.lock.json` and pulls the binding:
 
   ```shell
@@ -86,12 +86,12 @@ Propose a new package only when no listed shape describes the thing at all, not 
   {
     "$schema": "https://hypersona.org/schemas/hypersona.json/v1.json",
     "manifestVersion": 1,
-    "dependencies": { "todo": { "package": "https://shapehub.org/hypersona/todo", "version": "^1.5.0" } },
+    "dependencies": { "todo": { "package": "https://shapehub.org/hypersona/todo", "version": "^1.6.0" } },
     "generate": { "kinds": { "Todo": "todo/Todo" } }
   }
   ```
 
-- `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://shapehub.org/hypersona/todo@1.5.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
+- `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://shapehub.org/hypersona/todo@1.6.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
 - Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona-org/sdk/todo` is a ready binding for `todo` 1.0.0, which is the same kind; use it when the app needs none of the later fields.
 
 ## 2. Install
@@ -166,7 +166,7 @@ const session = new OAuthSession({
   redirectUri: ROOT.href,
   store: localStorage,                           // the person comes back to a new page; stays connected after a restart
   access: {
-    datatypes: ['https://shapehub.org/hypersona/todo@1.5.0#Todo'],   // the shape you picked in step 1
+    datatypes: ['https://shapehub.org/hypersona/todo@1.6.0#Todo'],   // the shape you picked in step 1
     actions: ['read', 'create', 'modify', 'delete'],
     purpose: 'Keep your to-dos in your persona',
   },
