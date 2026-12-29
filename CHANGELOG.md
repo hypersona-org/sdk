@@ -2,6 +2,13 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.18.1](https://github.com/hypersona-org/sdk/compare/v0.18.0...v0.18.1) (2026-12-29)
+
+
+### Documentation
+
+* **skills:** name to-do 1.6.0 in the worked example ([#116](https://github.com/hypersona-org/sdk/issues/116)) ([59eefa3](https://github.com/hypersona-org/sdk/commit/59eefa3f11d3638d6034bf507d4f6450976145f5))
+
 ## [0.18.0](https://github.com/hypersona-org/sdk/compare/v0.17.1...v0.18.0) (2026-12-28)
 
 
