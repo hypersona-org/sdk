@@ -2144,8 +2144,8 @@ describe('an answer given before the page has read its rows (THU-1345)', () => {
 
 describe('several refused changes that share a row (THU-1348)', () => {
   /** Three rows, and two batches made offline that both change the third. The first change of each is refused. */
-  async function twoRefusedBatches(last: 'update' | 'remove' = 'update') {
-    const { synced, key: milkKey } = await withRow()
+  async function twoRefusedBatches(last: 'update' | 'remove' = 'update', options: SyncOptions<Todo> = {}) {
+    const { synced, key: milkKey } = await withRow(options)
     const added = ['Eggs', 'Tea'].map(name => synced.insert({ ...milk, name }).key)
     await until(() => added.every(key => synced.currentKey(key) !== key), 'the other rows')
     await pause(250)
@@ -2203,6 +2203,83 @@ describe('several refused changes that share a row (THU-1348)', () => {
     synced.retry(eggsKey)
     await settled(synced)
     expect(saved()).toEqual(['Buy milk', 'Mint tea', 'Six eggs'])
+  })
+
+  // THU-1361
+  it.each([['update', false, 'Black tea'], ['update', true, 'Black tea'], ['remove', false, undefined], ['remove', true, undefined]] as const)('sends the newer change of the shared row after a second refusal: %s, after a reload: %s', async (last, reloads, expected) => {
+    const { synced, milkKey, eggsKey } = await twoRefusedBatches(last)
+    let tries = 0
+    connection = body => body.includes('Six eggs') && ++tries > 0 ? 'refuse' : undefined
+    synced.retry(eggsKey)
+    await until(() => tries > 0, 'the second try')
+    await settled(synced)
+    expect(synced.failure(eggsKey)).toBeDefined()
+    connection = undefined
+    synced.retry(milkKey)
+    await settled(synced)
+    const page = reloads ? await reload(synced) : synced
+    await until(() => page.failure(eggsKey) !== undefined, 'the second batch')
+    page.retry(eggsKey)
+    await settled(page)
+    expect(saved()).toEqual([...expected === undefined ? [] : [expected], 'Buy oat milk', 'Six eggs'])
+    expect(page.failures()).toEqual([])
+  })
+
+  it.each([['dismiss', true, ['Buy oat milk', 'Eggs', 'Green tea']], ['dismiss', false, ['Buy oat milk', 'Eggs', 'Green tea']], ['retry', true, ['Buy oat milk', 'Six eggs']], ['retry', false, ['Buy oat milk', 'Six eggs']]] as const)('does not bring back a batch that another tab decided on: %s, with a channel: %s', async (decision, broadcast, expected) => {
+    const { synced, milkKey, eggsKey } = await twoRefusedBatches('remove', { broadcast })
+    const other = tab({ broadcast })
+    await other.ready
+    await until(() => other.failures().length === 2, 'both in the other tab')
+    // The answer to the first batch's change of the shared row comes just after the other tab decided on the second.
+    let answer = () => undefined as void
+    const held = new Promise<void>((resolve) => {
+      answer = resolve
+    })
+    let waits = false
+    const send = fake.fetch
+    const fetchHeld: typeof fetch = async (input, init) => {
+      const response = await send(input, init)
+      if (!waits && String(init?.body ?? '').includes('Green tea')) {
+        waits = true
+        await held
+      }
+      return response
+    }
+    Object.assign(fake, { fetch: fetchHeld })
+    synced.retry(milkKey)
+    await until(() => waits, 'the write of the shared row')
+    if (decision === 'retry') await other.refresh()
+    other[decision](eggsKey)
+    if (decision === 'retry') await settled(other)
+    else if (!broadcast) await pause(200)
+    answer()
+    await settled(synced)
+    other.close()
+    const page = await reload(synced)
+    await pause(200)
+    expect(page.failures()).toEqual([])
+    expect(saved()).toEqual(expected)
+  })
+
+  it('stores a change back to what an older device copy has', async () => {
+    const { synced, key } = await withRow()
+    const older = new Map(device.values)
+    synced.update(key, { name: 'Buy oat milk' })
+    await isSynced(synced, key)
+    fake.offline = true
+    synced.update(key, { name: 'Buy milk' })
+    await pause(60)
+    synced.close()
+    await pause(30)
+    // The page was gone before the device copy had the first change.
+    device.values.clear()
+    older.forEach((value, name) => device.values.set(name, value))
+    fake.offline = false
+    const page = tab()
+    await page.ready
+    await isSynced(page, key)
+    expect(saved()).toEqual(['Buy milk'])
+    expect(page.rows.get(key)?.data.name).toBe('Buy milk')
   })
 
   /** A change that lost to someone else's, and a later one that waited already: this page sends it after it, or the next one does. */
