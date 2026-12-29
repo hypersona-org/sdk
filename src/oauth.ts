@@ -939,15 +939,16 @@ export class OAuthSession extends EventTarget implements TokenSource {
     const timeoutMs = options.timeoutMs ?? DEFAULT_TIMEOUT_MS
     const doFetch = options.fetch ?? ((...args: Parameters<typeof fetch>) => fetch(...args))
     requireUrl(options.issuer, 'issuer')
-    this.issuer = options.resource === undefined
+    const issuer = options.resource === undefined
       ? await issuerMetadata(doFetch, options.issuer, timeoutMs)
       : (await discover({ resource: options.resource, resourceMetadata, issuer: options.issuer, fetch: options.fetch, timeoutMs: options.timeoutMs })).issuer
+    this.issuer = issuer
     const material = await createAuthorizationMaterial()
     const nonce = options.resource === undefined ? base64Url(randomBytes(16)) : undefined
     const request = buildAuthorizationRequest(
       {
-        authorizationEndpoint: this.issuer.authorizationEndpoint,
-        issuer: this.issuer.issuer,
+        authorizationEndpoint: issuer.authorizationEndpoint,
+        issuer: issuer.issuer,
         clientId: options.clientId,
         redirectUri: options.redirectUri,
         resource: options.resource,
@@ -962,10 +963,12 @@ export class OAuthSession extends EventTarget implements TokenSource {
     }
     const href = options.access === undefined
       ? request.href
-      : await pushRequest(doFetch, this.issuer, request, options.access, timeoutMs, {
+      : await pushRequest(doFetch, issuer, request, options.access, timeoutMs, {
           assignee: options.whileAway === true ? options.clientId : undefined,
-          multiplePersonas: options.multiplePersonas === true && this.issuer.multiplePersonasSupported === true,
+          multiplePersonas: options.multiplePersonas === true && issuer.multiplePersonasSupported === true,
         })
+    // `disconnect()` may have run meanwhile, and read back the details as an earlier connection kept them.
+    this.issuer = issuer
     this.pending = { material, nonce }
     this.keepRequest()
     return { ...request, href }
