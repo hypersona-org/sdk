@@ -25,6 +25,14 @@ export interface Removal {
   before?: Patch[]
 }
 
+/** When the person made a change. An entry of an earlier SDK does not tell. */
+export interface Times {
+  /** For two changes of a row that were put together: when the newest of them was made. */
+  made?: number
+  /** The time of each property that is from another change than that one. */
+  each?: Record<string, number>
+}
+
 /** One change to make again. */
 export type Redo<T> =
   | { type: 'insert', row: Row<T> }
@@ -34,12 +42,10 @@ export type Redo<T> =
   | { type: 'delete', key: string }
 
 /** A change of the same batch that was not sent, because one before it was refused. */
-export interface Later<T> {
+export interface Later<T> extends Times {
   redo: Redo<T>
   /** The idempotency key it had: it was not refused, and an earlier try or another tab may have stored it with this one. */
   id: string
-  /** When the person made it. An entry of an earlier SDK does not tell. */
-  made?: number
   /** The new row as it was sent with that key, when it was changed since: the server takes a key for one request only. */
   first?: Row<T>
   /**
@@ -57,8 +63,11 @@ export interface About<T> {
   wanted?: Row<T>
 }
 
-/** A refused write, or a conflict that kept the stored value. */
-export interface Kept<T> {
+/**
+ * A refused write, or a conflict that kept the stored value. Its times tell a later change of the row from an earlier one,
+ * and sending it again leaves them as they are.
+ */
+export interface Kept<T> extends Times {
   id: string
   failures: FailedWrite<T>[]
   /** What `retry` does. Empty when there is nothing to send again. */
@@ -66,11 +75,6 @@ export interface Kept<T> {
   /** What `retry` does after that. */
   later?: Later<T>[]
   conflict?: { key: string, kind: KeptConflict<T>['kind'], mine: Patch } & About<T>
-  /**
-   * When the person made the change that was refused or is asked about, to tell a later change of the row from an earlier
-   * one. Sending it again leaves that as it is. An entry of an earlier SDK does not tell.
-   */
-  made?: number
   /** The versions of the rows that `redo` removes, by key. An entry of an earlier SDK has none. */
   etags?: Record<string, string>
   /** The refused change, by its id in the outbox. */
@@ -91,6 +95,30 @@ export function toPatch(values: Record<string, unknown>): Patch {
 
 export function fromPatch(patch: Patch): Record<string, unknown> {
   return { ...patch.set, ...Object.fromEntries(patch.unset.map(name => [name, undefined])) }
+}
+
+/** When a property of a change was made. */
+export function timeOf({ made, each }: Times, name: string): number | undefined {
+  return each?.[name] ?? made
+}
+
+/** Only the times of something that has more. */
+export function timesOf({ made, each }: Times): Times {
+  return { ...(made === undefined ? {} : { made }), ...(each === undefined ? {} : { each }) }
+}
+
+/** The times of a change that is put together from the properties of others. */
+export function joinedTimes(parts: [names: string[], times: Times][]): Times {
+  const all = parts.flatMap(([names, times]) => names.map(name => timeOf(times, name))).filter(time => time !== undefined)
+  if (all.length === 0) return {}
+  const made = Math.max(...all)
+  const each = new Map<string, number>()
+  parts.forEach(([names, times]) => names.forEach((name) => {
+    const time = timeOf(times, name)
+    if (time !== undefined) each.set(name, Math.max(time, each.get(name) ?? time))
+  }))
+  const other = [...each].filter(([, time]) => time !== made)
+  return { made, ...(other.length === 0 ? {} : { each: Object.fromEntries(other) }) }
 }
 
 /** A patch without these properties. */

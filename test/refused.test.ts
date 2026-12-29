@@ -2553,6 +2553,75 @@ describe('several refused changes that share a row (THU-1348)', () => {
       expect(synced.status(teaKey)).toBe('synced')
     })
 
+    describe('a change made between the two that wait together', () => {
+      const later = '2032-01-01T08:00:00.000Z'
+      /**
+       * Three changes of the tea: its name after a refused change of the milk, `between` after one of the eggs, and its
+       * date alone. When the milk is tried again, the first name joins the date that waits, or a question about it.
+       */
+      async function joined(between: Partial<Todo>, theirs?: string) {
+        const { synced, key: milkKey } = await withRow()
+        const added = ['Eggs', 'Tea'].map(name => synced.insert({ ...milk, name }).key)
+        await until(() => added.every(key => synced.currentKey(key) !== key), 'the rows')
+        const [eggsKey, teaKey] = added.map(key => synced.currentKey(key)) as [string, string]
+        await settled(synced)
+        connection = body => /"(?:Buy oat milk|Six eggs)"|2032/u.test(body) ? 'refuse' : undefined
+        synced.batch(() => {
+          synced.update(milkKey, { name: 'Buy oat milk' })
+          synced.update(teaKey, { name: 'Green tea' })
+        })
+        await settled(synced)
+        synced.batch(() => {
+          synced.update(eggsKey, { name: 'Six eggs' })
+          synced.update(teaKey, between)
+        })
+        await settled(synced)
+        synced.update(teaKey, { endTime: later })
+        await settled(synced)
+        expect(synced.failures()).toHaveLength(3)
+        connection = body => /"Green tea"|2032/u.test(body) ? 'refuse' : undefined
+        if (theirs !== undefined) {
+          changedElsewhere(synced.rows.get(teaKey)!.resource!, { name: theirs })
+          await synced.refresh()
+        }
+        synced.retry(milkKey)
+        await settled(synced)
+        connection = undefined
+        return { synced, eggsKey, teaKey }
+      }
+      const teaNow = () => documents().map(([, one]) => JSON.parse(one.body) as Todo).filter(({ name }) => / tea$/u.test(name))
+        .map(({ name, endTime }) => ({ name, endTime }))
+
+      it.each([
+        ['the tea first', false, { name: 'Black tea' }], ['the eggs first', false, { name: 'Black tea' }], ['the tea first', true, { name: 'Black tea' }],
+        // The date that waits is newer than this one, the name is not.
+        ['the tea first', false, { name: 'Black tea', endTime: '2031-01-01T08:00:00.000Z' }],
+        ['the eggs first', true, { name: 'Black tea', endTime: '2031-01-01T08:00:00.000Z' }],
+      ])('stores each property as last set, %s, after a reload %s: %o', async (order, reloads, between) => {
+        const { synced, eggsKey, teaKey } = await joined(between)
+        const page = reloads ? await reload(synced) : synced
+        await until(() => page.failures().length === 2, 'both on the page')
+        await pause(100)
+        for (const key of order === 'the tea first' ? [teaKey, eggsKey] : [eggsKey, teaKey]) {
+          page.retry(key)
+          await settled(page)
+        }
+        expect(teaNow()).toEqual([{ name: 'Black tea', endTime: later }])
+        expect(page.failures()).toEqual([])
+        expect(page.conflict(teaKey)).toBeUndefined()
+      })
+
+      it('asks with each property as last set', async () => {
+        const { synced, eggsKey, teaKey } = await joined({ name: 'Black tea' }, 'Mint tea')
+        synced.retry(eggsKey)
+        await settled(synced)
+        expect(synced.conflict(teaKey)?.mine).toEqual({ name: 'Black tea', endTime: later })
+        synced.useMine(teaKey)
+        await settled(synced)
+        expect(teaNow()).toEqual([{ name: 'Black tea', endTime: later }])
+      })
+    })
+
     it('stores the older one next to a question about the newer one', async () => {
       const { synced, milkKey, teaKey } = await olderNotSent(done, 'Mint tea')
       synced.retry(milkKey)
