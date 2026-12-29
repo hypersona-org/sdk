@@ -2144,8 +2144,8 @@ describe('an answer given before the page has read its rows (THU-1345)', () => {
 
 describe('several refused changes that share a row (THU-1348)', () => {
   /** Three rows, and two batches made offline that both change the third. The first change of each is refused. */
-  async function twoRefusedBatches(last: 'update' | 'remove' = 'update') {
-    const { synced, key: milkKey } = await withRow()
+  async function twoRefusedBatches(last: 'update' | 'remove' = 'update', options: SyncOptions<Todo> = {}) {
+    const { synced, key: milkKey } = await withRow(options)
     const added = ['Eggs', 'Tea'].map(name => synced.insert({ ...milk, name }).key)
     await until(() => added.every(key => synced.currentKey(key) !== key), 'the other rows')
     await pause(250)
@@ -2223,6 +2223,42 @@ describe('several refused changes that share a row (THU-1348)', () => {
     await settled(page)
     expect(saved()).toEqual([...expected === undefined ? [] : [expected], 'Buy oat milk', 'Six eggs'])
     expect(page.failures()).toEqual([])
+  })
+
+  it.each([['dismiss', true, ['Buy oat milk', 'Eggs', 'Green tea']], ['dismiss', false, ['Buy oat milk', 'Eggs', 'Green tea']], ['retry', true, ['Buy oat milk', 'Six eggs']], ['retry', false, ['Buy oat milk', 'Six eggs']]] as const)('does not bring back a batch that another tab decided on: %s, with a channel: %s', async (decision, broadcast, expected) => {
+    const { synced, milkKey, eggsKey } = await twoRefusedBatches('remove', { broadcast })
+    const other = tab({ broadcast })
+    await other.ready
+    await until(() => other.failures().length === 2, 'both in the other tab')
+    // The answer to the first batch's change of the shared row comes just after the other tab decided on the second.
+    let answer = () => undefined as void
+    const held = new Promise<void>((resolve) => {
+      answer = resolve
+    })
+    let waits = false
+    const send = fake.fetch
+    const fetchHeld: typeof fetch = async (input, init) => {
+      const response = await send(input, init)
+      if (!waits && String(init?.body ?? '').includes('Green tea')) {
+        waits = true
+        await held
+      }
+      return response
+    }
+    Object.assign(fake, { fetch: fetchHeld })
+    synced.retry(milkKey)
+    await until(() => waits, 'the write of the shared row')
+    if (decision === 'retry') await other.refresh()
+    other[decision](eggsKey)
+    if (decision === 'retry') await settled(other)
+    else if (!broadcast) await pause(200)
+    answer()
+    await settled(synced)
+    other.close()
+    const page = await reload(synced)
+    await pause(200)
+    expect(page.failures()).toEqual([])
+    expect(saved()).toEqual(expected)
   })
 
   it('stores a change back to what an older device copy has', async () => {

@@ -147,6 +147,14 @@ export class RefusedChanges<T> {
     this.edit(list => [...without(list.filter(one => one.id !== entry.id), key => rows.has(key[1]) || out.has(JSON.stringify(key))), entry], () => this.known.add(entry.id))
   }
 
+  /**
+   * Changes what an entry keeps of the changes that were not sent, while the device has the entry: one that another tab
+   * dropped or sent in the meantime stays gone.
+   */
+  changeLater(id: string, change: (later: Later<T>[]) => Later<T>[]): void {
+    this.edit(list => list.map(entry => entry.id === id && entry.later !== undefined ? { ...entry, later: change(entry.later) } : entry))
+  }
+
   /** Takes keys out of their entries, and an entry with none left out of the list. */
   drop(keys: KeptKey[]): void {
     if (keys.length === 0) return

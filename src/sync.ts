@@ -2473,11 +2473,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const stores = toPatch(toAddresses(Object.fromEntries(Object.entries(mine).filter(([name]) => !(name in kept)))))
     const isLater = ({ redo, made: when, seen }: Later<T>) =>
       (redo.type === 'update' || redo.type === 'delete') && current(redo.key) === key && seen !== undefined && when !== undefined && when > at
+    const withSeen = (later: Later<T>[]) => later.map(one => isLater(one) ? { ...one, seen: { ...one.seen!, before: [...one.seen!.before ?? [], stores] } } : one)
     const entries = [...failures.values(), ...[...hidden.values()].flat().flatMap(({ failed }) => failed ?? [])].map(({ kept: entry }) => entry)
     for (const entry of new Set(entries)) {
       if (!entry.later?.some(isLater)) continue
-      entry.later = entry.later.map(one => isLater(one) ? { ...one, seen: { ...one.seen!, before: [...one.seen!.before ?? [], stores] } } : one)
-      refused.put(entry)
+      entry.later = withSeen(entry.later)
+      refused.changeLater(entry.id, withSeen)
     }
   }
 
