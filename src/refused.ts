@@ -93,6 +93,14 @@ export function fromPatch(patch: Patch): Record<string, unknown> {
   return { ...patch.set, ...Object.fromEntries(patch.unset.map(name => [name, undefined])) }
 }
 
+/** A patch without these properties. */
+export function lessOf(patch: Patch, names: string[]): Patch {
+  return {
+    set: Object.fromEntries(Object.entries(patch.set).filter(([name]) => !names.includes(name))),
+    unset: patch.unset.filter(name => !names.includes(name)),
+  }
+}
+
 /** The name the sync `name` keeps its refused changes under. */
 export function refusedName(name: string): string {
   return `${name} refused`
@@ -148,11 +156,11 @@ export class RefusedChanges<T> {
   }
 
   /**
-   * Changes what an entry keeps of the changes that were not sent, while the device has the entry: one that another tab
-   * dropped or sent in the meantime stays gone.
+   * Changes what an entry keeps, while the device has the entry: one that another tab dropped or sent in the meantime
+   * stays gone.
    */
-  changeLater(id: string, change: (later: Later<T>[]) => Later<T>[]): void {
-    this.edit(list => list.map(entry => entry.id === id && entry.later !== undefined ? { ...entry, later: change(entry.later) } : entry))
+  change(id: string, change: (entry: Kept<T>) => Kept<T>): void {
+    this.edit(list => list.map(entry => entry.id === id ? change(entry) : entry))
   }
 
   /** Takes keys out of their entries, and an entry with none left out of the list. */

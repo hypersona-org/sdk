@@ -2144,7 +2144,7 @@ describe('an answer given before the page has read its rows (THU-1345)', () => {
 
 describe('several refused changes that share a row (THU-1348)', () => {
   /** Three rows, and two batches made offline that both change the third. The first change of each is refused. */
-  async function twoRefusedBatches(last: 'update' | 'remove' = 'update', options: SyncOptions<Todo> = {}) {
+  async function twoRefusedBatches(last: 'update' | 'remove' = 'update', options: SyncOptions<Todo> = {}, first: Partial<Todo> = { name: 'Green tea' }, second: Partial<Todo> = { name: 'Black tea' }) {
     const { synced, key: milkKey } = await withRow(options)
     const added = ['Eggs', 'Tea'].map(name => synced.insert({ ...milk, name }).key)
     await until(() => added.every(key => synced.currentKey(key) !== key), 'the other rows')
@@ -2153,11 +2153,11 @@ describe('several refused changes that share a row (THU-1348)', () => {
     fake.offline = true
     synced.batch(() => {
       synced.update(milkKey, { name: 'Buy oat milk' })
-      synced.update(teaKey, { name: 'Green tea' })
+      synced.update(teaKey, first)
     })
     synced.batch(() => {
       synced.update(eggsKey, { name: 'Six eggs' })
-      if (last === 'update') synced.update(teaKey, { name: 'Black tea' })
+      if (last === 'update') synced.update(teaKey, second)
       else synced.remove(teaKey)
     })
     await pause(100)
@@ -2343,7 +2343,7 @@ describe('several refused changes that share a row (THU-1348)', () => {
   }
 
   /** A change of the tea, and then a batch of the eggs and the tea that stops at the eggs. `theirs`: someone else changes the tea first. */
-  async function olderAndBatch(later: keyof typeof LATER, theirs: boolean) {
+  async function olderAndBatch(later: keyof typeof LATER, theirs: boolean, also: Partial<Todo> = {}) {
     const { synced, key: milkKey } = await withRow()
     const added = ['Eggs', 'Tea'].map(name => synced.insert({ ...milk, name }).key)
     await until(() => added.every(key => synced.currentKey(key) !== key), 'the other rows')
@@ -2352,7 +2352,7 @@ describe('several refused changes that share a row (THU-1348)', () => {
     const { resource } = synced.rows.get(tea)!
     fake.offline = true
     synced.batch(() => {
-      synced.update(tea, { name: 'One tea' })
+      synced.update(tea, { name: 'One tea', ...also })
       if (!theirs) synced.update(milkKey, { name: 'Buy oat milk' })
     })
     synced.batch(() => {
@@ -2456,6 +2456,124 @@ describe('several refused changes that share a row (THU-1348)', () => {
       await settled(page)
       expect(summary()).toEqual(after)
       expect(page.failures()).toEqual([])
+    })
+  })
+
+  describe('a change that was not sent, and a newer one of its row that waits for the person (THU-1369)', () => {
+    /**
+     * Two batches that stop at their first change. The first also changes the tea with `older`, the second its name.
+     * That name is refused when the second is tried again, or `theirs` is a name that someone else gave the tea.
+     */
+    async function olderNotSent(older: Partial<Todo>, theirs?: string) {
+      const { synced, milkKey, eggsKey, teaKey } = await twoRefusedBatches('update', {}, older)
+      if (theirs !== undefined) changedElsewhere(synced.rows.get(teaKey)!.resource!, { name: theirs })
+      connection = body => body.includes('"Buy oat milk"') || body.includes('"Black tea"') ? 'refuse' : undefined
+      if (theirs === undefined) {
+        synced.retry(eggsKey)
+        await until(() => synced.failure(teaKey) !== undefined, 'the newer refusal')
+      }
+      else {
+        connection = undefined
+        synced.update(teaKey, { name: 'Black tea' })
+        await until(() => synced.conflict(teaKey) !== undefined, 'the question')
+      }
+      await settled(synced)
+      connection = undefined
+      return { synced, milkKey, eggsKey, teaKey }
+    }
+    const changedElsewhere = (resource: string, changes: Partial<Todo>) => {
+      fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body) as Todo, ...changes }))
+    }
+    const done = { actionStatus: 'CompletedActionStatus' } as const
+
+    it.each([
+      [false, 'the milk first', done], [false, 'the tea first', done], [false, 'both at once', done],
+      [true, 'the milk first', done], [true, 'both at once', done],
+      [false, 'the milk first', { ...done, name: 'Green tea' }], [false, 'the tea first', { ...done, name: 'Green tea' }],
+      [true, 'the tea first', { ...done, name: 'Green tea' }],
+    ] as const)('stores both, after a reload %s, %s: %o', async (reloads, order, older) => {
+      const { synced, milkKey, teaKey } = await olderNotSent(older)
+      const page = reloads ? await reload(synced) : synced
+      await until(() => page.failures().length === 2, 'both on the page')
+      await pause(100)
+      for (const key of order === 'the tea first' ? [teaKey, milkKey] : [milkKey, teaKey]) {
+        page.retry(key)
+        if (order === 'both at once') continue
+        await settled(page)
+        // The newer change is still the person's to decide on.
+        if (key === milkKey && order === 'the milk first') {
+          expect(summary()).toEqual(['Buy oat milk', 'Six eggs', 'Tea, done'])
+          expect(page.failure(teaKey)?.wanted?.data.name).toBe('Black tea')
+        }
+      }
+      await settled(page)
+      expect(summary()).toEqual(['Black tea, done', 'Buy oat milk', 'Six eggs'])
+      expect(page.failures()).toEqual([])
+      expect(page.status(teaKey)).toBe('synced')
+    })
+
+    it('keeps both when the older one is refused as well', async () => {
+      const { synced, milkKey, teaKey } = await olderNotSent(done)
+      connection = body => body.includes('"Tea"') ? 'refuse' : undefined
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(synced.failures()).toHaveLength(1)
+      expect(synced.failure(teaKey)?.wanted?.data).toMatchObject({ name: 'Black tea', ...done })
+      connection = undefined
+      synced.retry(teaKey)
+      await settled(synced)
+      expect(summary()).toEqual(['Black tea, done', 'Buy oat milk', 'Six eggs'])
+    })
+
+    it.each([[false], [true]])('does not put an older value back that a newer change stored, after a reload %s', async (reloads) => {
+      const { synced, eggs, tea } = await olderAndBatch('name', false, done)
+      const page = reloads ? await reload(synced) : synced
+      await until(() => page.failures().length === 2, 'both on the page')
+      await pause(100)
+      page.retry(eggs)
+      await settled(page)
+      expect(summary()).toEqual(['Buy milk', 'Six eggs', 'Two teas'])
+      expect(page.failure(tea)?.wanted?.data).toMatchObject({ name: 'Two teas', ...done })
+      const again = reloads ? await reload(page) : page
+      await until(() => again.failure(tea) !== undefined, 'the older one on the page')
+      await pause(100)
+      again.retry(tea)
+      await settled(again)
+      expect(summary()).toEqual(['Buy oat milk', 'Six eggs', 'Two teas, done'])
+      expect(again.failures()).toEqual([])
+    })
+
+    it('does not store an older value when a newer change took it back', async () => {
+      const { synced, milkKey, eggsKey, teaKey } = await twoRefusedBatches('update', {}, done, { actionStatus: milk.actionStatus })
+      synced.retry(eggsKey)
+      await settled(synced)
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(summary()).toEqual(['Buy oat milk', 'Six eggs', 'Tea'])
+      expect(synced.status(teaKey)).toBe('synced')
+    })
+
+    it('stores the older one next to a question about the newer one', async () => {
+      const { synced, milkKey, teaKey } = await olderNotSent(done, 'Mint tea')
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(summary()).toEqual(['Buy oat milk', 'Eggs', 'Mint tea, done'])
+      expect(synced.conflict(teaKey)?.mine).toEqual({ name: 'Black tea' })
+      synced.useMine(teaKey)
+      await settled(synced)
+      expect(summary()).toEqual(['Black tea, done', 'Buy oat milk', 'Eggs'])
+    })
+
+    it('asks about both when someone else changed what the older one sets', async () => {
+      const { synced, milkKey, teaKey } = await olderNotSent({ endTime: '2027-01-01T08:00:00.000Z' })
+      changedElsewhere(synced.rows.get(teaKey)!.resource!, { endTime: '2028-01-01T08:00:00.000Z' })
+      await synced.refresh()
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(synced.conflict(teaKey)).toMatchObject({ kind: 'update', mine: { name: 'Black tea', endTime: '2027-01-01T08:00:00.000Z' } })
+      synced.useMine(teaKey)
+      await settled(synced)
+      expect(synced.rows.get(teaKey)?.data).toMatchObject({ name: 'Black tea', endTime: '2027-01-01T08:00:00.000Z' })
     })
   })
 
