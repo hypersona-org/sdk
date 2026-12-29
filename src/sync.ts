@@ -2345,6 +2345,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (same(merged, theirs)) {
         // Nothing left to write: either the server already holds it, or the stored values won.
         keep(latest)
+        seenByLater(key, mine, kept, change.made)
         settle(key, kept, whole ? 'whole row' : Object.keys(mine), change.made)
         return
       }
@@ -2353,6 +2354,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         // The rest as written: nested nodes now match the values just stored (THU-800).
         const { rest: _before, ...stays } = latest
         keep({ ...stays, etag: entity.etag, modified: '', data: entity.data, ...(entity.rest === undefined ? {} : { rest: entity.rest }) })
+        seenByLater(key, mine, kept, change.made)
         settle(key, kept, whole ? 'whole row' : Object.keys(mine), change.made)
       }
       catch (error) {
@@ -2380,9 +2382,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (now !== undefined) keep(next)
       return attempt(next, 4)
     }
-    // Another tab may have made the change on a newer row than this one has: that is no change by someone else.
+    // Another tab, or this page before it was opened again, may have made the change on a newer row than this one has:
+    // that is no change by someone else. Nor is it stored already when it puts back what the older row has (THU-1361).
     const held = toKeys(base.data) as Record<string, unknown>
-    const differs = Object.entries(mine).some(([name, value]) => !same(original[name], held[name]) && !same(value, held[name]))
+    const differs = Object.keys(mine).some(name => !same(original[name], held[name]))
     if (!differs) return attempt(base, 4)
     const now = await home.readIfChanged(base.resource, base.etag).catch((error: unknown) => {
       // Gone: the write below says so.
@@ -2458,6 +2461,23 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         return
       }
       throw error
+    }
+  }
+
+  /**
+   * Tells the later changes of the row that were not sent, because one before them in their batch was refused, what this
+   * earlier one stored. They were made before it could be sent again, and nobody else changed the row (THU-1361).
+   */
+  const seenByLater = (key: string, mine: Record<string, unknown>, kept: Record<string, unknown>, at?: number) => {
+    if (at === undefined) return
+    const stores = toPatch(toAddresses(Object.fromEntries(Object.entries(mine).filter(([name]) => !(name in kept)))))
+    const isLater = ({ redo, made: when, seen }: Later<T>) =>
+      (redo.type === 'update' || redo.type === 'delete') && current(redo.key) === key && seen !== undefined && when !== undefined && when > at
+    const entries = [...failures.values(), ...[...hidden.values()].flat().flatMap(({ failed }) => failed ?? [])].map(({ kept: entry }) => entry)
+    for (const entry of new Set(entries)) {
+      if (!entry.later?.some(isLater)) continue
+      entry.later = entry.later.map(one => isLater(one) ? { ...one, seen: { ...one.seen!, before: [...one.seen!.before ?? [], stores] } } : one)
+      refused.put(entry)
     }
   }
 
