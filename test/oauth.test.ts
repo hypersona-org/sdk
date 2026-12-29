@@ -866,6 +866,54 @@ describe('one identifier, several storages (fake OP)', () => {
   })
 })
 
+// A read of the old connection can come back refused after the person pressed Connect again: the app then ends the
+// session once more (THU-1370).
+describe('a session that is ended while a new connection starts (fake OP)', () => {
+  /** Connects, disconnects and starts again. The session ends once more, `turns` turns after the server's details came. */
+  async function endedAfter(turns: number) {
+    const items = new Map<string, string>()
+    const store = { getItem: (k: string) => items.get(k) ?? null, setItem: (k: string, v: string) => { items.set(k, v) }, removeItem: (k: string) => { items.delete(k) } }
+    const op = new FakeOp({ par: true })
+    let again = false
+    let pushed = false
+    let ended = false
+    const end = async () => {
+      for (let turn = 0; turn < turns; turn++) await Promise.resolve()
+      if (pushed) return
+      ended = true
+      s.disconnect({ keepPersona: true })
+    }
+    const doFetch: typeof fetch = async (input, init) => {
+      if (init?.method === 'POST') pushed = again
+      const answer = await op.fetch(input, init)
+      if (again && init?.method !== 'POST') void end()
+      return answer
+    }
+    const open = () => new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: doFetch, store, access: { datatypes: [`${BASE}/shapes/todo/1.4.0#Todo`], actions: ['read'] } })
+    const s = open()
+    await s.complete(op.authorize((await s.start()).href))
+    s.disconnect({ keepPersona: true })
+    again = true
+    const { href } = await s.start()
+    again = false
+    // Hypersona sends the person back to a new page of the app.
+    const back = open()
+    await back.complete(op.authorize(href))
+    return { ended, connection: back.connection() }
+  }
+
+  it('starts and completes whenever that happens before the request is pushed', async () => {
+    let moments = 0
+    for (let turns = 0; turns < 60; turns++) {
+      const { ended, connection } = await endedAfter(turns)
+      expect(connection).toBeDefined()
+      if (ended) moments++
+    }
+    // Before, between and after the steps of a start.
+    expect(moments).toBeGreaterThan(5)
+  })
+})
+
 describe('refresh tokens (fake OP)', () => {
   const memory = () => {
     const items = new Map<string, string>()
