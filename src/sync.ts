@@ -1546,7 +1546,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const names = sent?.type === 'update' ? Object.keys(fromPatch(sent.patch)) : []
     // Of a property that both set, the last one that the person made.
     const newer = newerOpen(write.key, names, change)
-    const times = joinedWith(write.key, names.filter(name => !newer.includes(name)), change)
+    // A removal, a new row and what sets no property keep their own time.
+    const times = names.length === 0 ? timesOf(change) : joinedWith(write.key, names.filter(name => !newer.includes(name)), change)
     const redo = given.map((one): Redo<T> => one.type !== 'update' || earlier === undefined ? one : {
       ...one,
       patch: toPatch({ ...fromPatch(earlier.patch), ...fromPatch(lessOf(one.patch, newer)) }),
@@ -2188,7 +2189,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       mine = { ...Object.fromEntries(names.map(name => [name, wanted[name]])), ...mine }
       original = { ...original, ...Object.fromEntries(names.map(name => [name, base[name]])) }
     }
-    return { mine: mine as Partial<Record<keyof T & string, unknown>>, original, times: joinedTimes(parts) }
+    return { mine: mine as Partial<Record<keyof T & string, unknown>>, original, times: Object.keys(mine).length === 0 ? timesOf(change) : joinedTimes(parts) }
   }
 
   /** The entry that has the insert of a new row that is not stored: one that was refused, or not sent after one. */

@@ -2622,6 +2622,78 @@ describe('several refused changes that share a row (THU-1348)', () => {
       })
     })
 
+    describe('a removal that was refused', () => {
+      const rowsWithTea = async () => {
+        const { synced, key: milkKey } = await withRow()
+        const added = ['Eggs', 'Tea'].map(name => synced.insert({ ...milk, name }).key)
+        await until(() => added.every(key => synced.currentKey(key) !== key), 'the rows')
+        await settled(synced)
+        const [eggsKey, teaKey] = added.map(key => synced.currentKey(key)) as [string, string]
+        const withMilk = () => {
+          synced.batch(() => {
+            synced.update(milkKey, { name: 'Buy oat milk' })
+            synced.remove(teaKey)
+          })
+        }
+        const withEggs = () => {
+          synced.batch(() => {
+            synced.update(eggsKey, { name: 'Six eggs' })
+            synced.update(teaKey, { name: 'Black tea' })
+          })
+        }
+        return { synced, milkKey, eggsKey, teaKey, withMilk, withEggs }
+      }
+      // A removal has no body.
+      const refusesRemovals = (names: RegExp) => (body: string) => body === '' || names.test(body) ? 'refuse' as const : undefined
+
+      it.each([[false], [true]])('leaves a newer change to be made, after a reload %s', async (reloads) => {
+        const { synced, milkKey, eggsKey, teaKey, withMilk, withEggs } = await rowsWithTea()
+        connection = refusesRemovals(/"(?:Buy oat milk|Six eggs)"/u)
+        withMilk()
+        await settled(synced)
+        withEggs()
+        await settled(synced)
+        connection = refusesRemovals(/^$/u)
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(synced.failure(teaKey)?.kind).toBe('delete')
+        const page = reloads ? await reload(synced) : synced
+        await until(() => page.failures().length === 2, 'both on the page')
+        await pause(100)
+        connection = undefined
+        page.retry(eggsKey)
+        await settled(page)
+        expect(summary()).toEqual(['Black tea', 'Buy oat milk', 'Six eggs'])
+      })
+
+      it('is not replaced by an older change, next to one that waited already', async () => {
+        const { synced, milkKey, eggsKey, teaKey, withMilk, withEggs } = await rowsWithTea()
+        fake.offline = true
+        synced.update(teaKey, { name: 'Green tea' })
+        await pause(5)
+        withEggs()
+        await pause(5)
+        withMilk()
+        await pause(100)
+        connection = refusesRemovals(/"(?:Buy oat milk|Six eggs)"| tea"/u)
+        fake.offline = false
+        synced.retryNow()
+        await until(() => synced.failures().length === 3, 'the refusals')
+        await settled(synced)
+        connection = refusesRemovals(/ tea"/u)
+        synced.retry(milkKey)
+        await settled(synced)
+        synced.retry(eggsKey)
+        await settled(synced)
+        expect(synced.failure(teaKey)?.kind).toBe('delete')
+        connection = undefined
+        synced.retry(teaKey)
+        await settled(synced)
+        expect(summary()).toEqual(['Buy oat milk', 'Six eggs'])
+        expect(synced.failures()).toEqual([])
+      })
+    })
+
     it('stores the older one next to a question about the newer one', async () => {
       const { synced, milkKey, teaKey } = await olderNotSent(done, 'Mint tea')
       synced.retry(milkKey)
