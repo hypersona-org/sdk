@@ -42,4 +42,4 @@ The full rules are the [working agreement](https://github.com/thundr-be/hyperson
 - Workflow permissions, runner choice, the `npm` environment and the npm trusted publisher are Laurens's.
 - Never weaken, skip or delete a test to get green. Say what ran and what did not.
 - Synthetic data only. Write keys as `hs_...`. Never read or print secrets or tokens. Print `https://app.hypersona.org` where a reader types the address.
-- Linear for issues (team Thundr, `THU-` numbers), never GitHub issues.
+- Work items are on Hypersona's own private board (`HYP-` numbers; work from before 31 December 2026 also carries a `THU-` number), never in GitHub issues.
