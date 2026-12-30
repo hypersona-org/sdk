@@ -308,6 +308,51 @@ describe('offline-first sync (fixture server)', () => {
       expect(synced.rows.get(synced.currentKey(second.key))?.data.name).toBe('Second')
     })
 
+    // The server is asked again when the write is done, not over and over until then (THU-1449).
+    it('is read again once nothing is sent, and not before', async () => {
+      const { synced } = await two()
+      const [address, first] = stored().find(([, r]) => r.body.includes('First'))!
+      fake.update(address, first.body.replace('First', 'First, by someone else'))
+      const before = fake.requests.length
+      await synced.refresh()
+      const once = fake.requests.length - before
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(fake.requests.length - before).toBe(once)
+      await synced.refresh()
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(fake.requests.length - before).toBeLessThanOrEqual(2 * once)
+
+      release()
+      await until(() => names(synced).includes('First, by someone else'), 'what changed meanwhile')
+      expect(names(synced)).toEqual(['First, by someone else', 'Second'])
+      const done = fake.requests.length
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(fake.requests).toHaveLength(done)
+    })
+
+    it('is read again once nothing is sent, when the server tells of a change meanwhile', async () => {
+      fake = new FakeHypersona({ notifications: true })
+      const synced = sync()
+      await synced.ready
+      await until(() => synced.live, 'the stream to open')
+      synced.insert({ ...milk, name: 'First' })
+      synced.insert({ ...milk, name: 'Second' })
+      await until(() => stored().length === 2, 'the second one at the server')
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const [address, first] = stored().find(([, r]) => r.body.includes('First'))!
+      const before = fake.requests.length
+      fake.update(address, first.body.replace('First', 'First, by someone else'))
+      fake.emit('Update', address)
+      await until(() => fake.requests.length > before, 'a read')
+      await new Promise(resolve => setTimeout(resolve, 200))
+      const asked = fake.requests.length
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(fake.requests).toHaveLength(asked)
+
+      release()
+      await until(() => names(synced).includes('First, by someone else'), 'what changed meanwhile')
+    })
+
     it('can be removed', async () => {
       const { synced, first } = await two()
       synced.remove(first.key)
