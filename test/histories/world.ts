@@ -91,6 +91,16 @@ export class World {
     this.listeners.forEach(listener => listener())
   }
 
+  /** The device sets its clock back: a few ms, seconds, or up to an hour. */
+  setBack(): void {
+    const ms = Math.round(this.random() ** 4 * 3_600_000)
+    this.say(`the clock is set back ${ms} ms`)
+    this.clock.setBack(ms)
+    // The time comes from the network, so the device was just online. Without this a try that waits for its next turn
+    // waits longer by as much: the outbox library compares that moment with the clock.
+    this.tellOnline()
+  }
+
   /** As IndexedDB: keys come sorted, and what a page asks happens in the order it asked, a moment later. */
   store(values: Map<string, string>, page: Page): StorageAdapter {
     let line: Promise<unknown> = Promise.resolve()

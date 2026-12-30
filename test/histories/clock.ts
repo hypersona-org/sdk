@@ -35,9 +35,21 @@ export class Clock {
   private readonly timers = new Map<number, Timer>()
   private next = 1
   private time = START
+  /** How far the clock of the device was set back. Timers do not notice. */
+  private back = 0
 
   get now(): number {
-    return Math.floor(this.time)
+    return Math.floor(this.time) - this.back
+  }
+
+  /** Time that passed, whatever the clock of the device says. */
+  get passed(): number {
+    return this.time - START
+  }
+
+  /** The device corrects its clock, which ran ahead. */
+  setBack(ms: number): void {
+    this.back += ms
   }
 
   /** Sets the clock of the device on, as time that passes while a page is busy. */
@@ -140,7 +152,7 @@ export async function inItsOwnTime<R>(seed: number, history: (clock: Clock) => P
       construct: (target, args: [], newTarget) => Reflect.construct(target, args.length === 0 ? [clock.now] : args, newTarget) as Date,
       get: (target, name) => name === 'now' ? () => clock.now : Reflect.get(target, name) as unknown,
     })],
-    [performance, 'now', () => clock.now - START],
+    [performance, 'now', () => clock.passed],
     [Math, 'random', random],
     [crypto, 'randomUUID', () => `${hex(8)}-${hex(4)}-4${hex(3)}-a${hex(3)}-${hex(12)}`],
     [AbortSignal, 'timeout', (ms: number) => {
@@ -156,7 +168,7 @@ export async function inItsOwnTime<R>(seed: number, history: (clock: Clock) => P
     history(clock).then(value => outcome = { value }, (error: unknown) => outcome = { error })
     await clock.run(() => outcome !== undefined)
     if (outcome === undefined) throw new Error('The history waits for something that never comes')
-    await clock.run(() => false, clock.now + LAST_TIMERS)
+    await clock.run(() => false, START + clock.passed + LAST_TIMERS)
     if ('error' in outcome) throw outcome.error
     return outcome.value
   }

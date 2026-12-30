@@ -19,9 +19,11 @@ export interface AnswersSettings {
   reload: number
   /** Up to how much later the app answers, in ms. 0: in the call that tells it. */
   late: number
+  /** How often the clock of the device is set back before a change. */
+  back: number
 }
 
-export const ANSWERS: AnswersSettings = { tabs: 1, refuse: 0.2, lost: 0.15, reload: 0.4, late: 0 }
+export const ANSWERS: AnswersSettings = { tabs: 1, refuse: 0.2, lost: 0.15, reload: 0.4, late: 0, back: 0 }
 
 const ROUNDS = 5
 type Property = 'name' | 'endTime'
@@ -236,6 +238,7 @@ class Answers {
     this.touched = new Map()
     this.inBatch = new Set()
     for (let i = 1 + world.whole(4); i > 0; i--) {
+      if (this.settings.back > 0 && world.chance(this.settings.back)) world.setBack()
       this.change()
       await pause(world.random() * 12)
     }

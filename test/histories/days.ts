@@ -17,9 +17,11 @@ export interface DaysSettings {
   die: number
   /** Whether two changes can be made in one millisecond. */
   sameMoment: boolean
+  /** How often the clock of the device is set back before a change. */
+  back: number
 }
 
-export const DAYS: DaysSettings = { tabs: 1, refuse: 0.1, die: 0.3, sameMoment: true }
+export const DAYS: DaysSettings = { tabs: 1, refuse: 0.1, die: 0.3, sameMoment: true, back: 0 }
 
 const ROUNDS = 6
 type Net = 'online' | 'offline' | 'hidden' | 'busy'
@@ -187,6 +189,7 @@ class Days {
     if (this.settings.tabs > 1) this.busy = new Set()
     for (let i = 1 + world.whole(6); i > 0; i--) {
       if (world.chance(0.35)) this.goes(world.pick(NETS)!)
+      if (this.settings.back > 0 && world.chance(this.settings.back)) world.setBack()
       this.change(world.pick(tabs)!)
       if (world.chance(0.6)) await pause(world.random() * 25)
     }
