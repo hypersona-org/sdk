@@ -258,11 +258,11 @@ export interface Synced<T> {
    */
   useMine(key: string): void
   /**
-   * Sends a failed write again, and after it the writes of its `batch` that were not sent. Of those, what
-   * only the person changed is stored. A property that someone else changed too, and the removal of a row that someone
-   * else changed, become a `conflict`, and a change of a row that was deleted elsewhere is a failure of its own. Of a
-   * row that the person changed again since, only what the newer change sets is left out. A new change to the row in place of a retry drops
-   * those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
+   * Sends a failed write again, and after it the writes of its `batch` that were not sent. Of those, what only the
+   * person changed is stored. A property that someone else changed too is a `conflict`, unless `onConflict` decides, and
+   * so is the removal of a row that someone else changed. A change of a row that was deleted elsewhere is a failure of
+   * its own. Of a row that the person changed again since, only what the newer change sets is left out. A new change to
+   * the row in place of a retry drops those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
    * nothing to send, as for a row that was deleted elsewhere. When someone else changed the row before the person could
    * see it, that change stays and the row is a `conflict`. A new row that the server turns out to have, because the
    * answer to an earlier try was lost or another tab stored it, is not stored a second time while the server
@@ -1642,20 +1642,28 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /**
    * Of a change that was not sent, what is made again and what the person is asked: as for any other change, only what
-   * someone else changed too is a question (THU-1408).
+   * someone else changed too is a question (THU-1408). Nothing is left to do for
+   * what is `agreed`: they chose the same, or `onConflict` chose theirs.
    */
-  const splitChange = (one: Later<T>): { make?: Later<T>, ask?: Later<T> } => {
+  const splitChange = (one: Later<T>): { make?: Later<T> | undefined, ask?: Later<T> | undefined, agreed?: Later<T> | undefined } => {
     if (isAsSeen(one)) return { make: one }
     const { redo, seen } = one
     const row = redo.type === 'update' ? rows.get(current(redo.key)) as Row<T> | undefined : undefined
     if (redo.type !== 'update' || row === undefined || seen === undefined) return { ask: one }
     const wanted = fromPatch(redo.patch)
     const names = changedSince(seen, row, Object.keys(wanted))
-    const mine = Object.keys(wanted).filter(name => !names.includes(name))
-    const open = names.filter(name => !same(asRead(wanted[name]), asRead((row.data as Record<string, unknown>)[name])))
+    const base = toKeys(seen.data as T) as Record<string, unknown>
+    const theirs = row.data as Record<string, unknown>
+    // As when a change is stored: the app answers, else the person.
+    const answers = new Map(names.filter(name => !same(asRead(wanted[name]), asRead(theirs[name]))).map(name => [name,
+      options.onConflict?.({ key: row.key, property: name as keyof T & string, base: base[name], mine: wanted[name], theirs: theirs[name] }) ?? 'ask']))
+    const part = (some: string[]): Later<T> | undefined => some.length === 0
+      ? undefined
+      : { ...one, redo: { ...redo, patch: lessOf(redo.patch, Object.keys(wanted).filter(name => !some.includes(name))) } }
     return {
-      ...(mine.length === 0 ? {} : { make: { ...one, redo: { ...redo, patch: lessOf(redo.patch, names) } } }),
-      ...(open.length === 0 ? {} : { ask: { ...one, redo: { ...redo, patch: lessOf(redo.patch, Object.keys(wanted).filter(name => !open.includes(name))) } } }),
+      make: part(Object.keys(wanted).filter(name => !names.includes(name) || answers.get(name) === 'mine')),
+      ask: part(names.filter(name => answers.get(name) === 'ask')),
+      agreed: part(names.filter(name => (answers.get(name) ?? 'theirs') === 'theirs')),
     }
   }
 
@@ -2189,7 +2197,25 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       storedNextTo(current(one.key), mine, {}, times)
       if (besides.includes(current(one.key))) settle(current(one.key), {}, Object.keys(mine), times)
     })
-    parts.forEach(({ ask }) => ask !== undefined && askLater(ask))
+    parts.forEach(({ agreed, ask }) => {
+      if (agreed !== undefined) agreedLater(agreed)
+      if (ask !== undefined) askLater(ask)
+    })
+  }
+
+  /** What a change that was not sent wanted, and what is stored instead stays: what an earlier change wanted there is over. */
+  const agreedLater = ({ redo, ...times }: Later<T>) => {
+    if (redo.type !== 'update') return
+    const key = current(redo.key)
+    const mine = fromPatch(redo.patch)
+    storedNextTo(key, mine, {}, times)
+    const open = openOf(key)
+    const over = Object.keys(mine).filter(name => open?.names?.includes(name) && isBefore(timeOf(open.times, name), timeOf(times, name)))
+    if (over.length === 0) return
+    if (leavesSome(key, over)) leaveToStored(key, over)
+    // The rest of the change is on its way, and says how the row is.
+    else if (queued.has(key)) refused.drop(forget(key))
+    else endsLater(key, () => cleared(key))
   }
 
   /**
@@ -3138,6 +3164,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       doneBefore.delete(transaction.id)
       unheld.delete(kept)
       countQueued(keys, -1)
+      // A row of this change that was not sent, with nothing more on its way: a later change of it is compared as any other.
+      keys.filter(key => !queued.has(key)).forEach(key => rebase.delete(key))
       // A write that failed after it was sent has its reason on the row's status already. One that never reached the
       // sender (the outbox could not keep it, or the executor stopped) left the row 'saving' with nothing under way,
       // and TanStack DB took the change off the screen: put it back once, and otherwise say it was not saved.

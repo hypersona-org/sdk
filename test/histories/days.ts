@@ -55,6 +55,10 @@ class Days {
   private readonly refused = new Set<string>()
   /** Rows another tab may not have heard of yet: one row, one tab, for as long as a round lasts. */
   private busy = new Set<string>()
+  /** Rows of a batch that was not sent because the server refused another row of it. Nobody presses Try again here. */
+  private readonly unsent = new Set<string>()
+  /** The rows this person edited, by key: one that is gone is on no screen. */
+  private readonly idByKey = new Map<string, string>()
   private ids = 0
   private versions = 0
 
@@ -91,6 +95,10 @@ class Days {
     const tab: Tab = { page, synced, keys: new Set(), heard: new Map() }
     synced.onStatus(() => {
       this.keys(tab).forEach(key => tab.heard.set(key, synced.status(key)))
+      for (const { key } of synced.failures().flatMap(({ notSent = [] }) => notSent)) {
+        const id = this.idByKey.get(key)
+        if (id !== undefined) this.unsent.add(id)
+      }
     })
     return tab
   }
@@ -130,6 +138,7 @@ class Days {
     this.world.say(`edits ${name}`)
     this.moment()
     keys.add(row.key)
+    this.idByKey.set(row.key, id)
     synced.update(row.key, { name })
   }
 
@@ -266,6 +275,13 @@ class Days {
         outcome.notes.push(`changed and removed: round ${round}, ${wanted.data.name}`)
         if (this.want.get(id) === wanted.data.name) this.want.delete(id)
       }
+    }
+    for (const id of this.unsent) {
+      const name = stored.find(one => one.startsWith(`${id} `))
+      if (this.want.get(id) === name) continue
+      outcome.notes.push(`not sent, as the rest of its batch was refused: round ${round}, ${this.want.get(id)}`)
+      if (name === undefined) this.want.delete(id)
+      else this.want.set(id, name)
     }
     const wanted = [...this.want.values()].sort()
     if (JSON.stringify(stored) !== JSON.stringify(wanted)) outcome.wrong.push(`stored something else: round ${round}, ${stored.filter(name => !wanted.includes(name)).join(', ') || 'nothing'} and not ${wanted.filter(name => !stored.includes(name)).join(', ') || 'nothing'}`)
