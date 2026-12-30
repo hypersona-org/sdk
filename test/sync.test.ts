@@ -1590,6 +1590,132 @@ describe('offline-first sync (fixture server)', () => {
       await until(() => [...device.values.values()].every(text => !text.includes('"partial":true')), 'the whole copy saved')
     })
 
+    // THU-1209: a server can send the documents along with a page of the search, so nothing is read one by one.
+    describe('from a server that sends the documents along', () => {
+      const searches = () => fake.requests.filter(request => request.url.includes('search') && (request.headers.get('Accept') ?? '').startsWith('multipart/related'))
+
+      beforeEach(() => {
+        fake.searchDocuments = true
+      })
+
+      it('shows every row without reading a document by itself', async () => {
+        store(250, i => ({ name: `Number ${i}, été 🥛` }))
+        const synced = sync()
+        await synced.ready
+        expect(rows(synced)).toHaveLength(250)
+        expect(names(synced)).toContain('Number 7, été 🥛')
+        expect(synced.fresh).toBe(true)
+        expect(asked).toEqual([])
+        expect(searches()).toHaveLength(3)
+
+        // The row can be changed with the tag that came along, and is not read again.
+        const row = rows(synced).find(each => each.data.name.startsWith('Number 7,'))!
+        synced.update(row.key, { name: 'Changed here' })
+        await synced.flush()
+        expect(synced.status(row.key)).toBe('synced')
+        expect(asked).toEqual([])
+      })
+
+      it('reads a document by itself when it did not come along', async () => {
+        store(12, i => ({ name: `Number ${i}` }))
+        fake.leftOut.add(documents[3]!).add(documents[8]!)
+        allow(2)
+        const synced = sync()
+        await synced.ready
+        expect(rows(synced)).toHaveLength(12)
+        expect([...asked].sort()).toEqual([documents[3], documents[8]].sort())
+      })
+
+      it('waits when the server has too much to do, and does not read one by one instead', async () => {
+        store(12, i => ({ name: `Number ${i}` }))
+        fake.busy = 1
+        const began = Date.now()
+        const synced = sync()
+        await synced.ready
+        expect(Date.now() - began).toBeGreaterThanOrEqual(1000)
+        expect(rows(synced)).toHaveLength(12)
+        expect(asked).toEqual([])
+      })
+
+      it('reads one by one when the answer is cut off', async () => {
+        store(12, i => ({ name: `Number ${i}` }))
+        fake.cutOff = true
+        allow(12)
+        const synced = sync()
+        await synced.ready
+        expect(rows(synced)).toHaveLength(12)
+        expect(new Set(asked).size).toBe(12)
+        expect(searches()).toHaveLength(1)
+      })
+
+      it('stops waiting when it is closed', async () => {
+        store(3, i => ({ name: `Number ${i}` }))
+        fake.busy = 1
+        const synced = sync()
+        await until(() => fake.busy === 0, 'the server said it is busy')
+        synced.close()
+        await new Promise(resolve => setTimeout(resolve, 1300))
+        expect(searches()).toHaveLength(1)
+        expect(asked).toEqual([])
+      })
+
+      it('keeps a change made while the rest comes in', async () => {
+        store(150, i => ({ name: `Number ${i}` }))
+        let second: () => void = () => undefined
+        const held = new Promise<void>(resolve => { second = resolve })
+        client = createClient({
+          base: BASE,
+          persona: PERSONA,
+          fetch: async (input, init) => {
+            if (String(input instanceof Request ? input.url : input).includes('after=')) await held
+            return fake.fetch(input, init)
+          },
+        })
+        const synced = sync()
+        await until(() => rows(synced).length >= 100, 'the first page')
+        expect(synced.fresh).toBe(false)
+        const row = rows(synced)[0]!
+        synced.update(row.key, { name: 'Changed here' })
+        await until(() => synced.status(row.key) === 'synced', 'the change stored')
+        second()
+        await synced.ready
+        expect(rows(synced)).toHaveLength(150)
+        expect(names(synced).filter(name => name === 'Changed here')).toHaveLength(1)
+      })
+
+      it('shows the folder of a row that came along', async () => {
+        const list = fake.folder('Groceries', home)
+        store(8, i => ({ name: `Number ${i}` }), list)
+        const synced = sync({ folders: true })
+        await synced.ready
+        expect(rows(synced)).toHaveLength(8)
+        expect(rows(synced).every(row => row.folder === list)).toBe(true)
+        expect(asked).toEqual([])
+      })
+
+      it('asks for no documents once it has the kind', async () => {
+        store(3, i => ({ name: `Number ${i}` }))
+        const synced = sync()
+        await synced.ready
+        const before = searches().length
+        store(1, () => ({ name: 'Added elsewhere' }))
+        allow(1)
+        await synced.refresh()
+        expect(names(synced)).toContain('Added elsewhere')
+        expect(searches()).toHaveLength(before)
+      })
+
+      it('reads one by one from a server that answers with the page alone', async () => {
+        fake.searchDocuments = false
+        store(3, i => ({ name: `Number ${i}` }))
+        allow(3)
+        const synced = sync()
+        await synced.ready
+        expect(rows(synced)).toHaveLength(3)
+        expect(asked).toHaveLength(3)
+      })
+    })
+
     /** Holds the answer to an insert, which the server stores at once, until released. */
     const holdInsert = () => {
       let release: () => void = () => undefined

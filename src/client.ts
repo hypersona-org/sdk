@@ -176,6 +176,8 @@ export interface Collection<T> {
    * as its full address although the generated type lists the short names only. `update` writes it back unchanged.
    */
   read(resource: string): Promise<Entity<T>>
+  /** Makes the entity of a document that was fetched already, such as one that came with a search. */
+  readFetched(resource: string, fetched: Fetched): Promise<Entity<T>>
   /** Reads the resource again only when it changed since `etag`. */
   readIfChanged(resource: string, etag: string): Promise<Entity<T> | 'unchanged'>
   /**
@@ -570,6 +572,7 @@ function collection<T>(lws: Lws, binding: ShapeBinding<T>, wiring: Wiring): Coll
       return collection(lws, binding, { ...elsewhere, container, search: undefined })
     },
     read,
+    readFetched: parse,
     async readIfChanged(resource, etag) {
       const fetched = await lws.readIfChanged(resource, etag)
       return fetched === 'unchanged' ? fetched : parse(resource, fetched)
@@ -1093,7 +1096,7 @@ export async function findOrCreateContainer(lws: Lws, root: string, title: strin
 }
 
 /** At most this many requests of one batch are in flight at once, so a long listing does not flood the server. */
-const PARALLEL = 6
+export const PARALLEL = 6
 
 /**
  * Reads each document the listing or search `look` finds, without the ones `skips` leaves out. A document that answers

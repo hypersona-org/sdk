@@ -12,9 +12,10 @@ import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
 import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, OfflineTransactionAPI, OutboxManager, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
 import type { CreateOfflineTransactionOptions, LeaderElection, OfflineConfig, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
-import { ClientViolationError, ContainerLostError, NESTED, inParallel, restFor } from './client.js'
+import { ClientViolationError, ContainerLostError, NESTED, PARALLEL, inParallel, restFor } from './client.js'
 import { LwsError } from './lws.js'
-import type { Member, StorageNotification } from './lws.js'
+import type { DocumentsPage, Fetched, Member, StorageNotification } from './lws.js'
+import { Turns } from './related.js'
 import type { ShapeBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
 import type { FileData, FileKind } from './files.js'
@@ -49,6 +50,8 @@ const SHOW_FIRST = 200
 const SHOW_NEXT = 2_000
 /** On a first load, how often the rows so far are saved, so that a page closed halfway goes on from there. */
 const SAVE_PARTIAL = 5_000
+/** How many syncs this page opened. */
+let opened = 0
 /** How long a sync waits to read after something that is most likely not for it, when it has no `refreshEvery`. */
 const PASSED = 30_000
 
@@ -205,8 +208,8 @@ export interface SyncOptions<T> {
 
 export interface Synced<T> {
   /**
-   * The rows, for `useLiveQuery` and other TanStack DB queries. On a device with no copy yet they come in as they are
-   * read, the last changed first, before `ready` resolves.
+   * The rows, for `useLiveQuery` and other TanStack DB queries. On a device with no copy yet they show as they
+   * arrive, before `ready` resolves. Kinds arrive in the order the app opens them.
    */
   readonly rows: DbCollection<Row<T>, string>
   /** The folders, when `folders` is set. */
@@ -465,6 +468,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let writesDone = 0
   let running = 0
   let closed = false
+  /** Aborted when the sync closes. */
+  const closing = new AbortController()
+  /** Kinds load in the order the app opened them, as far as they wait for each other. */
+  const order = ++opened
   /** Set by `disconnect()`, which runs a moment before it closes the sync. */
   let disconnecting = false
   /** Says the token was refused, unless the app has closed or disconnected this sync since. */
@@ -1098,11 +1105,15 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The kinds the grant gave on the last search that had to read them one by one; searched together from then on. */
   let given: string[] | undefined
 
-  const search = async (endpoint: string): Promise<Member[]> => {
+  /** Every document of the kind. With `onPage`, the search brings the documents themselves along. */
+  const search = async (endpoint: string, onPage?: (page: DocumentsPage) => void): Promise<Member[]> => {
     const { lws } = client
     const asked = given ?? shapes
+    const ask = async (kinds: string[]): Promise<Member[]> => onPage === undefined
+      ? (await lws.search(endpoint, { [CONFORMS_TO]: [kinds] })).flatMap(page => page.items)
+      : lws.searchDocuments(endpoint, { [CONFORMS_TO]: [kinds] }, { onPage, order, signal: closing.signal })
     try {
-      return (await lws.search(endpoint, { [CONFORMS_TO]: [asked] })).flatMap(page => page.items)
+      return await ask(asked)
     }
     catch (error) {
       if (asked.length === 1 && given !== undefined && notGiven(error)) given = undefined
@@ -1111,7 +1122,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // asked for a newer version gives the earlier ones only, and one made later may not give the earlier ones: read
       // each kind on its own and keep what the grant gives. Only when it gives none does the read fail.
       // One search per kind, once: the kinds that answer are remembered and searched together on the next read.
-      const each = await Promise.allSettled(shapes.map(async shape => (await lws.search(endpoint, { [CONFORMS_TO]: [shape] })).flatMap(page => page.items)))
+      const each = await Promise.allSettled(shapes.map(shape => ask([shape])))
       const found = new Map<string, Member>()
       const answered: string[] = []
       each.forEach((result, index) => {
@@ -1217,6 +1228,59 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const alike = (row: Row<T>, data: T): boolean =>
     Object.keys(changedFrom(row.data as Record<string, unknown>, toKeys(data) as Record<string, unknown>)).length === 0
 
+  type Reading = Entity<T> | 'unchanged' | 'gone' | 'unreadable'
+
+  /** What a document is, or what stopped its reading: `gone` when it left or is not of this shape, `unreadable` for now. */
+  const readable = async (entity: Promise<Entity<T> | 'unchanged'>): Promise<Reading> => {
+    try {
+      return await entity
+    }
+    catch (error) {
+      if (error instanceof ShapeMismatchError && error.code === 'unreadable') return 'unreadable'
+      if (error instanceof ShapeMismatchError || (error instanceof LwsError && error.status === 404)) return 'gone'
+      throw error
+    }
+  }
+
+  /** Whether a read of this page got the documents with the search. After that only what is missing is read, one by one. */
+  let brought = false
+
+  /**
+   * The documents that come along with the search of a first load, so that they need no request each (THU-1209). They
+   * show at once, unless the app keeps folders: a row's folder is known once those are listed.
+   */
+  const comingAlong = (home: Collection<T>, arriving: ReturnType<typeof arrivals> | undefined) => {
+    const readings = new Map<string, Promise<Reading>>()
+    /** The rows that were given to be shown, which keep the key they get there. */
+    const entries = new Map<string, Stored<T>>()
+    // A document can still need a request, as a file does for its metadata: over all pages no more at once than elsewhere.
+    const turns = new Turns(PARALLEL)
+    const stopped = new AbortController()
+    const inTurn = (entity: () => Promise<Entity<T> | 'unchanged'>): Promise<Reading> => readable(turns.run(0, () => {
+      stopped.signal.throwIfAborted()
+      closing.signal.throwIfAborted()
+      return entity()
+    }))
+    const take = async (member: Member, fetched: Fetched) => {
+      const reading = inTurn(() => home.readFetched(member.id, fetched))
+      readings.set(member.id, reading)
+      const entity = await reading
+      if (arriving === undefined || typeof entity === 'string') return
+      if (stored.keyAt(member.id) !== undefined || notStored().some(row => alike(row, entity.data))) return
+      const entry: Stored<T> = { key: entity.id, resource: member.id, id: entity.id, etag: entity.etag, modified: member.modified, folder: undefined, elsewhere: undefined, data: entity.data, rest: entity.rest }
+      entries.set(member.id, entry)
+      arriving.add(entry)
+    }
+    const onPage = ({ items, documents }: DocumentsPage) => {
+      for (const member of items) {
+        const fetched = documents.get(member.id)
+        // What stops a reading for good stops the read, which waits for it too.
+        if (fetched !== undefined) take(member, fetched).catch(() => undefined)
+      }
+    }
+    return { readings, entries, onPage, inTurn, stop: () => stopped.abort() }
+  }
+
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
     takenOut = new Set()
@@ -1225,13 +1289,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const { lws } = client
     let contents: Awaited<ReturnType<Client['contents']>>
     let found: Member[]
+    const early = haveAll || options.folders ? undefined : arrivals([])
+    const along = comingAlong(home, early)
+    const onPage = haveAll || brought ? undefined : along.onPage
     try {
       [contents, found] = await Promise.all([
         options.anywhere ? Promise.resolve({ containers: [], members: [] }) : readAll([home.container, ...home.also]),
-        home.search === undefined ? Promise.resolve([] as Member[]) : search(home.search),
+        home.search === undefined ? Promise.resolve([] as Member[]) : search(home.search, onPage),
       ])
     }
     catch (error) {
+      early?.end()
+      along.stop()
       // A remembered home that is gone: forget it and look it up once more.
       if (!lookAgain || options.remember === undefined || !(error instanceof LwsError) || error.status !== 404) throw error
       home.forget()
@@ -1257,31 +1326,26 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (container === undefined) return undefined
       return [...folderRows.values()].find(folder => folder.container === container)?.key ?? container
     }
-    /** The member read again, or what stopped it: `gone` when it left or is not of this shape, `unreadable` for now. */
-    const readMember = async (resource: string, known: Stored<T> | undefined): Promise<Entity<T> | 'unchanged' | 'gone' | 'unreadable'> => {
-      try {
-        return known === undefined || known.other ? await home.read(resource) : await home.readIfChanged(resource, known.etag)
-      }
-      catch (error) {
-        if (error instanceof ShapeMismatchError && error.code === 'unreadable') return 'unreadable'
-        if (error instanceof ShapeMismatchError || (error instanceof LwsError && error.status === 404)) return 'gone'
-        throw error
-      }
-    }
+    /** The member as it came with the search, or read again. */
+    const readMember = async (resource: string, known: Stored<T> | undefined): Promise<Reading> => along.readings.get(resource)
+      ?? along.inTurn(() => known === undefined || known.other ? home.read(resource) : home.readIfChanged(resource, known.etag))
+    const elsewhereOf = (resource: string): Pick<Stored<T>, 'elsewhere'> => !options.anywhere && !place.has(resource) ? { elsewhere: true } : { elsewhere: undefined }
     const unsent = notStored()
-    const arriving = haveAll ? undefined : arrivals(titled)
+    const arriving = haveAll ? undefined : early ?? arrivals(titled)
     // On a first load the newest come first: they are shown as they arrive, and are what a person looks for.
     const order = arriving === undefined ? [...modified] : [...modified].sort(([, a], [, b]) => (Date.parse(b) || 0) - (Date.parse(a) || 0))
     const fetched = await inParallel(order, async ([resource, stamp]): Promise<Stored<T> | undefined> => {
       const known = byResource.get(resource)
       const folder = folderKey(place.get(resource))
-      const elsewhere = !options.anywhere && !place.has(resource) ? { elsewhere: true as const } : { elsewhere: undefined }
+      const elsewhere = elsewhereOf(resource)
       const asItWas = (entry: Stored<T>): Stored<T> => ({ ...entry, ...(folder === undefined ? { folder: undefined } : { folder }), ...elsewhere })
       if (!binding.checkEach && known !== undefined && stamp !== '' && known.modified === stamp) return asItWas(known)
       const entity = await readMember(resource, known)
       // Not readable now: the row stays as it was, so a passing failure removes nothing; a new one waits.
       if (entity === 'unreadable') return known === undefined ? undefined : asItWas(known)
       if (entity === 'gone') return undefined
+      const shown = along.entries.get(resource)
+      if (shown !== undefined) return shown
       if (entity === 'unchanged') return { ...known!, modified: stamp, folder, ...elsewhere }
       const entry: Stored<T> = { key: known?.key ?? entity.id, resource, id: entity.id, etag: entity.etag, modified: stamp, folder, ...elsewhere, data: entity.data, rest: entity.rest }
       if (known === undefined && !unsent.some(row => alike(row, entity.data))) arriving?.add(entry)
@@ -1291,6 +1355,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       throw error
     })
     // On a first load what is left is shown once the write under way is done, not dropped and read again.
+    brought = true
     if (arriving !== undefined) await written()
     if (writes !== writesDone || running > 0) {
       // A write landed while this read ran, so the read may predate it. The next read shows what is stored. Rows of a
@@ -1308,7 +1373,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (entry === undefined) continue
       const key = seen.has(entry.key) ? entry.resource : entry.key
       seen.add(key)
-      next.push({ ...entry, key })
+      // One that came with the search was shown before the folder was listed.
+      next.push({ ...entry, key, ...elsewhereOf(entry.resource) })
     }
     const nextFolders: Folder[] = titled.map(folder => {
       const known = [...folderRows.values()].find(row => row.container === folder.container)
@@ -1332,6 +1398,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (closed) return
     reading ??= read()
       .catch((error: unknown) => {
+        // Nobody waits for what stopped because the sync closed.
+        if (closed) return
         if (error instanceof LwsError && error.status === 401) authRequired()
         throw error
       })
@@ -3329,6 +3397,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const close = () => {
     if (closed) return
     closed = true
+    closing.abort()
     if (timer !== undefined) clearInterval(timer)
     if (liveTimer !== undefined) clearTimeout(liveTimer)
     if (soon !== undefined) clearTimeout(soon)
