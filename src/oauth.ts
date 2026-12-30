@@ -3,7 +3,9 @@ const AS_WELL_KNOWN = ['/.well-known/oauth-authorization-server', '/.well-known/
 const PRM_WELL_KNOWN = '/.well-known/oauth-protected-resource'
 const MAX_NAME_LENGTH = 200
 /** The ID token claim that holds the persona's name. `name` is the name of whoever `sub` names. */
-const PERSONA_NAME_CLAIM = 'https://hypersona.app/ns/claims#persona_name'
+const PERSONA_NAME_CLAIM = 'https://hypersona.org/ns/claims#persona_name'
+/** The name the claim had before. A server that knows both sends both. */
+const EARLIER_PERSONA_NAME_CLAIM = 'https://hypersona.app/ns/claims#persona_name'
 /** A `sub` that names a person, `{issuer}/cid/o/{id}`, and so no persona. */
 const PERSON_SUBJECT = /\/cid\/o\/[^/?#]+$/u
 /** The server keeps a `login_hint` of at most this many characters. */
@@ -109,6 +111,8 @@ export interface IssuerMetadata {
   revocationEndpoint?: string
   /** The server lets the person pick several personas for an app that asks (`multiplePersonas`). */
   multiplePersonasSupported?: boolean
+  /** RFC 9396: the types of `authorization_details` the server reads, when it lists them. */
+  authorizationDetailsTypes?: string[]
 }
 
 /**
@@ -194,7 +198,7 @@ export interface Connection {
   storage: string
   /**
    * The name of the persona whose storage this is, when the server gave one. It comes from the ID token: the claim
-   * `https://hypersona.app/ns/claims#persona_name`, or `name` from a server that sends no such claim. When `subject`
+   * `https://hypersona.org/ns/claims#persona_name`, or `name` from a server that sends no such claim. When `subject`
    * names a person (`{issuer}/cid/o/{id}`), `name` is that person's and is never used: a persona without a name then
    * has none here. Text to show, not an identifier.
    */
@@ -406,7 +410,7 @@ export async function exchangeCode(options: ExchangeOptions): Promise<Token> {
 function grantedStorage(details: unknown, issuer: string): string | undefined {
   const granted = (Array.isArray(details) ? details as unknown[] : [])
     .map(detail => object(detail))
-    .filter(detail => detail.type === PERSONA_DATA)
+    .filter(detail => detail.type === PERSONA_DATA || detail.type === EARLIER_PERSONA_DATA)
   if (granted.length === 0) return undefined
   const roots = new Set<unknown>()
   for (const detail of granted) {
@@ -1884,6 +1888,7 @@ function checkIssuer(metadata: Record<string, unknown>, issuerUrl: string): Issu
     requireUrl(pushed, 'pushed authorization request endpoint')
   }
   const revocation = revocationEndpoint(metadata.revocation_endpoint, metadata.issuer)
+  const types = metadata.authorization_details_types_supported
   return {
     issuer: metadata.issuer,
     authorizationEndpoint: authorization,
@@ -1892,6 +1897,7 @@ function checkIssuer(metadata: Record<string, unknown>, issuerUrl: string): Issu
     ...(typeof pushed === 'string' ? { pushedAuthorizationRequestEndpoint: pushed } : {}),
     ...(revocation === undefined ? {} : { revocationEndpoint: revocation }),
     ...(metadata.multiple_personas_supported === true ? { multiplePersonasSupported: true } : {}),
+    ...(Array.isArray(types) ? { authorizationDetailsTypes: types.filter(text) } : {}),
   }
 }
 
@@ -1930,7 +1936,9 @@ async function revokeToken(options: { endpoint: string, clientId: string, token:
   }
 }
 
-const PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
+const PERSONA_DATA = 'https://hypersona.org/ns/rar#persona-data'
+/** The name the type had before. A server that does not list the new one reads only this. */
+const EARLIER_PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
 
 /**
  * Pushes the request (RFC 9126) with what the app asks for, and returns the address to send the
@@ -1953,8 +1961,9 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
   if (new Set(asked.map(item => item.purpose).filter(p => p !== undefined)).size > 1) {
     throw new TypeError('access gives more than one purpose: give the purpose on one entry, or the same purpose on each')
   }
+  const type = issuer.authorizationDetailsTypes?.includes(PERSONA_DATA) === true ? PERSONA_DATA : EARLIER_PERSONA_DATA
   const details = asked.map(item => ({
-    type: PERSONA_DATA,
+    type,
     datatypes: item.datatypes,
     actions: item.actions,
     ...(item.purpose === undefined ? {} : { purpose: item.purpose }),
@@ -2103,7 +2112,8 @@ function idTokenPersona(idToken: string, issuer: string | undefined, clientId: s
   }
   // Without the claim, `name` is the persona's only when the subject is the persona: a person's `name` is their own.
   const fallback = PERSON_SUBJECT.test(payload.sub) ? undefined : payload.name
-  const given = PERSONA_NAME_CLAIM in payload ? payload[PERSONA_NAME_CLAIM] : fallback
+  const claim = [PERSONA_NAME_CLAIM, EARLIER_PERSONA_NAME_CLAIM].find(one => one in payload)
+  const given = claim === undefined ? fallback : payload[claim]
   const name = shortName(given)
   return { subject: payload.sub, ...(name === undefined ? {} : { name }) }
 }

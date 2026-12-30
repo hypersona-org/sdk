@@ -325,6 +325,19 @@ describe('connecting without a resource (fake OP)', () => {
     expect(op.requests.some(r => r.url === SUBJECT)).toBe(false)
   })
 
+  it('takes the storage under either name of the type, and refuses two that differ', async () => {
+    const detail = (domain: string, persona = PERSONA) => ({ type: `https://hypersona.${domain}/ns/rar#persona-data`, locations: [`${BASE}/p/${persona}/`] })
+    for (const details of [[detail('org')], [detail('app')], [detail('org'), detail('app')]]) {
+      const op = new FakeOp({ details })
+      const s = blind(op)
+      await connect(op, s)
+      expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+      expect(op.requests.some(r => r.url === SUBJECT)).toBe(false)
+    }
+    const op = new FakeOp({ details: [detail('org'), detail('app', '0a6f2f0e-6b2e-4d59-8f0f-5a0e3b7c1d22')] })
+    await expect(connect(op, blind(op))).rejects.toMatchObject({ code: 'invalid_token_response' })
+  })
+
   it('asks the identifier document when the token response names no persona data', async () => {
     for (const details of [[], 'nonsense', [{ type: 'https://example.test/other', locations: ['https://elsewhere.test/'] }], [null]]) {
       const op = new FakeOp({ details })
@@ -408,6 +421,17 @@ describe('connecting without a resource (fake OP)', () => {
     }
   })
 
+  it('reads the persona name under hypersona.org first, and under its earlier name from a server that sends only that', async () => {
+    const now = 'https://hypersona.org/ns/claims#persona_name'
+    const before = 'https://hypersona.app/ns/claims#persona_name'
+    for (const [idClaims, name] of [[{ [now]: 'Work', [before]: 'Old' }, 'Work'], [{ [now]: 'Work' }, 'Work'], [{ [before]: 'Work' }, 'Work'], [{ [now]: null, [before]: 'Old' }, undefined]] as const) {
+      const op = new FakeOp({ idClaims: { name: 'Noor Example', ...idClaims } })
+      const s = blind(op)
+      await connect(op, s)
+      expect(s.connection()?.name).toBe(name)
+    }
+  })
+
   it('never takes the name of a person for the name of a persona that has none', async () => {
     const person = `${BASE}/cid/o/5d0c7a52-3f1b-4c8e-9a6d-2b7e4f1c8a90`
     const unnamed = new FakeOp({ subject: person, idClaims: { name: 'Noor Example' } })
@@ -465,6 +489,18 @@ describe('asking for kinds of data at Connect (fake OP)', () => {
     expect(form.has('resource')).toBe(false)
     await s.complete(op.authorize(request.href))
     expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+  })
+
+  it('names the type under hypersona.org only for a server that lists it', async () => {
+    const now = 'https://hypersona.org/ns/rar#persona-data'
+    const before = 'https://hypersona.app/ns/rar#persona-data'
+    for (const [detailsTypes, type] of [[[now, before], now], [[before], before], [undefined, before], ['nonsense', before], [[7, null], before]] as const) {
+      const op = new FakeOp({ par: true, detailsTypes })
+      const s = asking(op)
+      await s.start()
+      const form = new URLSearchParams(op.requests.find(r => r.url === `${BASE}/par`)?.body)
+      expect(JSON.parse(form.get('authorization_details') ?? '')).toMatchObject([{ type, datatypes: [TODO] }])
+    }
   })
 
   it('asks the same again for the app itself with whileAway, and needs access for it', async () => {

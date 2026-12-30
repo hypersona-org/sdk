@@ -64,6 +64,8 @@ export interface FakeOpOptions {
   details?: unknown
   /** Name a pushed authorization request endpoint in the metadata, or this value in its place. */
   par?: true | unknown
+  /** The types of `authorization_details` the metadata lists. No list when left out. */
+  detailsTypes?: unknown
   /** Make the pushed authorization request endpoint answer with this body and status. */
   parAnswer?: { status: number, body: unknown }
   /** Issue a refresh token with each access token, rotated once as on the real server. */
@@ -173,6 +175,7 @@ export class FakeOp {
         token_endpoint: `${BASE}/token`,
         ...(this.options.issParameter ? { authorization_response_iss_parameter_supported: true } : {}),
         ...(this.options.par === undefined ? {} : { pushed_authorization_request_endpoint: this.options.par === true ? `${BASE}/par` : this.options.par }),
+        ...(this.options.detailsTypes === undefined ? {} : { authorization_details_types_supported: this.options.detailsTypes }),
         ...(this.options.revocation === undefined ? {} : { revocation_endpoint: this.options.revocation === true ? `${BASE}/revoke` : this.options.revocation }),
         ...(this.options.personas === undefined || this.options.offersSeveral === false ? {} : { multiple_personas_supported: true }),
         code_challenge_methods_supported: this.options.withoutS256 ? ['plain'] : ['S256'],
