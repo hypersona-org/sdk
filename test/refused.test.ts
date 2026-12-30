@@ -3208,6 +3208,22 @@ describe('several refused changes that share a row (THU-1348)', () => {
       expect(saved()).toEqual(['Buy oat milk'])
     })
 
+    it('asks about a removal when someone changed what this app does not know', async () => {
+      const { synced, milkKey, eggsKey } = await changedElsewhere((page, key) => page.remove(key), { 'https://example.org/shelf': 'top' } as Partial<Todo>, true)
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(saved()).toEqual(['Buy oat milk', 'Eggs'])
+      expect(synced.conflict(eggsKey)?.kind).toBe('delete')
+    })
+
+    it('says so once when an earlier change of the deleted row waits too', async () => {
+      const { synced, milkKey, eggsKey } = await changedElsewhere(tick, 'gone', false, true, {}, (page, key) => page.update(key, { name: 'Old eggs' }))
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(saved()).toEqual(['Buy oat milk'])
+      expect(synced.failures()).toMatchObject([{ key: eggsKey, kind: 'update', status: 404 }])
+    })
+
     it('says so when the row was deleted elsewhere', async () => {
       const { synced, milkKey, eggsKey } = await changedElsewhere(tick, 'gone', true)
       synced.retry(milkKey)
