@@ -2213,9 +2213,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const over = Object.keys(mine).filter(name => open?.names?.includes(name) && isBefore(timeOf(open.times, name), timeOf(times, name)))
     if (over.length === 0) return
     if (leavesSome(key, over)) leaveToStored(key, over)
-    // The rest of the change is on its way, and says how the row is.
-    else if (queued.has(key)) refused.drop(forget(key))
-    else endsLater(key, () => cleared(key))
+    // While the rest of the change is on its way, that says how the row is.
+    else endsLater(key, () => queued.has(key) ? refused.drop(forget(key)) : cleared(key))
   }
 
   /**
@@ -2444,10 +2443,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         return await insertStored(home, key, mutation.modified, change)
       }
       key = await keyHere(home, key, mutation.original as Row<T>)
+      // Taken here for a removal too: one that becomes a question leaves the row, and its next change is an ordinary one.
+      const isRebased = rebase.delete(key)
       if (!stored.has(key) && mutation.type === 'delete') dropLater(key)
       if (mutation.type === 'delete') return await removeStored(home, key, asRemoved(mutation.original as Row<T>, removal, change.moved), change)
       if (!stored.has(key)) refuseWithInsert(mutation, change)
-      const isRebased = rebase.delete(key)
       const under = refusedUnder(key)
       if (isRebased && under.length === 0 && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>

@@ -3183,6 +3183,49 @@ describe('several refused changes that share a row (THU-1348)', () => {
       expect((await reload(synced)).failures()).toEqual([])
     })
 
+    it('sends the rest of an older batch once someone else chose the newest value', async () => {
+      const { synced, milkKey, eggsKey, stored } = await changedElsewhere(tickAndRename, undefined, true, true, {}, (page, key) => page.batch(() => {
+        page.update(key, { name: 'Old eggs' })
+        page.insert({ ...milk, name: 'Flour' })
+      }))
+      // They choose it once both batches were refused.
+      fake.update(synced.rows.get(eggsKey)!.resource!, JSON.stringify({ ...stored(), name: 'Six eggs' }))
+      await synced.refresh()
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(saved()).toEqual(['Buy oat milk', 'Flour', 'Six eggs'])
+      expect(synced.status(eggsKey)).toBe('synced')
+      expect(synced.failures()).toEqual([])
+    })
+
+    it('does not write over a later change of someone else after a removal that became a question', async () => {
+      let isOnline = true
+      const { synced, key } = await withRow({ onlineDetector: { ...online(), isOnline: () => isOnline } })
+      const address = synced.rows.get(key)!.resource!
+      const elsewhere = (values: Partial<Todo>) => fake.update(address, JSON.stringify({ ...JSON.parse(fake.resources.get(address)!.body), ...values }))
+      connection = body => body.includes('Old milk') ? 'refuse' : undefined
+      isOnline = false
+      synced.update(key, { name: 'Old milk' })
+      await pause(50)
+      synced.remove(key)
+      await pause(50)
+      elsewhere({ endTime: '2026-11-17T12:00:00.000Z' })
+      isOnline = true
+      synced.retryNow()
+      await until(() => synced.conflict(key)?.kind === 'delete', 'the question')
+      synced.dismiss(key)
+      await settled(synced)
+      isOnline = false
+      synced.update(key, { actionStatus: 'CompletedActionStatus' })
+      await pause(50)
+      elsewhere({ name: 'Goat milk' })
+      await synced.refresh()
+      isOnline = true
+      synced.retryNow()
+      await settled(synced)
+      expect(saved()).toEqual(['Goat milk'])
+    })
+
     it('leaves what else the older change wanted to the person', async () => {
       const mine = '2026-11-17T11:00:00.000Z', theirs = '2026-11-17T12:00:00.000Z'
       const { synced, milkKey, eggsKey, stored } = await changedElsewhere((page, key) => page.update(key, { name: 'Six eggs' }), { name: 'Six eggs', endTime: theirs }, true, true, undefined,
