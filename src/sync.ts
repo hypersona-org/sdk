@@ -636,8 +636,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * When none waits it starts from the clock again: another tab goes by the clock alone.
    */
   let lastCreated = 0
+  /** How many changes are on their way into the outbox: the executor counts one only once it is written. */
+  let arriving = 0
   const createLast = (change: OfflineTransaction) => {
-    if (started && unwritten.size === 0 && executor.getPendingCount() === 0) lastCreated = 0
+    if (started && unwritten.size + arriving === 0 && executor.getPendingCount() === 0) lastCreated = 0
     lastCreated = Math.max(change.createdAt.getTime(), lastCreated + 1)
     change.createdAt = new Date(lastCreated)
     // Its first try is now. The executor would wait until the clock says again what it said when the change was made.
@@ -1952,7 +1954,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (!started) await starting
       // The outbox may be cleared already: the change would stay in it.
       if (disconnecting) throw new NonRetriableError('This sync is disconnected')
-      if (executor.isOfflineEnabled) return inside.persistTransaction?.(change)
+      if (executor.isOfflineEnabled) {
+        arriving += 1
+        try {
+          return await inside.persistTransaction?.(change)
+        } finally {
+          arriving -= 1
+        }
+      }
       if (await leaving.get(change.id)) throw new NonRetriableError('This sync is closed')
       // Sent from here on: a later close must not leave it in an outbox as well.
       unwritten.delete(`tx:${change.id}`)
