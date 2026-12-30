@@ -7,7 +7,7 @@
  * The device copy is the person's own data in their browser. It is kept per server, persona and shape, and
  * `disconnect()` removes it with the outbox. It never holds a token.
  */
-import { createCollection } from '@tanstack/db'
+import { createCollection, getActiveTransaction } from '@tanstack/db'
 import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
 import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, OfflineTransactionAPI, OutboxManager, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
 import type { CreateOfflineTransactionOptions, LeaderElection, OfflineConfig, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
@@ -630,6 +630,56 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const ownChanges = new Set<string>()
 
   /**
+   * The latest change this page made or read from the outbox. The executor sends the changes in the order of their
+   * times, so the next one is later than every one that waits, also when the device's clock was set back (THU-1407).
+   * When none waits it starts from the clock again: another tab goes by the clock alone.
+   */
+  let lastCreated = 0
+  const createLast = (change: OfflineTransaction) => {
+    if (started && unwritten.size === 0 && executor.getPendingCount() === 0) lastCreated = 0
+    lastCreated = Math.max(change.createdAt.getTime(), lastCreated + 1)
+    change.createdAt = new Date(lastCreated)
+    // Its first try is now. The executor would wait until the clock says again what it said when the change was made.
+    change.nextAttemptAt = 0
+    // Nor should it wait for one before it that failed, whose next try is now as far away as the clock went back.
+    if (isSetBack()) executor.getOnlineDetector().notifyOnline()
+  }
+  /** How far the clock of the device is ahead of the time that passed since the page opened. */
+  let ahead = Date.now() - performance.now()
+  /** Whether the clock was set back since this was last asked. */
+  const isSetBack = () => {
+    const was = ahead
+    ahead = Date.now() - performance.now()
+    return ahead < was - 1000
+  }
+  /** The latest that the clock said when a change came on the screen, made here or read from the outbox. */
+  let lastShown = 0
+  const clockNow = () => lastShown = Math.max(lastShown, Date.now())
+  /** TanStack DB shows the changes that wait on top of each other by their times: this one on top of every one there is. */
+  const showOnTop = () => {
+    const shown = getActiveTransaction()
+    if (shown !== undefined) shown.createdAt = new Date(clockNow())
+  }
+  /** The latest time a person's change has here: what they change next is newer, whatever the clock says. */
+  let lastMade = 0
+  const madeNow = () => lastMade = Math.max(Date.now(), lastMade + 1)
+  const noteMade = ({ made = 0 }: Times) => {
+    lastMade = Math.max(lastMade, made)
+  }
+
+  /** Notes the times of the changes the outbox holds. A row shows once they are read, so what is made here comes after. */
+  const noteTimes = (changes: OfflineTransaction[]) => {
+    changes.forEach(({ createdAt, metadata }) => {
+      const { mades = [] } = (metadata ?? {}) as { mades?: number[] }
+      lastCreated = Math.max(lastCreated, createdAt.getTime())
+      mades.forEach(made => noteMade({ made }))
+    })
+    // The executor puts them on the screen right after this.
+    clockNow()
+    queueMicrotask(clockNow)
+  }
+
+  /**
    * The changes the outbox holds, as this page shows them. One that an earlier page or a closed tab made can name a row
    * by the key it had before it was stored. When this page has the row by its address, it would show twice: the change
    * names it that way too. Not while its create waits as well: that one makes the row under its first key here.
@@ -637,6 +687,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * change keeps the pair of them.
    */
   const takenOver = (changes: OfflineTransaction[]): OfflineTransaction[] => {
+    noteTimes(changes)
     const isUnder = (change: OfflineTransaction) => `tx:${change.id}`
     const made = new Set(changes.flatMap(change => change.mutations.filter(mutation => mutation.type === 'insert').map(mutation => String(mutation.key))))
     return inOrder(changes).map((change) => {
@@ -1800,6 +1851,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const showKept = (entry: Kept<T>, waiting: OfflineTransaction[]) => {
     const addresses = new Map(entry.addresses)
+    entry.later?.forEach(noteMade)
     // Where to find a row or folder that what is made again names.
     addresses.forEach((address, key) => firstKeys.set(key, address))
     // Those of the changes that were not sent name rows that are on no list of failures. A row that this tab is still
@@ -1870,6 +1922,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const inside = executor as unknown as { persistTransaction?: (change: OfflineTransaction) => Promise<void> }
     if ((started && !executor.isOfflineEnabled) || typeof inside.persistTransaction !== 'function') return executor.createOfflineTransaction(whole)
     return new OfflineTransactionAPI(whole, mutate, async (change) => {
+      createLast(change)
       unwritten.set(`tx:${change.id}`, change)
       if (!started) await starting
       // The outbox may be cleared already: the change would stay in it.
@@ -2975,10 +3028,6 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return { ...(held !== undefined && (isStored || decided) ? { etag: held.etag } : {}), ...(before === undefined ? {} : { before }) }
   }
 
-  /** Later than every change before it on this page, also those of the same millisecond. */
-  let lastMade = 0
-  const madeNow = () => lastMade = Math.max(Date.now(), lastMade + 1)
-
   const transact = (given: string[], change: (keys: string[]) => void, { retries = 1, replaces = [], idempotencyKey, ids, creates, mades, besides = [], decided }: Again = {}) => {
     if (closed) throw new Error('This sync is closed')
     if (batched !== undefined) {
@@ -2993,7 +3042,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const places: number[] = []
     const eaches: [number, Record<string, number>][] = []
     const transaction = offlineTransaction({ metadata: { addresses, replaces, removals, mades: places, eaches, order: ordered++, ...(ids === undefined ? {} : { ids }), ...(creates === undefined ? {} : { creates }) }, ...(idempotencyKey === undefined ? {} : { idempotencyKey }) })
-    const { mutations } = transaction.mutate(() => change(given))
+    const { mutations } = transaction.mutate(() => {
+      showOnTop()
+      change(given)
+    })
     const changed = new Set(mutations.map(mutation => String(mutation.key)))
     // Not a row that a batch adds and removes again, or one that stays as it was: nothing of it is sent (THU-1342).
     // A batch can name a row more than once, and still sends one change of it.
