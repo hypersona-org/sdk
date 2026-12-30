@@ -12,9 +12,10 @@ import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
 import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, OfflineTransactionAPI, OutboxManager, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
 import type { CreateOfflineTransactionOptions, LeaderElection, OfflineConfig, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
-import { ClientViolationError, ContainerLostError, NESTED, inParallel, restFor } from './client.js'
+import { ClientViolationError, ContainerLostError, NESTED, PARALLEL, inParallel, restFor } from './client.js'
 import { LwsError } from './lws.js'
 import type { DocumentsPage, Fetched, Member, StorageNotification } from './lws.js'
+import { Turns } from './related.js'
 import type { ShapeBinding } from './shape.js'
 import { ShapeMismatchError } from './shape.js'
 import type { FileData, FileKind } from './files.js'
@@ -207,8 +208,8 @@ export interface SyncOptions<T> {
 
 export interface Synced<T> {
   /**
-   * The rows, for `useLiveQuery` and other TanStack DB queries. On a device with no copy yet they come in as they are
-   * read, the last changed first, before `ready` resolves.
+   * The rows, for `useLiveQuery` and other TanStack DB queries. On a device with no copy yet they show as they
+   * arrive, before `ready` resolves. Kinds arrive in the order the app opens them.
    */
   readonly rows: DbCollection<Row<T>, string>
   /** The folders, when `folders` is set. */
@@ -1252,8 +1253,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const readings = new Map<string, Promise<Reading>>()
     /** The rows that were given to be shown, which keep the key they get there. */
     const entries = new Map<string, Stored<T>>()
+    // A document can still need a request, as a file does for its metadata: over all pages no more at once than elsewhere.
+    const turns = new Turns(PARALLEL)
+    const stopped = new AbortController()
+    const inTurn = (entity: () => Promise<Entity<T> | 'unchanged'>): Promise<Reading> => readable(turns.run(0, () => {
+      stopped.signal.throwIfAborted()
+      closing.signal.throwIfAborted()
+      return entity()
+    }))
     const take = async (member: Member, fetched: Fetched) => {
-      const reading = readable(home.readFetched(member.id, fetched))
+      const reading = inTurn(() => home.readFetched(member.id, fetched))
       readings.set(member.id, reading)
       const entity = await reading
       if (arriving === undefined || typeof entity === 'string') return
@@ -1269,7 +1278,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         if (fetched !== undefined) take(member, fetched).catch(() => undefined)
       }
     }
-    return { readings, entries, onPage }
+    return { readings, entries, onPage, inTurn, stop: () => stopped.abort() }
   }
 
   const read = async (lookAgain = true): Promise<void> => {
@@ -1291,6 +1300,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
     catch (error) {
       early?.end()
+      along.stop()
       // A remembered home that is gone: forget it and look it up once more.
       if (!lookAgain || options.remember === undefined || !(error instanceof LwsError) || error.status !== 404) throw error
       home.forget()
@@ -1318,7 +1328,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
     /** The member as it came with the search, or read again. */
     const readMember = async (resource: string, known: Stored<T> | undefined): Promise<Reading> => along.readings.get(resource)
-      ?? readable(known === undefined || known.other ? home.read(resource) : home.readIfChanged(resource, known.etag))
+      ?? along.inTurn(() => known === undefined || known.other ? home.read(resource) : home.readIfChanged(resource, known.etag))
     const elsewhereOf = (resource: string): Pick<Stored<T>, 'elsewhere'> => !options.anywhere && !place.has(resource) ? { elsewhere: true } : { elsewhere: undefined }
     const unsent = notStored()
     const arriving = haveAll ? undefined : early ?? arrivals(titled)

@@ -1096,7 +1096,7 @@ export async function findOrCreateContainer(lws: Lws, root: string, title: strin
 }
 
 /** At most this many requests of one batch are in flight at once, so a long listing does not flood the server. */
-const PARALLEL = 6
+export const PARALLEL = 6
 
 /**
  * Reads each document the listing or search `look` finds, without the ones `skips` leaves out. A document that answers

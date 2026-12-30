@@ -130,7 +130,10 @@ export interface DocumentsPage {
 export interface DocumentSearch {
   /** Called with each page as it arrives. */
   onPage?: (page: DocumentsPage) => void
-  /** Only two such searches run at once. Of those that wait, the one with the lowest `order` goes first. */
+  /**
+   * Only two such searches run at once, for as long as the server sends documents. Of those that wait, the one with the
+   * lowest `order` goes first.
+   */
   order?: number
   /** Ends the wait for a busy server. */
   signal?: AbortSignal
@@ -228,7 +231,10 @@ function idempotent(headers: Headers, key: string | undefined): void {
 export class Lws {
   private readonly fetch: Fetch
   private readonly documentTurns = new Turns(DOCUMENT_PLACES)
-  /** Set once an answer with documents did not come through. From then on searches bring none, so each is read by itself. */
+  /**
+   * Set once the server answered without documents, or an answer with them did not come through. From then on searches
+   * ask for none, so each is read by itself.
+   */
   private withoutDocuments = false
 
   constructor(fetchImpl: Fetch = (...args) => fetch(...args)) {
@@ -433,16 +439,23 @@ export class Lws {
     }
     catch (error) {
       if (!(error instanceof LwsError) || error.status !== 429) throw error
-      this.withoutDocuments = true
+      this.askNoDocuments()
       return undefined
     }
+    if (boundaryOf(response.headers.get('Content-Type') ?? '') === undefined) this.askNoDocuments()
     try {
       return { page: await documentsPage(response), next: links(response.headers, 'next')[0] }
     }
     catch {
-      this.withoutDocuments = true
+      this.askNoDocuments()
       return undefined
     }
+  }
+
+  /** The turns are for answers with documents only: ordinary pages go out at once, as any other search. */
+  private askNoDocuments(): void {
+    this.withoutDocuments = true
+    this.documentTurns.open()
   }
 
   private async pageAlone(url: string, init: SearchInit): Promise<Found> {

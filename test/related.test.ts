@@ -57,6 +57,23 @@ describe('turns', () => {
     expect(began).toEqual([5, 4, 1, 2, 3])
   })
 
+  it('lets all of them go once it is open', async () => {
+    const turns = new Turns(1)
+    const began: number[] = []
+    const work = (order: number) => turns.run(order, () => {
+      began.push(order)
+      return new Promise<void>(() => undefined)
+    })
+    void work(1)
+    void work(2)
+    void work(3)
+    expect(began).toEqual([1])
+    turns.open()
+    void work(4)
+    await new Promise(resolve => setTimeout(resolve))
+    expect([...began].sort()).toEqual([1, 2, 3, 4])
+  })
+
   it('gives the place of one that failed to the next', async () => {
     const turns = new Turns(1)
     const failed = turns.run(0, () => Promise.reject(new Error('no')))

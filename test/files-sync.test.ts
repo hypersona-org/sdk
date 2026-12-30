@@ -491,6 +491,8 @@ describe('files of a kind, synced (fixture server)', () => {
     fake.searchDocuments = true
     const before = fake.requests.length
 
+    // A client that got an ordinary page asks for no documents again, so this is another one.
+    client = createClient({ base: BASE, persona: PERSONA, fetch: fake.fetch })
     const again = openFileSync(client, documentKind, { ...settings(), container: 'Docs' })
     open.push(again as Synced<unknown>)
     await again.ready
@@ -498,6 +500,32 @@ describe('files of a kind, synced (fixture server)', () => {
     const read = fake.requests.slice(before).filter(request => request.method === 'GET').map(request => request.url)
     expect(read).toContain(`${resource}/meta`)
     expect(read).not.toContain(resource)
+  })
+
+  it('keeps few requests open at once while whole pages come along (THU-1209)', async () => {
+    const folder = fake.folder('Docs')
+    const made = Array.from({ length: 60 }, (_, i) => fake.add({ kind: 'data', parent: folder, body: `# Page ${i}`, mediaType: 'text/markdown', conformsTo: [DOCUMENT] }))
+    for (const resource of made) fake.resources.get(`${resource}/meta`)!.body = `<${resource}> <http://purl.org/dc/terms/conformsTo> <${DOCUMENT}> .\n`
+    for (const missing of made.slice(0, 20)) fake.leftOut.add(missing)
+    fake.searchDocuments = true
+    let now = 0
+    let most = 0
+    const counted = createClient({
+      base: BASE,
+      persona: PERSONA,
+      fetch: async (input, init) => {
+        const counts = made.some(resource => String(input instanceof Request ? input.url : input).startsWith(resource))
+        if (counts) most = Math.max(most, ++now)
+        await new Promise(resolve => setTimeout(resolve, 2))
+        if (counts) now--
+        return fake.fetch(input, init)
+      },
+    })
+    const synced = openFileSync(counted, documentKind, { ...settings(), container: 'Docs' })
+    open.push(synced as Synced<unknown>)
+    await synced.ready
+    expect(synced.rows.size).toBe(60)
+    expect(most).toBe(6)
   })
 
   it('merges a title changed elsewhere with text changed here', async () => {

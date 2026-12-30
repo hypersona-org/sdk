@@ -65,16 +65,24 @@ function headersOf(head: string): Headers | undefined {
   }
 }
 
-/** Lets at most `places` run at once. Of those that wait, the one with the lowest `order` goes first. */
+/** Lets at most `places` run at once, until `open`. Of those that wait, the one with the lowest `order` goes first. */
 export class Turns {
   private free: number
+  private isOpen = false
   private readonly waiting: { order: number, go: () => void }[] = []
 
   constructor(places: number) {
     this.free = places
   }
 
+  /** Nobody waits from now on, those that already do included. */
+  open(): void {
+    this.isOpen = true
+    for (const { go } of this.waiting.splice(0)) go()
+  }
+
   async run<R>(order: number, work: () => Promise<R>): Promise<R> {
+    if (this.isOpen) return work()
     if (this.free > 0) this.free--
     else await new Promise<void>(go => this.waiting.push({ order, go }))
     try {

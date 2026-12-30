@@ -442,6 +442,22 @@ describe('authors', () => {
     expect([...pages[0]!.documents].map(([address, document]) => [address, document.text, document.etag])).toEqual([[`${BASE}/r/1`, 'first', '"1"']])
   })
 
+  it('lets no search wait for another once the server answers without documents', async () => {
+    const answers: (() => void)[] = []
+    const asked: string[] = []
+    const lws = new Lws(async (input, init) => {
+      asked.push(`${new URL(String(input)).search} ${(new Headers(init?.headers).get('Accept') ?? '').startsWith('multipart/related') ? 'documents' : 'page'}`)
+      await new Promise<void>(resolve => answers.push(resolve))
+      return Response.json({ items: [] })
+    })
+    const all = [1, 2, 3, 4, 5].map(kind => lws.searchDocuments(`${BASE}/search?${kind}`, {}, { order: kind }))
+    await vi.waitFor(() => expect(asked).toEqual(['?1 documents', '?2 documents']))
+    answers[0]!()
+    await vi.waitFor(() => expect(asked.slice(2)).toEqual(['?3 page', '?4 page', '?5 page']))
+    answers.forEach(answer => answer())
+    await Promise.all(all)
+  })
+
   it('asks for the page alone when an answer with documents cannot be read or the server stays busy, from then on', async () => {
     const page = { items: [{ id: `${BASE}/r/1`, type: 'DataResource' }] }
     const unreadable = () => new Response('--b\r\nContent-Length: 900\r\n\r\n{', { headers: { 'Content-Type': 'multipart/related; boundary=b' } })
