@@ -468,6 +468,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let home: Promise<Collection<T>> | undefined
   let writesDone = 0
   let running = 0
+  /** Whether a read waits for the writes under way. */
+  let readsAfter = false
   let closed = false
   /** Aborted when the sync closes. */
   const closing = new AbortController()
@@ -1265,6 +1267,22 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return written()
   }
 
+  /**
+   * Reads again once the writes under way are done. A read that ends while one is being sent is set aside, so reading
+   * at once would ask the server for everything over and over for as long as that write takes.
+   */
+  const readAfterWrites = (): void => {
+    if (readsAfter) return
+    readsAfter = true
+    void written().then(() => {
+      // Not before the read that asked for this one has ended: until then, a new one is that same one.
+      setTimeout(() => {
+        readsAfter = false
+        void refresh().catch(() => undefined)
+      }, 0)
+    })
+  }
+
   /** Rows shown before `added` whose references name one of them, to show its key where they had its address. */
   const pointingAt = (added: Stored<T>[]): { type: 'update', row: Row<T> }[] => {
     const rekeyed = new Set(added.filter(entry => entry.key !== entry.resource).map(entry => entry.resource))
@@ -1415,7 +1433,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // A write landed while this read ran, so the read may predate it. The next read shows what is stored. Rows of a
       // first load that no write can have touched yet stay, so the next read does not start over.
       arriving?.end()
-      setTimeout(() => void refresh().catch(() => undefined), 0)
+      readAfterWrites()
       return
     }
     // What is left goes in the same way, so that every row keeps the key it was first shown with.
@@ -3469,7 +3487,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     })
     const changed = new Map(read.filter(([, entry]) => entry !== undefined) as [string, Stored<T> | 'gone'][])
     if (changed.size === 0 || closed) return
-    if (writes !== writesDone || running > 0) return refresh()
+    if (writes !== writesDone || running > 0) return readAfterWrites()
     const rowsNow = [...stored.values()].flatMap(entry => {
       const next = changed.get(entry.resource)
       if (next === 'gone') return []
