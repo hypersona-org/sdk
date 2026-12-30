@@ -41,7 +41,7 @@ export default defineConfig(
   },
   {
     // Plain scripts and tool config sit outside the TypeScript projects: lint them without type information.
-    files: ['**/*.{js,mjs}', 'vitest.config.ts'],
+    files: ['**/*.{js,mjs}', 'vitest*.config.ts'],
     extends: [tseslint.configs.disableTypeChecked],
     languageOptions: { globals: globals.node, parserOptions: { projectService: false } },
   },

@@ -1,0 +1,43 @@
+name: Random histories
+
+# A long round of new random histories of offline sync, each night on main (DEVELOPING.md, "Random histories"). `npm
+# test` plays a fixed set in CI. A run that fails prints the seed of a history that loses a change.
+# Fixtures only: no live server, no OAuth. GitHub-hosted runner, as in ci.yml: this repository is public.
+
+on:
+  schedule:
+    - cron: '17 2 * * *'
+  workflow_dispatch:
+    inputs:
+      count:
+        description: How many histories of each program
+        default: '2000'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: histories-${{ github.ref }}
+
+jobs:
+  histories:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        part: [1, 2, 3, 4, 5, 6, 7, 8]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24.20.0'
+          cache: npm
+      - run: npm ci --ignore-scripts
+      - run: npm run histories
+        env:
+          COUNT: ${{ inputs.count || '2000' }}
+          PART: ${{ matrix.part }}/8
+          NODE_OPTIONS: --max-old-space-size=8192

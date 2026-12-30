@@ -23,6 +23,7 @@ The demo apps (Folio, Chronicle, Recall, Pulse, the to-do and cookbook demos) an
 ```bash
 npm ci
 npm test               # typecheck, lint, build, vitest with coverage, plain-JS import, tarball contents
+npm run histories      # a long round of random histories of offline sync (DEVELOPING.md); npm test plays a fixed set
 npm run generate       # rewrite src/generated/; CI fails when it changes anything
 npm run generate:support  # rewrite the table in SHAPE-FEATURES.md
 ```
