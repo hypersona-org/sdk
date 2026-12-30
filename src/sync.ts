@@ -24,7 +24,7 @@ import { forgetOtherVersions, syncName, takeOverOtherVersions } from './earlier-
 import type { SyncParts } from './earlier-versions.js'
 import { liveStream, longer, refuses } from './live.js'
 import type { Listener } from './live.js'
-import { RefusedChanges, fromPatch, joinedTimes, lessOf, timeOf, timesOf, toPatch } from './refused.js'
+import { RefusedChanges, fromPatch, joinedTimes, lessOf, namedAgain, timeOf, timesOf, toPatch } from './refused.js'
 import type { About, Create, Kept, KeptKey, Later, Redo, Removal, Times } from './refused.js'
 import { StoredRows } from './stored-rows.js'
 import { TabOutbox, leaderName, scoped, sequentially } from './tab-outbox.js'
@@ -442,7 +442,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const aliases = new Map<string, string>()
   /** A key that is still in use here is the current one: another tab's copy can name the new key first (THU-1233). */
   const current = (key: string): string => (stored.has(key) || folderRows.has(key) ? key : aliases.get(key) ?? key)
-  /** The addresses that changes in the outbox carry for the first keys they name, when another tab made the row. */
+  /** The addresses that changes in the outbox, and refused ones, carry for the first keys they name. */
   const firstKeys = new Map<string, string>()
   const addressOf = (key: string): string | undefined => firstKeys.get(key) ?? tabOutbox?.addressOf(key)
   /** The changes of earlier pages and closed tabs that this one sends, by where the outbox has them, with the keys they name. */
@@ -1534,6 +1534,22 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return etags.length === 0 ? {} : { etags: Object.fromEntries(etags) }
   }
 
+  /**
+   * Keeps the address of a row or folder that was just stored with the refused changes that name it by the key it had
+   * before. The page can close before the device copy has it, and the next one would not find it (THU-1372).
+   */
+  const keepInRefused = async (key: string, address: string): Promise<void> => {
+    const names = ({ redo, later = [], addresses }: Kept<T>) => namedAgain([...redo, ...later.map(one => one.redo)]).includes(key) && !addresses.some(([known]) => known === key)
+    const here = [...[...failures.values()].map(({ kept }) => kept), ...[...hidden.values()].flat().flatMap(({ failed }) => (failed === undefined ? [] : [failed.kept]))]
+    const entries = new Set(here.filter(names))
+    if (entries.size === 0) return
+    entries.forEach((kept) => {
+      kept.addresses = [...kept.addresses, [key, address]]
+      refused.change(kept.id, entry => (names(entry) ? { ...entry, addresses: [...entry.addresses, [key, address]] } : entry))
+    })
+    await refused.settled()
+  }
+
   /** Marks writes as failed and keeps them on the device, with what `retry` sends for them together. */
   const record = (writes: FailedWrite<T>[], redo: Redo<T>[], change?: Change, later = laterOf(change?.after ?? []), times = timesOf(change ?? {})) => {
     const keys = writes.map(write => write.key)
@@ -1541,7 +1557,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // Two tabs that were refused the same request keep one entry, and a retry of it is again the same request.
     const id = change === undefined || change.idempotencyKey.length > LONGEST_KEY ? crypto.randomUUID() : change.idempotencyKey
     keys.forEach(key => ending.delete(key))
-    const kept: Kept<T> = { id, failures: writes, redo, ...(later.length === 0 ? {} : { later }), addresses: [...addressesOf(keys), ...addressesIn(mutationsOf(change?.after))],
+    const kept: Kept<T> = { id, failures: writes, redo, ...(later.length === 0 ? {} : { later }), addresses: [...addressesOf(keys), ...addressesIn(mutationsOf(change?.after)), ...namedAgain(redo).flatMap(knownAddress)],
       ...(change === undefined ? {} : { change: change.id }), ...times, ...etagsOf(redo) }
     writes.forEach(failure => failures.set(failure.key, { failure, kept }))
     refused.put(kept, replaced)
@@ -1689,8 +1705,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const showKept = (entry: Kept<T>, waiting: OfflineTransaction[]) => {
     const addresses = new Map(entry.addresses)
-    // Those of the changes that were not sent name rows that are on no list of failures.
-    if (entry.later !== undefined) addresses.forEach((_, key) => keptKeyHere(key, addresses))
+    // Where to find a row or folder that what is made again names.
+    addresses.forEach((address, key) => firstKeys.set(key, address))
+    // Those of the changes that were not sent name rows that are on no list of failures. A row that this tab is still
+    // storing itself is on the screen by its first key, and keeps that until it is.
+    if (entry.later !== undefined) addresses.forEach((_, key) => rows.has(key) || folders.has(key) || keptKeyHere(key, addresses))
     // One that is shown already may have changed in the tab that has it.
     const known = (key: string) => failures.get(key)?.kept.id === entry.id || conflicts.get(key)?.at[0] === entry.id
     const free = (key: string) => known(key) || (!failures.has(key) && !conflicts.has(key) && !statuses.has(key) && !queued.has(key))
@@ -2170,6 +2189,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     cleared(folder.key)
     saveSoon()
     tabOutbox?.noteStored(folder.key, made.container)
+    await keepInRefused(folder.key, made.container)
     if (queued.size > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(folder.key, made.container)
   }
 
@@ -2468,6 +2488,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     cleared(key)
     showTwins()
     tabOutbox?.noteStored(key, entity.resource)
+    await keepInRefused(key, entity.resource)
     if (first || gone.has(entity)) wholeRows.add(key)
     // With the rest still to send, a later page has to know that it is stored: its try can be refused.
     if (!wholeRows.has(key) || queued.size > 1 || (queued.get(key) ?? 0) > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(key, entity.resource)
@@ -2774,10 +2795,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * The addresses of the stored rows and folders these changes name by the key they had before. Another tab may send
    * the changes, after this one closed, and does not know those keys.
    */
-  const addressesIn = (mutations: PendingMutation[]): [string, string][] => namedIn(mutations).flatMap((key) => {
+  const addressesIn = (mutations: PendingMutation[]): [string, string][] => namedIn(mutations).flatMap(knownAddress)
+  const knownAddress = (key: string): [string, string][] => {
     const address = stored.get(current(key))?.resource ?? folderRows.get(current(key))?.container ?? addressOf(key)
     return address === undefined ? [] : [[key, address]]
-  })
+  }
 
   /** The rows and folders these changes name by the key they had before they were stored. */
   const namedIn = (mutations: PendingMutation[]): string[] => {
