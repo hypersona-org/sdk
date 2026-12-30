@@ -3,7 +3,8 @@ import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/o
 import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
 import { openSync } from '../src/sync.js'
-import type { DeviceStore, Synced, SyncOptions } from '../src/sync.js'
+import type { DeviceStore, Row, Synced, SyncOptions } from '../src/sync.js'
+import type { Kept, Later } from '../src/refused.js'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
 import { BASE, FakeHypersona, PERSONA } from './fake-hypersona.js'
@@ -16,7 +17,7 @@ const milk: Todo = { name: 'Buy milk', actionStatus: 'PotentialActionStatus', da
 const TOO_LONG = 'The name is too long for this shape'
 
 class MemoryStore {
-  readonly values = new Map<string, string>()
+  values = new Map<string, string>()
   get = async (key: string) => this.values.get(key) ?? null
   set = async (key: string, value: string) => void this.values.set(key, value)
   delete = async (key: string) => void this.values.delete(key)
@@ -1193,6 +1194,560 @@ describe('refused changes and the other tabs', () => {
     expect(saved()).toEqual(['Buy milk'])
     expect([first, other].map(one => [names(one), one.failures()])).toEqual([[['Buy milk'], []], [['Buy milk'], []]])
     expect(refusedKeys()).toEqual([])
+  })
+
+  describe('a new row that a try stores while another one is refused (THU-1340)', () => {
+    /** Lets the tabs try again until nothing waits for the person. */
+    const tryAll = async (...tabs: Synced<Todo>[]) => {
+      for (let turn = 0; turn < 10 && tabs.some(one => one.failures().length > 0); turn++) {
+        tabs.forEach(one => one.failures().forEach(failure => one.retry(failure.key)))
+        await until(() => tabs.every(one => one.pending() === 0), 'the writes')
+        await pause(150)
+      }
+      expect(tabs.map(one => one.failures())).toEqual(tabs.map(() => []))
+    }
+    /** What a page left refused, as a later page finds it. */
+    const left = () => JSON.parse(device.values.get(refusedKeys()[0]!)!) as { refused: Kept<Todo>[] }
+
+    it('is stored once when the refused tab tries again', async () => {
+      const [first, other] = [tab(), tab()]
+      await Promise.all([first.ready, other.ready])
+      refuse('POST')
+      const row = first.insert(milk)
+      await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+      await pause(100)
+      const copy = new Map(device.values)
+      allow()
+      let sent = 0
+      connection = body => body.includes('Buy milk') && ++sent === 1 ? 'refuse' : undefined
+      first.retry(row.key)
+      other.retry(row.key)
+      await until(() => sent === 2 && first.pending() === 0 && other.pending() === 0, 'both tries')
+      await pause(200)
+      // The pages died before the device copy said where the row is.
+      first.close()
+      other.close()
+      await pause(50)
+      const kept = left()
+      kept.refused[0]!.addresses = []
+      device.values = copy.set(refusedKeys()[0]!, JSON.stringify(kept))
+      const later = tab()
+      await later.ready
+      expect(later.failures().map(({ key }) => key)).toEqual([row.key])
+      await tryAll(later)
+      expect(saved()).toEqual(['Buy milk'])
+      expect(names(later)).toEqual(['Buy milk'])
+    })
+
+    it('is stored once when a page that died still had a try waiting', async () => {
+      const [first, other] = [tab(), tab()]
+      await Promise.all([first.ready, other.ready])
+      refuse('POST')
+      const row = first.insert(milk)
+      await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+      await pause(100)
+      const kept = new Map(device.values)
+      fake.offline = true
+      first.retry(row.key)
+      await pause(50)
+      const waiting = new Map(outbox.values)
+      first.close()
+      other.close()
+      await pause(50)
+      // Another tab had the refused row too: it sent it, was refused again, and sent it once more.
+      outbox.values.clear()
+      device.values = kept
+      fake.offline = false
+      const second = tab()
+      await until(() => second.failures().length === 1, 'the refusal')
+      second.retry(row.key)
+      await until(() => second.pending() === 0 && second.failures().length === 1, 'the next refusal')
+      allow()
+      await tryAll(second)
+      expect(saved()).toEqual(['Buy milk'])
+      second.close()
+      await pause(50)
+      waiting.forEach((value, key) => outbox.values.set(key, value))
+      const last = tab()
+      await last.ready
+      await until(() => last.pending() === 0 && [...outbox.values.keys()].length === 0, 'what waited')
+      expect(saved()).toEqual(['Buy milk'])
+      expect(names(last)).toEqual(['Buy milk'])
+    })
+
+    /** The answer to an insert is lost, the next try is refused, and the row was changed in between. */
+    const changedSince = async () => {
+      const synced = tab()
+      await synced.ready
+      connection = body => body.includes('Buy milk') ? 'lose' : undefined
+      const { key } = synced.insert(milk)
+      synced.update(key, { name: 'Buy oat milk' })
+      await until(() => saved().length === 1, 'the row at the server')
+      await pause(50)
+      connection = body => body.includes('milk') ? 'refuse' : undefined
+      synced.retryNow()
+      await failed(synced, key)
+      await pause(50)
+      expect(synced.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
+      return { synced, key }
+    }
+
+    it('gets the change that was made to it since', async () => {
+      const { synced, key } = await changedSince()
+      connection = undefined
+      const next = await reload(synced)
+      next.retry(next.currentKey(key))
+      await until(() => next.pending() === 0 && saved().includes('Buy oat milk'), 'the write')
+      await pause(100)
+      expect(saved()).toEqual(['Buy oat milk'])
+      expect(next.failures()).toEqual([])
+      expect(names(next)).toEqual(['Buy oat milk'])
+      expect(refusedKeys()).toEqual([])
+    })
+
+    it('keeps a change that is refused on a row that is stored, as a change', async () => {
+      const { synced, key } = await changedSince()
+      connection = undefined
+      refuse('PUT')
+      synced.retry(key)
+      await until(() => synced.failures()[0]?.kind === 'update', 'the refusal of the change')
+      expect(names(synced)).toEqual(['Buy milk'])
+      expect(synced.failures()).toMatchObject([{ detail: TOO_LONG, wanted: { data: { name: 'Buy oat milk' } } }])
+      allow()
+      await tryAll(synced)
+      expect(saved()).toEqual(['Buy oat milk'])
+    })
+
+    it('sends only the change when the row is known to be stored', async () => {
+      const { synced } = await changedSince()
+      connection = undefined
+      synced.close()
+      await pause(50)
+      const [address] = documents()[0]!
+      const kept = left()
+      kept.refused[0]!.addresses = [[kept.refused[0]!.failures[0]!.key, address]]
+      device.values.set(refusedKeys()[0]!, JSON.stringify(kept))
+      const next = tab()
+      await next.ready
+      const { requests } = fake
+      requests.splice(0)
+      await tryAll(next)
+      expect(requests.filter(({ method }) => method === 'POST')).toEqual([])
+      expect(saved()).toEqual(['Buy oat milk'])
+    })
+
+    it('is sent with the change made to it, when an earlier SDK left it with the rest of a batch', async () => {
+      const synced = tab()
+      await synced.ready
+      connection = body => body.includes('bread') ? 'refuse' : undefined
+      let eggs = ''
+      synced.batch(() => {
+        synced.insert({ ...milk, name: 'bread' })
+        eggs = synced.insert({ ...milk, name: 'eggs' }).key
+      })
+      synced.update(eggs, { name: 'six eggs' })
+      await until(() => synced.failures()[0]?.notSent?.[0]?.wanted?.data.name === 'six eggs', 'the change of the copy')
+      await pause(50)
+      synced.close()
+      await pause(50)
+      // An earlier SDK said nothing of how a row was sent, and kept the row before its change next to it.
+      const kept = left()
+      const [entry] = kept.refused as [Kept<Todo>]
+      const [later] = entry.later as [Later<Todo>]
+      const { row, first } = later.redo as { row: Row<Todo>, first: Row<Todo> }
+      entry.redo = entry.redo.map(redo => ({ type: 'insert', row: (redo as { row: Row<Todo> }).row }))
+      entry.later = [{ ...later, first, redo: { type: 'insert', row } }]
+      device.values.set(refusedKeys()[0]!, JSON.stringify(kept))
+      // It stored the copy already, and the answer was lost.
+      const todos = await client.shape(todoShape, { container: 'Todos' })
+      connection = undefined
+      await todos.create(first.data, { idempotencyKey: later.id })
+      const next = tab()
+      await next.ready
+      await tryAll(next)
+      expect(saved()).toEqual(['bread', 'six eggs'])
+    })
+
+    it('says so when the server has its key with something else, and stores it when the person tries again', async () => {
+      const synced = tab()
+      await synced.ready
+      refuse('POST')
+      const { key } = synced.insert(milk)
+      await failed(synced, key)
+      await pause(50)
+      allow()
+      const [redo] = left().refused[0]!.redo
+      const todos = await client.shape(todoShape, { container: 'Todos' })
+      await todos.create({ ...milk, name: 'Something else' }, { idempotencyKey: (redo as { create: { id: string } }).create.id })
+      synced.retry(key)
+      await until(() => synced.pending() === 0 && synced.failure(key)?.detail === 'This was stored before with other values. Try again to store it as well.', 'the answer')
+      await tryAll(synced)
+      expect(saved()).toEqual(['Buy milk', 'Something else'])
+    })
+
+    describe('in a new folder', () => {
+      const containers = () => [...fake.resources].filter(([, { kind }]) => kind === 'container').map(([address]) => address)
+      const titles = () => containers().map(address => /title> "([^"]+)"/.exec(fake.resources.get(`${address}/meta`)!.body)?.[1]).filter(title => title !== undefined && title !== 'Todos')
+      /** The server lets a folder get its title in its first two minutes. */
+      const tooOld = () => fake.resources.forEach((resource) => { resource.created -= 130_000 })
+      /** Adds a folder with a row in it, and sees what becomes of each write of the folder: its `POST` has no body. */
+      const withFolder = async (fate: (what: 'folder' | 'title') => ReturnType<NonNullable<typeof connection>>) => {
+        const synced = tab({ folders: true })
+        await synced.ready
+        connection = body => body === '' ? fate('folder') : body.includes('Groceries') ? fate('title') : undefined
+        let folder = ''
+        synced.batch(() => {
+          folder = synced.addFolder('Groceries').key
+          synced.insert(milk, { folder })
+        })
+        return { synced, folder }
+      }
+      const stored = (synced: Synced<Todo>) => until(() => {
+        synced.retryNow()
+        return saved().length === 1 && synced.pending() === 0
+      }, 'the row in the folder')
+
+      it('is stored when the answer about the title of the folder was lost', async () => {
+        let sent = 0
+        const { synced } = await withFolder(what => what === 'title' && sent++ === 0 ? 'lose' : undefined)
+        await stored(synced)
+        expect(sent).toBe(1)
+        expect(titles()).toEqual(['Groceries'])
+        expect(containers()).toHaveLength(3)
+        expect(synced.failures()).toEqual([])
+      })
+
+      it('is stored when the title of the folder came too late, in another folder', async () => {
+        let sent = 0
+        const { synced } = await withFolder(what => what === 'title' && sent++ === 0 ? 'drop' : undefined)
+        await until(() => sent === 1, 'the title')
+        tooOld()
+        await stored(synced)
+        expect(titles()).toEqual(['Groceries'])
+        expect(synced.failures()).toEqual([])
+      })
+
+      it('is stored when the person tries again after two folders were too late for their title', async () => {
+        let sent = 0
+        const { synced } = await withFolder((what) => {
+          if (what !== 'title' || sent > 2) return undefined
+          sent++
+          return sent === 2 ? undefined : 'drop'
+        })
+        await until(() => sent === 1, 'the title')
+        tooOld()
+        // The second title is the one the server refuses for the first folder, the third is that of the next folder.
+        await until(() => {
+          synced.retryNow()
+          return sent === 3
+        }, 'the next title')
+        tooOld()
+        await until(() => {
+          synced.retryNow()
+          return synced.failures().length === 1 && synced.pending() === 0
+        }, 'the refusal')
+        const next = await reload(synced, { folders: true })
+        await tryAll(next)
+        expect(saved()).toEqual(['Buy milk'])
+        expect(titles()).toEqual(['Groceries'])
+      })
+
+      it('waits for the person when the server does not let the folder have its title, with one folder made', async () => {
+        const { synced } = await withFolder(what => what === 'title' ? 'refuse' : undefined)
+        await until(() => synced.failures().length === 1 && synced.pending() === 0, 'the refusal')
+        expect(containers()).toHaveLength(3)
+        connection = undefined
+        await tryAll(synced)
+        expect(containers()).toHaveLength(3)
+        expect(saved()).toEqual(['Buy milk'])
+        expect(titles()).toEqual(['Groceries'])
+      })
+
+      /** The folder has its title, the answer was lost, and the next try is refused. */
+      const refusedAfter = async () => {
+        let sent = 0
+        let isOver = false
+        const made = await withFolder((what) => {
+          if (isOver) return undefined
+          if (what === 'title') return sent++ === 0 ? 'lose' : 'refuse'
+          return sent === 0 ? undefined : 'refuse'
+        })
+        await until(() => {
+          made.synced.retryNow()
+          return sent > 0 && made.synced.failures().length === 1 && made.synced.pending() === 0
+        }, 'the refusal')
+        isOver = true
+        return { ...made, address: containers().at(-1)! }
+      }
+
+      it('is stored in another folder when the folder was removed since', async () => {
+        const { synced, address } = await refusedAfter()
+        fake.resources.delete(address)
+        fake.resources.delete(`${address}/meta`)
+        await tryAll(synced)
+        expect(saved()).toEqual(['Buy milk'])
+        expect(titles()).toEqual(['Groceries'])
+      })
+
+      it('leaves the title that someone gave the folder since', async () => {
+        const { synced, folder, address } = await refusedAfter()
+        fake.update(`${address}/meta`, fake.resources.get(`${address}/meta`)!.body.replace('Groceries', 'Shopping'), 'text/turtle')
+        await tryAll(synced)
+        expect(saved()).toEqual(['Buy milk'])
+        expect(titles()).toEqual(['Shopping'])
+        expect(synced.folders.get(synced.currentKey(folder))?.title).toBe('Shopping')
+      })
+    })
+
+    it.each([['tries again', false, false], ['tries again after a reload', true, false], ['tries again after one more change and a reload', true, false, '2026-12-31T12:00:00.000Z'], ['dismisses it', false, true], ['dismisses it after a reload', true, true]])('keeps the rest of it as a change when that did not get through, and the person %s', async (_how: string, isReloaded: boolean, isDismissed: boolean, endTime?: string) => {
+      const { synced, key } = await changedSince()
+      let sent = 0
+      connection = body => body.includes('oat') && sent++ > 0 ? 'drop' : undefined
+      synced.retry(key)
+      await until(() => sent > 1, 'the change')
+      await pause(50)
+      if (endTime !== undefined) synced.update(synced.currentKey(key), { endTime })
+      // Closed at once: the device copy does not have the row yet.
+      if (isReloaded) synced.close()
+      const page = isReloaded ? tab() : synced
+      await page.ready
+      connection = body => body.includes('milk') ? 'refuse' : undefined
+      await until(() => {
+        page.retryNow()
+        return page.failures().length === 1 && page.pending() === 0
+      }, 'the refusal')
+      expect(page.failures()).toMatchObject([{ wanted: { data: { name: 'Buy oat milk' } } }])
+      connection = undefined
+      if (isDismissed) page.failures().forEach(failure => page.dismiss(failure.key))
+      else await tryAll(page)
+      expect(page.failures()).toEqual([])
+      expect(saved()).toEqual([isDismissed ? 'Buy milk' : 'Buy oat milk'])
+      expect((JSON.parse(documents()[0]![1].body) as Todo).endTime).toBe(endTime)
+      expect(names(page)).toEqual(saved())
+    })
+
+    it('finds the row that was stored first, after two more changes that were refused', async () => {
+      const { synced, key } = await changedSince()
+      hold = address => address.includes('/types/') ? undefined : pause(20) as Promise<void>
+      synced.retry(key)
+      synced.update(key, { name: 'Buy soy milk' })
+      await until(() => synced.pending() === 0 && synced.failure(key)?.wanted?.data.name === 'Buy soy milk', 'the next refusal')
+      connection = undefined
+      await tryAll(synced)
+      expect(saved()).toEqual(['Buy soy milk'])
+    })
+
+    it('finds the row that was stored first in a tab without an outbox, whose first answer is lost', async () => {
+      const { synced, key } = await changedSince()
+      const next = await reload(synced, { leaderElection: follower })
+      let sent = 0
+      connection = () => sent++ === 0 ? 'drop' : undefined
+      next.retry(key)
+      await until(() => sent > 1 && next.pending() === 0, 'the write that was put back')
+      await pause(100)
+      expect(next.failures()).toEqual([])
+      expect(saved()).toEqual(['Buy oat milk'])
+    })
+
+    it('loses nothing when a refused change of the same row is tried again at the same time', async () => {
+      const synced = tab()
+      await synced.ready
+      hold = () => pause(20) as Promise<void>
+      let sent = 0
+      connection = body => !body.includes('milk') ? undefined : sent++ === 0 ? 'lose' : 'refuse'
+      const { key } = synced.insert(milk)
+      synced.update(key, { endTime: '2026-12-31T12:00:00.000Z' })
+      await until(() => {
+        if (sent > 0) synced.retryNow()
+        return synced.failures().length === 1 && synced.pending() === 0
+      }, 'the refusal')
+      await synced.refresh()
+      await until(() => names(synced).length === 1, 'the listed row')
+      synced.update([...synced.rows.keys()][0]!, { name: 'Buy oat milk' })
+      await until(() => synced.failures().length === 2, 'the second refusal')
+      await pause(100)
+      connection = undefined
+      synced.failures().forEach(failure => synced.retry(failure.key))
+      await until(() => saved().includes('Buy oat milk') && synced.pending() === 0, 'the writes')
+      await pause(100)
+      await tryAll(synced)
+      expect(documents().map(([, { body }]) => JSON.parse(body) as Todo)).toMatchObject([{ name: 'Buy oat milk', endTime: '2026-12-31T12:00:00.000Z' }])
+    })
+
+    it.each([['as it was', false], ['with the change made to it', true]])('is stored anew when it was removed since, %s', async (_how, isChanged) => {
+      const { synced, key } = await changedSince()
+      if (!isChanged) {
+        // The person undid the change before the refusal.
+        const kept = left()
+        const [redo] = kept.refused[0]!.redo as [{ type: 'insert', row: Row<Todo>, first: Row<Todo> }]
+        const { first, ...rest } = redo
+        kept.refused[0]!.redo = [{ ...rest, row: first }]
+        device.values.set(refusedKeys()[0]!, JSON.stringify(kept))
+      }
+      const next = await reload(synced)
+      connection = undefined
+      const [address] = documents()[0]!
+      fake.resources.delete(address)
+      fake.resources.delete(`${address}/meta`)
+      next.retry(key)
+      await until(() => next.pending() === 0 && saved().length === 1, 'the write')
+      await next.refresh()
+      await pause(50)
+      const name = isChanged ? 'Buy oat milk' : 'Buy milk'
+      expect(saved()).toEqual([name])
+      expect(names(next)).toEqual([name])
+      expect(next.failures()).toEqual([])
+    })
+
+    it('stays removed when nobody asked for it again', async () => {
+      const synced = tab()
+      await synced.ready
+      connection = body => body.includes('Buy milk') ? 'lose' : undefined
+      synced.insert(milk)
+      await until(() => saved().length === 1, 'the row at the server')
+      const [address] = documents()[0]!
+      fake.resources.delete(address)
+      fake.resources.delete(`${address}/meta`)
+      connection = undefined
+      synced.retryNow()
+      await until(() => synced.pending() === 0, 'the next try')
+      await synced.refresh()
+      await pause(50)
+      expect(saved()).toEqual([])
+      expect(names(synced)).toEqual([])
+      expect(synced.failures()).toEqual([])
+    })
+
+    it('does the same for a new folder: the refused tries make one', async () => {
+      const synced = tab({ folders: true })
+      await synced.ready
+      const before = fake.requests.length
+      let sent = 0
+      connection = () => sent++ === 0 ? 'lose' : 'refuse'
+      const { key } = synced.addFolder('Groceries')
+      await until(() => {
+        if (sent > 0) synced.retryNow()
+        return synced.failures().length === 1 && synced.pending() === 0
+      }, 'the refusal')
+      const containers = () => [...fake.resources.values()].filter(({ kind }) => kind === 'container').length
+      const made = containers()
+      connection = undefined
+      synced.retry(key)
+      await until(() => fake.requests.slice(before).filter(({ method }) => method === 'POST').length === 2, 'the next try')
+      await until(() => synced.pending() === 0, 'the write')
+      expect(synced.failures()).toEqual([])
+      expect(containers()).toBe(made)
+    })
+
+    /** Two tabs with a batch of two new rows whose first is refused. */
+    const refusedBatch = async (isChanged: boolean) => {
+      const [first, other] = [tab(), tab()]
+      await Promise.all([first.ready, other.ready])
+      connection = body => body.includes('bread') ? 'refuse' : undefined
+      let eggs = ''
+      first.batch(() => {
+        first.insert({ ...milk, name: 'bread' })
+        eggs = first.insert({ ...milk, name: 'eggs' }).key
+      })
+      if (isChanged) first.update(eggs, { name: 'six eggs' })
+      await until(() => first.failures().length === 1 && other.failures().length === 1, 'the refusal')
+      await pause(100)
+      return { first, other, eggs }
+    }
+
+    /** The other tab stores the batch, its answer about the second row is lost, and its next try of that is refused. */
+    const storedByOther = async ({ first, other }: { first: Synced<Todo>, other: Synced<Todo> }) => {
+      let tries = 0
+      connection = body => !body.includes('eggs') || tries > 1 ? undefined : ['lose' as const, 'refuse' as const][tries++]
+      other.retry(other.failures()[0]!.key)
+      await until(() => {
+        other.retryNow()
+        return tries === 2 && first.failures()[0]?.kind === 'insert'
+      }, 'the refusal in the other tab')
+      await pause(150)
+      connection = undefined
+    }
+
+    it('keeps what another app gave it, when another tab stored it with the rest of a batch', async () => {
+      const tabs = await refusedBatch(false)
+      await storedByOther(tabs)
+      const [address, { body }] = documents().find(([, now]) => now.body.includes('eggs'))!
+      fake.update(address, JSON.stringify({ ...JSON.parse(body) as Todo, endTime: '2026-12-31T12:00:00.000Z' }))
+      const { first } = tabs
+      await tryAll(first)
+      first.update([...first.rows.values()].find(row => row.data.name === 'eggs')!.key, { name: 'ten eggs' })
+      await until(() => saved().includes('ten eggs'), 'the change')
+      expect(saved()).toEqual(['bread', 'ten eggs'])
+      expect(JSON.parse(fake.resources.get(address)!.body)).toMatchObject({ name: 'ten eggs', endTime: '2026-12-31T12:00:00.000Z' })
+    })
+
+    it('gets its change after its batch was refused once more, when another tab stored it as it was', async () => {
+      const tabs = await refusedBatch(true)
+      const { first, other } = tabs
+      // The page of the other tab does not hear of the change that this one took into the row.
+      const [entry] = left().refused
+      const id = (entry!.later![0]!.redo as { create: { id: string } }).create.id
+      first.retry(first.failures()[0]!.key)
+      await until(() => first.pending() === 0 && first.failures().length === 1, 'the next refusal')
+      await pause(100)
+      other.close()
+      const todos = await client.shape(todoShape, { container: 'Todos' })
+      connection = undefined
+      await todos.create({ ...milk, name: 'eggs' }, { idempotencyKey: id })
+      await tryAll(first)
+      expect(saved()).toEqual(['bread', 'six eggs'])
+    })
+
+    it('is made once, and removed once, when its entry has what two tabs did not send', async () => {
+      const { synced, key } = await withRow({ folders: true })
+      connection = body => body.includes('bread') ? 'refuse' : undefined
+      synced.batch(() => {
+        synced.insert({ ...milk, name: 'bread' })
+        synced.remove(key)
+        synced.insert({ ...milk, name: 'eggs' })
+        synced.addFolder('Groceries')
+      })
+      await until(() => synced.failures()[0]?.notSent?.length === 3, 'the refusal')
+      await pause(50)
+      synced.close()
+      await pause(50)
+      const kept = left()
+      const [entry] = kept.refused as [Kept<Todo>]
+      const again = structuredClone(entry.later!).map(one => ({ ...one, id: `${one.id}.other` }))
+      const { row } = again.find(({ redo }) => redo.type === 'insert')!.redo as { row: Row<Todo> }
+      row.data = { ...row.data, name: 'six eggs' }
+      entry.later = [...entry.later!, ...again]
+      device.values.set(refusedKeys()[0]!, JSON.stringify(kept))
+      connection = undefined
+      const next = tab({ folders: true })
+      await next.ready
+      await tryAll(next)
+      expect(saved()).toEqual(['bread', 'six eggs'])
+      expect([...next.folders.values()].map(({ title }) => title)).toEqual(['Groceries'])
+    })
+
+    it.each([['at once', false], ['after its batch was refused once more', true]])('gets its change %s, when another tab stored the batch and said where', async (_when, isRefusedAgain) => {
+      const { first, other, eggs } = await refusedBatch(true)
+      if (isRefusedAgain) {
+        first.retry(first.failures()[0]!.key)
+        await until(() => first.pending() === 0 && first.failures().length === 1, 'the next refusal')
+        await pause(100)
+      }
+      other.close()
+      connection = undefined
+      const todos = await client.shape(todoShape, { container: 'Todos' })
+      const kept = left()
+      const { redo } = kept.refused[0]!.later![0]!
+      const { resource } = await todos.create({ ...milk, name: 'eggs' }, { idempotencyKey: (redo as { create: { id: string } }).create.id })
+      first.close()
+      await pause(50)
+      kept.refused[0]!.addresses = [[eggs, resource]]
+      device.values.set(refusedKeys()[0]!, JSON.stringify(kept))
+      const next = tab()
+      await next.ready
+      await tryAll(next)
+      expect(saved()).toEqual(['bread', 'six eggs'])
+    })
   })
 
   it('keeps one refusal of a row that two tabs were refused', async () => {

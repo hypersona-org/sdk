@@ -36,6 +36,7 @@ interface Stored {
   mediaType: string
   version: number
   modified: number
+  created: number
   conformsTo: string[]
 }
 
@@ -112,11 +113,11 @@ export class FakeHypersona {
     this.root = this.add({ kind: 'container', body: '', mediaType: '' })
   }
 
-  add(resource: Omit<Stored, 'version' | 'modified' | 'conformsTo'> & { conformsTo?: string[] }): string {
+  add(resource: Omit<Stored, 'version' | 'modified' | 'created' | 'conformsTo'> & { conformsTo?: string[] }): string {
     const iri = `${BASE}/p/${PERSONA}/r/${++this.next}`
-    this.resources.set(iri, { conformsTo: [], ...resource, version: 1, modified: ++this.clock })
+    this.resources.set(iri, { conformsTo: [], ...resource, version: 1, modified: ++this.clock, created: Date.now() })
     if (resource.kind !== 'metadata') {
-      this.resources.set(`${iri}/meta`, { kind: 'metadata', parent: undefined, body: '', mediaType: 'text/turtle', version: 1, modified: this.clock, conformsTo: [] })
+      this.resources.set(`${iri}/meta`, { kind: 'metadata', parent: undefined, body: '', mediaType: 'text/turtle', version: 1, modified: this.clock, created: Date.now(), conformsTo: [] })
     }
     return iri
   }
@@ -288,6 +289,9 @@ export class FakeHypersona {
       case 'POST':
         return this.create(request, url)
       case 'PUT': {
+        if (stored.kind === 'metadata' && !this.mayDescribe(url, stored)) {
+          return problem(403)
+        }
         const refusal = this.refuse?.(request)
         if (refusal) {
           return json({ status: 422, ...refusal }, (refusal as { status?: number }).status ?? 422)
@@ -302,6 +306,13 @@ export class FakeHypersona {
       default:
         return problem(405)
     }
+  }
+
+  /** Like the server: an app titles a container once, in its first two minutes and while it is empty. */
+  private mayDescribe(url: string, metadata: Stored): boolean {
+    const container = url.slice(0, -'/meta'.length)
+    return this.resources.get(container)?.kind !== 'container'
+      || (metadata.body === '' && this.members(container).length === 0 && Date.now() - metadata.created < 120_000)
   }
 
   private subscribe(request: Request): Response {
@@ -406,7 +417,9 @@ export class FakeHypersona {
       return json({ status: 422, detail: 'This Idempotency-Key was sent before with another request.' }, 422)
     }
     if (repeated !== undefined) {
-      return new Response(null, { status: 201, headers: { Location: repeated, ETag: `"${this.resources.get(repeated)?.version ?? 1}"` } })
+      // As the server does: one that was removed since has an address, and no version.
+      const now = this.resources.get(repeated)
+      return new Response(null, { status: 201, headers: { Location: repeated, ...(now === undefined ? {} : { ETag: `"${now.version}"` }) } })
     }
     const response = this.store(request, container)
     if (key !== null && response.status === 201) {

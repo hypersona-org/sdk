@@ -33,10 +33,21 @@ export interface Times {
   each?: Record<string, number>
 }
 
+/**
+ * How a new row or folder is sent. Every try has the same idempotency key, from every tab, so the server stores it once:
+ * a refused try leaves the key free. It takes the key for one request only once that is stored (THU-1340).
+ */
+export interface Create<T> {
+  id: string
+  /** The row as earlier tries sent it, where that was something else: another tab may have stored it so. */
+  earlier?: Row<T>[]
+}
+
 /** One change to make again. */
 export type Redo<T> =
-  | { type: 'insert', row: Row<T> }
-  | { type: 'folder', folder: Folder }
+  /** `first` is the row as it was last sent, when it was changed since. An entry of an earlier SDK has no `create`. */
+  | { type: 'insert', row: Row<T>, first?: Row<T>, create?: Create<T> }
+  | { type: 'folder', folder: Folder, create?: Create<T> }
   /** `base` has what these properties were before the change. An entry of an earlier SDK has none. */
   | { type: 'update', key: string, patch: Patch, base?: Patch }
   | { type: 'delete', key: string }
@@ -46,7 +57,7 @@ export interface Later<T> extends Times {
   redo: Redo<T>
   /** The idempotency key it had: it was not refused, and an earlier try or another tab may have stored it with this one. */
   id: string
-  /** The new row as it was sent with that key, when it was changed since: the server takes a key for one request only. */
+  /** Where an earlier SDK kept the `first` of a new row. */
   first?: Row<T>
   /**
    * What it was made on, for a change to a stored row: the whole row for a delete, else the properties it changes.

@@ -207,6 +207,10 @@ function files<D>(client: Client, kind: FileKind<D>, place: Place): Collection<F
       detailQuads(CHECKED, fields)
       const created = await lws.create(await adopted(), bodyOf(fields), kind.mediaType, [kind.iri],
         createOptions.idempotencyKey === undefined ? {} : { idempotencyKey: createOptions.idempotencyKey })
+      // The answer to a create sent again has no version when the file was removed since: there is nothing to read.
+      if (created.etag === '') {
+        return { resource: created.iri, id: created.iri, etag: '', data, raw: { text: bodyOf(fields), mediaType: kind.mediaType } }
+      }
       if (details.some(([name]) => fields[name] !== undefined)) {
         await writeDetails(created.iri, fields, await metadataOf(created.iri))
       }

@@ -296,7 +296,7 @@ export function createClient(options: ClientOptions): Client {
       return contents(lws, parent, loadContext)
     },
     async createContainer(parent, title, createOptions) {
-      return { container: await createTitled(lws, parent, title, createOptions), title }
+      return createTitled(lws, parent, title, createOptions, loadContext)
     },
     authors(resource) {
       return lws.authors(resource)
@@ -1045,7 +1045,7 @@ export async function homeContainer(lws: Lws, storage: StorageDescription, shape
   const listing = shared(lws, `folders ${storage.root}`, () => foldersIn(storage.root))
   if (storage.homes === undefined) {
     const containers = await listing
-    return { container: marked(containers) ?? before(containers)[0] ?? await createTitled(lws, storage.root, titles[0]!) }
+    return { container: marked(containers) ?? before(containers)[0] ?? (await createTitled(lws, storage.root, titles[0]!)).container }
   }
   const [answered, containers] = await Promise.all([lws.home(storage.homes, shape), listing])
   const home = answered ?? marked(containers)
@@ -1059,7 +1059,7 @@ export async function homeContainer(lws: Lws, storage: StorageDescription, shape
     return { container: first!, adopt: storage.homes, ...(rest.length === 0 ? {} : { also: rest }) }
   }
   const claimed = await lws.claimHome(storage.homes, shape)
-  return { container: claimed ?? await createTitled(lws, storage.root, titles[0]!) }
+  return { container: claimed ?? (await createTitled(lws, storage.root, titles[0]!)).container }
 }
 
 /** True when two shape IRIs name the same kind: the same IRI, or versions of one shape that share a major version. */
@@ -1089,7 +1089,7 @@ export function adopting(lws: Lws, shape: string, container: string, adopt: stri
 
 export async function findOrCreateContainer(lws: Lws, root: string, title: string, loadContext: ContextLoader): Promise<string> {
   const found = (await contents(lws, root, loadContext)).containers.find(container => container.title === title)
-  return found?.container ?? createTitled(lws, root, title)
+  return found?.container ?? (await createTitled(lws, root, title)).container
 }
 
 /** At most this many requests of one batch are in flight at once, so a long listing does not flood the server. */
@@ -1162,18 +1162,50 @@ async function contents(lws: Lws, parent: string, loadContext: ContextLoader): P
   return { containers, members: items.filter(item => !item.type.includes('Container')) }
 }
 
-async function createTitled(lws: Lws, parent: string, title: string, options: CreateOptions = {}): Promise<string> {
+/** The server made or found the container of a create, and refuses its title, or the container was removed since. */
+export class ContainerLostError extends LwsError {}
+
+/** For a container that was made just now: its metadata is empty, so there is no context to load. */
+const noContext: ContextLoader = iri => Promise.reject(new ContextNotAllowedError(iri))
+
+/**
+ * Creates a container and titles it. The server takes the title once, while the container is new and empty. With an
+ * `idempotencyKey` it can be one that an earlier try made: a title it has by now stays, whoever gave it.
+ */
+async function createTitled(lws: Lws, parent: string, title: string, options: CreateOptions = {}, loadContext: ContextLoader = noContext): Promise<{ container: string, title: string }> {
   const container = await lws.createContainer(parent, options)
-  const metadata = await lws.describedBy(container)
-  const current = await lws.read(metadata)
-  await lws.replace(metadata, `<${container}> <${DCTERMS_TITLE}> ${JSON.stringify(title)} .\n`, 'text/turtle', current.etag)
+  const given = await giveTitle(lws, container, title, loadContext).catch((error: unknown) => {
+    if (error instanceof LwsError && (error.status === 403 || error.status === 404)) throw new ContainerLostError(error.problem)
+    throw error
+  })
   // A listing still under way may have missed this folder: whoever looks from here on asks again.
   lookups.delete(lws)
-  return container
+  return { container, title: given }
+}
+
+/** Titles a container that has no title, and answers the title it has then. */
+async function giveTitle(lws: Lws, container: string, title: string, loadContext: ContextLoader): Promise<string> {
+  const metadata = await lws.describedBy(container)
+  const current = await lws.read(metadata)
+  const known = await titleIn(current, container, metadata, loadContext)
+  if (known !== undefined) return known
+  try {
+    await lws.replace(metadata, `<${container}> <${DCTERMS_TITLE}> ${JSON.stringify(title)} .\n`, 'text/turtle', current.etag)
+    return title
+  }
+  catch (error) {
+    // Another tab can have titled it in between.
+    const now = error instanceof LwsError ? await titleOf(lws, container, metadata, loadContext).catch(() => undefined) : undefined
+    if (now === undefined) throw error
+    return now
+  }
 }
 
 async function titleOf(lws: Lws, container: string, metadata: string, loadContext: ContextLoader): Promise<string | undefined> {
-  const fetched = await lws.read(metadata)
+  return titleIn(await lws.read(metadata), container, metadata, loadContext)
+}
+
+async function titleIn(fetched: Fetched, container: string, metadata: string, loadContext: ContextLoader): Promise<string | undefined> {
   if (fetched.text.trim() === '') {
     return undefined
   }
