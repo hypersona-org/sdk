@@ -1385,6 +1385,36 @@ describe('refused changes and the other tabs', () => {
       expect(saved()).toEqual(['Buy milk', 'Something else'])
     })
 
+    it('names the row it belongs to, when the page closed right after that one was stored (THU-1372)', async () => {
+      type Step = Todo & { stepOf?: string }
+      const stepShape = { ...todoShape, properties: { ...todoShape.properties, stepOf: { iri: 'https://hypersona.org/ns/todo#stepOf', kind: 'string' as const, required: false } } }
+      fake.context = fake.context.replace('"name":"https://schema.org/name"', '"name":"https://schema.org/name","stepOf":"https://hypersona.org/ns/todo#stepOf"')
+      const steps = () => openSync<Step>(client, stepShape, { container: 'Todos', store: device, outbox, onlineDetector: online(), refreshEvery: 0, live: false, references: ['stepOf'] })
+      const before = steps()
+      await before.ready
+      refuse('POST')
+      const parent = before.insert(milk)
+      const step = before.insert({ ...milk, name: 'Find the shop', stepOf: parent.key })
+      await until(() => before.failures().length === 2 && before.pending() === 0, 'the refusals')
+      allow()
+      before.retry(parent.key)
+      await until(() => before.pending() === 0 && documents().length === 1, 'the row')
+      const [address] = documents()[0]!
+      before.close()
+
+      const page = steps()
+      try {
+        await page.ready
+        await until(() => page.pending() === 0, 'what was left')
+        page.retry(step.key)
+        await until(() => documents().length === 2 && page.pending() === 0, 'the step')
+        expect((JSON.parse(documents()[1]![1].body) as Step).stepOf).toBe(address)
+      }
+      finally {
+        page.close()
+      }
+    })
+
     describe('in a new folder', () => {
       const containers = () => [...fake.resources].filter(([, { kind }]) => kind === 'container').map(([address]) => address)
       const titles = () => containers().map(address => /title> "([^"]+)"/.exec(fake.resources.get(`${address}/meta`)!.body)?.[1]).filter(title => title !== undefined && title !== 'Todos')
@@ -1406,6 +1436,63 @@ describe('refused changes and the other tabs', () => {
         synced.retryNow()
         return saved().length === 1 && synced.pending() === 0
       }, 'the row in the folder')
+
+      it.each([['that was refused with it', true, 'alone'], ['that was refused with it in one batch', true, 'batch'], ['that was stored before', false, 'alone']])('is stored in a folder %s, when the page closed right after the folder was stored (THU-1372)', async (_which, isFolderRefused, how) => {
+        const before = tab({ folders: true })
+        await before.ready
+        let isFull = isFolderRefused
+        connection = body => (body === '' ? isFull : body.includes('milk')) ? 'refuse' : undefined
+        const add = () => before.insert(milk, { folder: before.addFolder('Groceries').key })
+        if (how === 'batch') before.batch(add)
+        else add()
+        const isRow = ({ wanted }: { wanted?: unknown }) => wanted !== undefined
+        await until(() => before.failures().length === (how === 'batch' || !isFolderRefused ? 1 : 2) && before.pending() === 0, 'the refusals')
+        isFull = false
+        if (isFolderRefused) before.retry(before.failures().find(failure => !isRow(failure))!.key)
+        await until(() => titles().length === 1 && before.pending() === 0, 'the folder')
+        // The device copy does not have the folder yet.
+        before.close()
+        connection = undefined
+
+        const page = tab({ folders: true })
+        await page.ready
+        await until(() => page.pending() === 0, 'what was left')
+        page.failures().forEach(({ key }) => page.retry(key))
+        await until(() => saved().length === 1 && page.pending() === 0, 'the row')
+        expect(page.failures()).toEqual([])
+        expect(page.rows.toArray[0]!.folder).toBe(page.folders.toArray.find(({ title }) => title === 'Groceries')!.container)
+      })
+
+      it.each([['tried again', 1], ['refused once more, and then tried again', 2]])('is stored when it was left out of a batch that is %s, after its folder was stored and the page closed (THU-1372)', async (_how, times) => {
+        const before = tab({ folders: true })
+        await before.ready
+        connection = body => body === '' || body.includes('milk') ? 'refuse' : undefined
+        const folder = before.addFolder('Groceries').key
+        await until(() => before.failures().length === 1, 'the refusal of the folder')
+        let milkRow = ''
+        before.batch(() => {
+          milkRow = before.insert(milk).key
+          before.insert({ ...milk, name: 'Bake bread' }, { folder })
+        })
+        await until(() => before.failures().length === 2 && before.pending() === 0, 'the refusals')
+        connection = body => body.includes('milk') ? 'refuse' : undefined
+        before.retry(folder)
+        await until(() => titles().length === 1 && before.pending() === 0, 'the folder')
+        if (times === 2) {
+          before.retry(milkRow)
+          await until(() => before.pending() === 0 && before.status(milkRow) === 'failed', 'the second refusal')
+        }
+        before.close()
+        connection = undefined
+
+        const page = tab({ folders: true })
+        await page.ready
+        await until(() => page.pending() === 0, 'what was left')
+        page.failures().forEach(({ key }) => page.retry(key))
+        await until(() => saved().length === 2 && page.pending() === 0, 'the rows')
+        expect(page.failures()).toEqual([])
+        expect(page.rows.toArray.find(({ data }) => data.name === 'Bake bread')!.folder).toBe(page.folders.toArray.find(({ title }) => title === 'Groceries')!.container)
+      })
 
       it('is stored when the answer about the title of the folder was lost', async () => {
         let sent = 0

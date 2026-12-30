@@ -90,7 +90,7 @@ export interface Kept<T> extends Times {
   etags?: Record<string, string>
   /** The refused change, by its id in the outbox. */
   change?: string
-  /** The addresses of the rows named here by the key they had before they were stored. */
+  /** The addresses of the rows and folders named here by the key they had before they were stored. */
   addresses: [string, string][]
 }
 
@@ -130,6 +130,16 @@ export function joinedTimes(parts: [names: string[], times: Times][]): Times {
   }))
   const other = [...each].filter(([, time]) => time !== made)
   return { made, ...(other.length === 0 ? {} : { each: Object.fromEntries(other) }) }
+}
+
+/**
+ * The first keys of rows and folders that changes to make again name, and any other `urn:uuid:` in them. Not the rows and
+ * folders that they make: where one of these is stored, the tab that still sends it has to find out by its own request.
+ */
+export function namedAgain<T>(changes: Redo<T>[]): string[] {
+  const made = changes.flatMap(one => (one.type === 'insert' ? [one.row.key] : one.type === 'folder' ? [one.folder.key] : []))
+  const named = [...JSON.stringify(changes).matchAll(/"(urn:uuid:[^"\\]+)"/g)].map(([, key]) => key!)
+  return [...new Set(named)].filter(key => !made.includes(key))
 }
 
 /** A patch without these properties. */
