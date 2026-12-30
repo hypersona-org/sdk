@@ -3789,6 +3789,52 @@ describe('several refused changes that share a row (THU-1348)', () => {
     })
   })
 
+  describe('several changes of one row that were not sent (THU-1422)', () => {
+    it('gives each property the time of the change that set it', async () => {
+      const endTime = '2032-01-01T08:00:00.000Z'
+      const { synced, key: milkKey } = await withRow()
+      const added = ['Eggs', 'Tea'].map(name => synced.insert({ ...milk, name }).key)
+      await until(() => added.every(key => synced.currentKey(key) !== key), 'the other rows')
+      await settled(synced)
+      const [eggsKey, teaKey] = added.map(key => synced.currentKey(key)) as [string, string]
+      fake.offline = true
+      const changes: [string, string, Partial<Todo>][] = [[milkKey, 'Buy oat milk', { name: 'Green tea' }], [eggsKey, 'Six eggs', { name: 'Black tea' }], [milkKey, 'Buy goat milk', { endTime }]]
+      for (const [key, name, tea] of changes) {
+        synced.batch(() => {
+          synced.update(key, { name })
+          synced.update(teaKey, tea)
+        })
+        await pause(20)
+      }
+      connection = body => /"(?:Buy (?:oat|goat) milk|Six eggs)"/u.test(body) ? 'refuse' : undefined
+      fake.offline = false
+      synced.retryNow()
+      await settled(synced)
+      // The milk has both its changes of the tea now: the green one, older than the black, and the time, newer.
+      expect(synced.failure(milkKey)?.notSent).toHaveLength(2)
+      connection = undefined
+      for (const key of [milkKey, eggsKey]) {
+        synced.retry(key)
+        await settled(synced)
+      }
+      expect(synced.rows.get(teaKey)?.data).toMatchObject({ name: 'Black tea', endTime })
+      expect(synced.failures()).toEqual([])
+    })
+
+    it('does not put an older value back when someone else set the newer one too', async () => {
+      const { synced, eggs, tea } = await olderAndBatch('name', false, { actionStatus: 'CompletedActionStatus' })
+      const resource = synced.rows.get(tea)!.resource!
+      fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body) as Todo, name: 'Two teas' }))
+      await synced.refresh()
+      for (const key of [eggs, tea]) {
+        synced.retry(key)
+        await settled(synced)
+      }
+      expect(summary()).toEqual(['Buy oat milk', 'Six eggs', 'Two teas, done'])
+      expect(synced.failures()).toEqual([])
+    })
+  })
+
   it('keeps the changes that were not sent when a later batch is refused while a row waits for them', async () => {
     const { synced, key: milkKey } = await withRow()
     const added = ['Eggs', 'Tea', 'Salt'].map(name => synced.insert({ ...milk, name }).key)
@@ -3818,5 +3864,78 @@ describe('several refused changes that share a row (THU-1348)', () => {
     synced.retry(eggs)
     await settled(synced)
     expect(summary()).toEqual(['Buy oat milk, done', 'Sea salt', 'Six eggs', 'Two teas'])
+  })
+
+  describe('several refusals of one row (THU-1422)', () => {
+    const done = { actionStatus: 'CompletedActionStatus' } as const
+
+    it.each([[false], [true]])('still tells of a row of a batch that was deleted elsewhere once the rest is stored, the other row deleted too: %s', async (isBoth) => {
+      const { synced, key: milkKey } = await withRow()
+      const eggs = synced.insert({ ...milk, name: 'Eggs' })
+      await isSynced(synced, eggs.key)
+      await settled(synced)
+      const eggsKey = synced.currentKey(eggs.key)
+      fake.offline = true
+      synced.batch(() => {
+        synced.update(milkKey, { name: 'Buy oat milk' })
+        synced.update(eggsKey, { name: 'Six eggs' })
+      })
+      await pause(30)
+      for (const key of isBoth ? [milkKey, eggsKey] : [milkKey]) fake.resources.delete(synced.rows.get(key)!.resource!)
+      fake.offline = false
+      synced.retryNow()
+      await failed(synced, milkKey)
+      await settled(synced)
+      expect(synced.failure(milkKey)?.notSent).toHaveLength(1)
+      for (let i = 0; i < 2; i++) {
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(summary()).toEqual(isBoth ? [] : ['Six eggs'])
+        expect(synced.failure(milkKey)).toMatchObject({ kind: 'update', status: 404, wanted: { data: { name: 'Buy oat milk' } } })
+        expect(synced.failure(milkKey)?.notSent).toBeUndefined()
+        expect(synced.failures()).toHaveLength(isBoth ? 2 : 1)
+      }
+    })
+
+    it('says that a row was deleted elsewhere when someone changed the same property before that', async () => {
+      const { synced, key } = await withRow()
+      const resource = synced.rows.get(key)!.resource!
+      connection = body => body.includes('"Buy oat milk"') ? 'drop' : undefined
+      synced.update(key, { name: 'Buy oat milk' })
+      await pause(50)
+      fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body) as Todo, name: 'Buy goat milk' }))
+      await synced.refresh()
+      await pause(300)
+      synced.close()
+      fake.resources.delete(resource)
+      connection = undefined
+      const page = tab()
+      await until(() => page.failures().length > 0, 'the refusal')
+      expect(page.failures()).toMatchObject([{ kind: 'update', status: 404, wanted: { data: { name: 'Buy oat milk' } } }])
+    })
+
+    it('stores a change made on a refused new row while an earlier change of it waits', async () => {
+      const synced = tab()
+      await synced.ready
+      fake.offline = true
+      const { key } = synced.insert(milk)
+      synced.update(key, done)
+      await pause(30)
+      let change: (() => void) | undefined = () => synced.update(key, { name: 'Buy oat milk' })
+      synced.onStatus(() => {
+        if (synced.status(key) !== 'failed') return
+        change?.()
+        change = undefined
+      })
+      refuse('POST')
+      fake.offline = false
+      synced.retryNow()
+      await until(() => change === undefined, 'the refusal')
+      await settled(synced)
+      allow()
+      synced.failures().forEach(failure => synced.retry(failure.key))
+      await settled(synced)
+      expect(summary()).toEqual(['Buy oat milk, done'])
+    })
   })
 })

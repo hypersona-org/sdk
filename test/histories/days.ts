@@ -55,10 +55,8 @@ class Days {
   private readonly refused = new Set<string>()
   /** Rows another tab may not have heard of yet: one row, one tab, for as long as a round lasts. */
   private busy = new Set<string>()
-  /** Rows of a batch that was not sent because the server refused another row of it. Nobody presses Try again here. */
-  private readonly unsent = new Set<string>()
-  /** The rows this person edited, by key: one that is gone is on no screen. */
-  private readonly idByKey = new Map<string, string>()
+  /** Rows with a change that was listed as not sent, and that is not sent any more. */
+  private readonly dropped = new Set<string>()
   private ids = 0
   private versions = 0
 
@@ -95,10 +93,6 @@ class Days {
     const tab: Tab = { page, synced, keys: new Set(), heard: new Map() }
     synced.onStatus(() => {
       this.keys(tab).forEach(key => tab.heard.set(key, synced.status(key)))
-      for (const { key } of synced.failures().flatMap(({ notSent = [] }) => notSent)) {
-        const id = this.idByKey.get(key)
-        if (id !== undefined) this.unsent.add(id)
-      }
     })
     return tab
   }
@@ -138,7 +132,9 @@ class Days {
     this.world.say(`edits ${name}`)
     this.moment()
     keys.add(row.key)
-    this.idByKey.set(row.key, id)
+    // A new change to a refused row takes the place of trying again, and drops what came after it in its batch.
+    this.notSent(synced, row.key).forEach(one => this.dropped.add(one))
+    this.dropped.delete(id)
     synced.update(row.key, { name })
   }
 
@@ -152,10 +148,16 @@ class Days {
     synced.remove(row.key)
   }
 
+  /** The rows, by the id in the name, with a change that was not sent after a refused one: of this row, or of any. */
+  private notSent(synced: Tab['synced'], after?: string): string[] {
+    return synced.failures().filter(({ key }) => after === undefined || key === after)
+      .flatMap(({ notSent = [] }) => notSent)
+      .flatMap(({ key }) => synced.rows.get(synced.currentKey(key))?.data.name.split(' ')[0] ?? [])
+  }
+
   private change(tab: Tab): void {
     const { world } = this, { synced } = tab
-    // Not a row whose change was refused: a later change of it can get lost, THU-1422.
-    const rows = world.shuffled([...synced.rows.values()].filter(({ key, data }) => synced.status(key) !== 'failed' && /^r\d/.test(data.name) && !this.busy.has(idOf(data)) && !this.refused.has(idOf(data))))
+    const rows = world.shuffled([...synced.rows.values()].filter(({ data }) => /^r\d/.test(data.name) && !this.busy.has(idOf(data)) && !this.refused.has(idOf(data))))
     const [first] = rows
     const r = world.random()
     if (r < 0.6 && r >= 0.35 && first !== undefined) this.edit(tab, first)
@@ -163,8 +165,8 @@ class Days {
     else if (r < 0.8 && r >= 0.7) synced.batch(() => rows.slice(0, 2).forEach(row => this.edit(tab, row)))
     else if (r < 0.85 && r >= 0.8) {
       synced.batch(() => undefined)
-      // Not a row with a question: this would answer it.
-      if (first !== undefined && synced.conflict(first.key) === undefined) synced.update(first.key, { name: first.data.name })
+      // Not a row with a question or a refusal: this would answer it.
+      if (first !== undefined && synced.conflict(first.key) === undefined && synced.failure(first.key) === undefined) synced.update(first.key, { name: first.data.name })
     }
     else if (r < 0.9 && r >= 0.85) synced.batch(() => synced.remove(synced.insert(todo('passing')).key))
     else if (r < 0.95 && r >= 0.9) {
@@ -276,12 +278,13 @@ class Days {
         if (this.want.get(id) === wanted.data.name) this.want.delete(id)
       }
     }
-    for (const id of this.unsent) {
-      const name = stored.find(one => one.startsWith(`${id} `))
-      if (this.want.get(id) === name) continue
-      outcome.notes.push(`not sent, as the rest of its batch was refused: round ${round}, ${this.want.get(id)}`)
-      if (name === undefined) this.want.delete(id)
-      else this.want.set(id, name)
+    // After a change of a row that was deleted elsewhere, the rest of its batch is not sent. It must be listed for that.
+    for (const { synced } of tabs) this.notSent(synced).forEach(id => this.dropped.add(id))
+    for (const name of stored) {
+      const id = name.split(' ')[0]!, last = this.want.get(id)
+      if (last === undefined || !this.dropped.has(id)) continue
+      if (last !== name) outcome.notes.push(`listed as not sent, or dropped with that: round ${round}, ${last}`)
+      this.want.set(id, name)
     }
     const wanted = [...this.want.values()].sort()
     if (JSON.stringify(stored) !== JSON.stringify(wanted)) outcome.wrong.push(`stored something else: round ${round}, ${stored.filter(name => !wanted.includes(name)).join(', ') || 'nothing'} and not ${wanted.filter(name => !stored.includes(name)).join(', ') || 'nothing'}`)

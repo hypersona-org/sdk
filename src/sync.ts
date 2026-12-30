@@ -2158,8 +2158,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (one.type === 'update') recordConflict(current(one.key), 'update', fromPatch(one.patch), kept)
       else if (one.type === 'delete') recordConflict(current(one.key), 'delete', {}, kept)
     })
+    const over = keys.filter(key => failures.get(key)?.kept === kept)
+    // A row that was deleted elsewhere has nothing to send: the person is still told, now without what was sent (THU-1422).
+    const gone = over.filter(key => kept.redo.length === 0 && failures.get(key)!.failure.status === 404 && !rows.has(key))
+    if (gone.length > 0) record(gone.map(key => failures.get(key)!.failure), [], undefined, [], timesOf(kept))
     // What needed no sending.
-    keys.filter(key => failures.get(key)?.kept === kept).forEach(cleared)
+    over.filter(key => !gone.includes(key)).forEach(cleared)
   }
 
   /** As this device wants it already: also a row to remove that was deleted elsewhere since. */
@@ -2184,18 +2188,32 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const ids = Object.fromEntries(made.map(({ key, id }) => [key, id]))
     const creates = Object.fromEntries(made.map(({ key, create }) => [key, create]))
     const mades = new Map(keyed.flatMap(({ redo: one, ...times }) => times.made === undefined || one.type === 'folder' ? [] : [[current(one.type === 'insert' ? one.row.key : one.key), timesOf(times)]]))
+    // Several changes of a row are sent as one: each property has the time of the change that set it (THU-1422).
+    const changes = [...left.map(one => ({ redo: one, ...timesOf(kept) })), ...rest]
+    const setIn = new Map<string, [string[], Times][]>()
+    changes.forEach(({ redo: one, ...times }) => {
+      if (one.type !== 'update' || times.made === undefined) return
+      const key = current(one.key)
+      setIn.set(key, [...setIn.get(key) ?? [], [Object.keys(fromPatch(one.patch)), timesOf(times)]])
+    })
+    setIn.forEach((of, key) => made.some(one => current(one.key) === key) || mades.set(key, joinedTimes(of)))
     const sameRequest = { idempotencyKey: kept.id, ids, creates, replaces, mades, besides }
     if (all.length === 0) refused.drop(replaces)
     const [only, more] = all
     if (only !== undefined && more === undefined && (only.type === 'insert' || only.type === 'folder')) makeAgain(only, sameRequest)
     else if (all.length > 0) batch(() => all.forEach(makeAgainInBatch), sameRequest)
     // Stored as such a change wants it already: nothing is sent, and it is still newer than what was not sent before it.
-    const asWanted = [...left.map(one => ({ redo: one, ...timesOf(kept) })), ...rest]
-    asWanted.forEach(({ redo: one, ...times }) => {
-      if (one.type !== 'update' || queued.has(current(one.key))) return
-      const mine = fromPatch(one.patch)
-      storedNextTo(current(one.key), mine, {}, times)
-      if (besides.includes(current(one.key))) settle(current(one.key), {}, Object.keys(mine), times)
+    changes.forEach(({ redo: one, ...times }) => {
+      if (one.type !== 'update') return
+      const key = current(one.key), isSent = queued.has(key)
+      const held = stored.get(key)
+      const now = held && toKeys(held.data) as Record<string, unknown>
+      // Of a change that is sent, the properties that needed no sending (THU-1422).
+      const mine = Object.fromEntries(Object.entries(fromPatch(one.patch)).filter(([name, value]) => !isSent || (now !== undefined && same(asRead(value), asRead(now[name])))))
+      if (Object.keys(mine).length === 0) return
+      storedNextTo(key, mine, {}, times)
+      if (besides.includes(key)) settle(key, {}, Object.keys(mine), times)
+      if (isSent) setStatus([key], 'saving')
     })
     parts.forEach(({ agreed, ask }) => {
       if (agreed !== undefined) agreedLater(agreed)
@@ -2449,7 +2467,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (mutation.type === 'delete') return await removeStored(home, key, asRemoved(mutation.original as Row<T>, removal, change.moved), change)
       if (!stored.has(key)) refuseWithInsert(mutation, change)
       const under = refusedUnder(key)
-      if (isRebased && under.length === 0 && stored.has(key)) {
+      if (isRebased && under.length === 0 && openOf(key) === undefined && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
         // The row as this device wants it, with the earlier change that could not be sent: nothing says what that was.
         whole = { mine: changedFrom(now, (mutation.modified.data ?? {})), original: now }
@@ -2810,6 +2828,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       throw new NonRetriableError(`${key} is not stored`)
     }
     const kept: Record<string, unknown> = {}
+    const refuseGone = (): never => {
+      drop(key)
+      refuse({ ...write, status: 404, detail: DELETED_ELSEWHERE }, [], change)
+      throw new NonRetriableError(`${key} was deleted`)
+    }
     const attempt = async (latest: Stored<T>, left: number): Promise<void> => {
       if (left === 0) {
         setStatus([key], 'waiting')
@@ -2840,21 +2863,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
           keep(next)
           return attempt(next, left - 1)
         }
-        if (error instanceof LwsError && error.status === 404) {
-          drop(key)
-          refuse({ ...write, status: 404, detail: DELETED_ELSEWHERE }, [], change)
-          throw new NonRetriableError(`${key} was deleted`)
-        }
+        if (error instanceof LwsError && error.status === 404) return refuseGone()
         throw error
       }
     }
     if (base.other) {
       // Another version of the binding read it, so a property this one names may still be in its rest.
       const { other: _other, ...row } = base
-      // Gone: the write below says so.
       const now = await readUnlessGone(home, base.resource)
-      const next = now === undefined ? row : { ...row, id: now.id, etag: now.etag, data: now.data, rest: now.rest }
-      if (now !== undefined) keep(next)
+      // Not left to the write: when both sides changed the same, there is none, and the change would be gone (THU-1422).
+      if (now === undefined) return refuseGone()
+      const next = { ...row, id: now.id, etag: now.etag, data: now.data, rest: now.rest }
+      keep(next)
       return attempt(next, 4)
     }
     // Another tab, or this page before it was opened again, may have made the change on a newer row than this one has:
@@ -2863,8 +2883,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const differs = Object.keys(mine).some(name => !same(original[name], held[name]))
     if (!differs) return attempt(base, 4)
     const now = await home.readIfChanged(base.resource, base.etag).catch((error: unknown) => {
-      // Gone: the write below says so.
-      if (error instanceof LwsError && error.status === 404) return 'unchanged' as const
+      // As above.
+      if (error instanceof LwsError && error.status === 404) return refuseGone()
       throw error
     })
     if (now === 'unchanged') return attempt(base, 4)
@@ -3132,7 +3152,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     countQueued(keys, 1)
     setStatus(keys, 'saving')
     // What was refused before stays on the device until the outbox holds this change, which takes its place.
-    replaces.push(...given.filter(key => !ending.has(key) && !besides.includes(key)).flatMap(forget))
+    // But for a new row that was refused while an earlier change of it waits: its insert takes this change too (THU-1422).
+    const changesNew = new Set(mutations.filter(({ type }) => type === 'update').map(({ key }) => String(key)).filter(key => !stored.has(key) && failures.get(key)?.kept.redo.some(redo => isInsertOf(redo, key))))
+    replaces.push(...given.filter(key => !ending.has(key) && !besides.includes(key) && !changesNew.has(key)).flatMap(forget))
     setStatus(untouched.filter(key => !besides.includes(key) && ['failed', 'conflict'].includes(statuses.get(key) ?? '')), 'synced')
     const kept = `tx:${transaction.id}`
     ownChanges.add(kept)

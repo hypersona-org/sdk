@@ -237,10 +237,12 @@ class Moves {
     const { synced } = await this.open()
     await synced.ready
     await synced.refresh()
-    for (let i = 0; i < 80 && (i <= 5 || synced.pending() > 0 || synced.failures().length > 0); i++) {
+    // What was tried again a moment ago is in neither list until the outbox holds it.
+    for (let i = 0, quiet = 0; i < 80 && (i <= 5 || quiet < 5); i++) {
       synced.retryNow()
       synced.failures().forEach(failure => this.attempt('last retry', () => synced.retry(failure.key)))
       await pause(i < 60 ? 15 : 5000)
+      quiet = synced.pending() > 0 || synced.failures().length > 0 ? 0 : quiet + 1
     }
     const stored = [...world.fake.resources.values()].filter(({ kind }) => kind === 'data').map(({ body }) => (JSON.parse(body) as Todo).name).sort()
     world.say(`stored ${stored.join('  ')}`)

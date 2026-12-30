@@ -58,4 +58,12 @@ export const PINNED: { program: ProgramName, seed: number, lost: string }[] = [
   { program: 'rows, refused', seed: 17, lost: 'a change that Try again left out, as someone else changed the row' },
   { program: 'pages, refused', seed: 56, lost: 'a change that Try again left out, as someone else changed the row' },
   { program: 'answers, late', seed: 4, lost: 'a change that Try again left out, as someone else changed the row' },
+  // THU-1422
+  { program: 'rows, refused', seed: 1054, lost: 'one of several refused changes of a row' },
+  { program: 'pages, refused', seed: 346, lost: 'one of several refused changes of a row' },
+  { program: 'pages, refused', seed: 200_576, lost: 'one of several refused changes of a row' },
+  { program: 'rows, refused', seed: 210_573, lost: 'one of several refused changes of a row' },
+  { program: 'moves, refused', seed: 65, lost: 'one of several refused changes of a row' },
+  { program: 'moves, everything refused', seed: 40_180, lost: 'one of several refused changes of a row' },
+  { program: 'days', seed: 1104, lost: 'one of several refused changes of a row' },
 ]
