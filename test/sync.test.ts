@@ -3799,7 +3799,8 @@ describe('a second tab of the app, offline', () => {
     await until(() => next.pending() === 0 && outboxed() === 0, 'everything to be sent')
     expect(saved()).toEqual(['Buy soy milk'])
     expect(names(next)).toEqual(['Buy soy milk'])
-    expect(next.status(row.key)).toBe('synced')
+    // Everything is sent a moment before the row says so.
+    await until(() => next.status(row.key) === 'synced', 'the row to be saved')
     // The key the app may have kept still names it.
     await until(() => next.currentKey(row.key) === stored()[0]![0], 'the new key')
     expect(rows(next).map(one => one.key)).toEqual([stored()[0]![0]])
