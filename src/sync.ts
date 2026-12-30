@@ -2345,6 +2345,20 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     kept.id = crypto.randomUUID()
   }
 
+  /** Puts the new row as it is now in the insert that an entry has of it. */
+  const changeInsert = (kept: Kept<T>, row: Row<T>, made: Times['made']) => {
+    const { key } = row
+    // The insert has the whole row from here on. Left there, the mark would make a later change write all of it.
+    rebase.delete(key)
+    const withRow = (redo: Redo<T>): Redo<T> => redo.type === 'insert' && isInsertOf(redo, key) ? { first: redo.row, ...redo, row } : redo
+    // Newer than what it changes, also when the clock of the device went back since.
+    const since = (before: Times) => (made === undefined ? {} : { made: Math.max(made, (before.made ?? 0) + 1) })
+    if (kept.redo.length === 1 && kept.redo.some(redo => isInsertOf(redo, key))) Object.assign(kept, since(kept))
+    kept.redo = kept.redo.map(withRow)
+    if (kept.later !== undefined) kept.later = kept.later.map(one => ({ ...one, ...(isInsertOf(one.redo, key) ? since(one) : {}), redo: withRow(one.redo) }))
+    renew(kept)
+  }
+
   /** Puts a change to a new row that is not stored in the insert that `retry` sends, and answers whether there is one. */
   const intoInsert = (mutation: PendingMutation, { made }: Times = {}): boolean => {
     const row = (mutation as unknown as PendingMutation<Row<T>>).modified
@@ -2361,15 +2375,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }
     }
     else {
-      // The insert has the whole row from here on. Left there, the mark would make a later change write all of it.
-      rebase.delete(key)
-      const withRow = (redo: Redo<T>): Redo<T> => redo.type === 'insert' && isInsertOf(redo, key) ? { first: redo.row, ...redo, row } : redo
-      // Newer than what it changes, also when the clock of the device went back since.
-      const since = (before: Times) => (made === undefined ? {} : { made: Math.max(made, (before.made ?? 0) + 1) })
-      if (kept.redo.length === 1 && kept.redo.some(redo => isInsertOf(redo, key))) Object.assign(kept, since(kept))
-      kept.redo = kept.redo.map(withRow)
-      if (kept.later !== undefined) kept.later = kept.later.map(one => ({ ...one, ...(isInsertOf(one.redo, key) ? since(one) : {}), redo: withRow(one.redo) }))
-      renew(kept)
+      changeInsert(kept, row, made)
     }
     const failed = failures.get(key)
     if (failed?.kept === kept) {
