@@ -248,6 +248,7 @@ describe('files of a kind, synced (fixture server)', () => {
       expect([...fake.resources.values()].some(({ body }) => body === 'Second')).toBe(true)
     })
     await synced.flush()
+    await synced.refresh()
     expect(metadataOf(resource)).toContain('Better title')
     expect(synced.conflict(synced.currentKey(key))).toBeUndefined()
     expect([...synced.rows.values()].map(({ data }) => data.title).sort()).toEqual(['Better title', 'Second title'])

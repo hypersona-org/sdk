@@ -1385,6 +1385,147 @@ describe('refused changes and the other tabs', () => {
       expect(saved()).toEqual(['Buy milk', 'Something else'])
     })
 
+    describe('in a new folder', () => {
+      const containers = () => [...fake.resources].filter(([, { kind }]) => kind === 'container').map(([address]) => address)
+      const titles = () => containers().map(address => /title> "([^"]+)"/.exec(fake.resources.get(`${address}/meta`)!.body)?.[1]).filter(title => title !== undefined && title !== 'Todos')
+      /** The server lets a folder get its title in its first two minutes. */
+      const tooOld = () => fake.resources.forEach((resource) => { resource.created -= 130_000 })
+      /** Adds a folder with a row in it, and sees what becomes of each write of the folder: its `POST` has no body. */
+      const withFolder = async (fate: (what: 'folder' | 'title') => ReturnType<NonNullable<typeof connection>>) => {
+        const synced = tab({ folders: true })
+        await synced.ready
+        connection = body => body === '' ? fate('folder') : body.includes('Groceries') ? fate('title') : undefined
+        let folder = ''
+        synced.batch(() => {
+          folder = synced.addFolder('Groceries').key
+          synced.insert(milk, { folder })
+        })
+        return { synced, folder }
+      }
+      const stored = (synced: Synced<Todo>) => until(() => {
+        synced.retryNow()
+        return saved().length === 1 && synced.pending() === 0
+      }, 'the row in the folder')
+
+      it('is stored when the answer about the title of the folder was lost', async () => {
+        let sent = 0
+        const { synced } = await withFolder(what => what === 'title' && sent++ === 0 ? 'lose' : undefined)
+        await stored(synced)
+        expect(sent).toBe(1)
+        expect(titles()).toEqual(['Groceries'])
+        expect(containers()).toHaveLength(3)
+        expect(synced.failures()).toEqual([])
+      })
+
+      it('is stored when the title of the folder came too late, in another folder', async () => {
+        let sent = 0
+        const { synced } = await withFolder(what => what === 'title' && sent++ === 0 ? 'drop' : undefined)
+        await until(() => sent === 1, 'the title')
+        tooOld()
+        await stored(synced)
+        expect(titles()).toEqual(['Groceries'])
+        expect(synced.failures()).toEqual([])
+      })
+
+      it('is stored when the person tries again after two folders were too late for their title', async () => {
+        let sent = 0
+        const { synced } = await withFolder((what) => {
+          if (what !== 'title' || sent > 2) return undefined
+          sent++
+          return sent === 2 ? undefined : 'drop'
+        })
+        await until(() => sent === 1, 'the title')
+        tooOld()
+        // The second title is the one the server refuses for the first folder, the third is that of the next folder.
+        await until(() => {
+          synced.retryNow()
+          return sent === 3
+        }, 'the next title')
+        tooOld()
+        await until(() => {
+          synced.retryNow()
+          return synced.failures().length === 1 && synced.pending() === 0
+        }, 'the refusal')
+        const next = await reload(synced, { folders: true })
+        await tryAll(next)
+        expect(saved()).toEqual(['Buy milk'])
+        expect(titles()).toEqual(['Groceries'])
+      })
+
+      it('waits for the person when the server does not let the folder have its title, with one folder made', async () => {
+        const { synced } = await withFolder(what => what === 'title' ? 'refuse' : undefined)
+        await until(() => synced.failures().length === 1 && synced.pending() === 0, 'the refusal')
+        expect(containers()).toHaveLength(3)
+        connection = undefined
+        await tryAll(synced)
+        expect(containers()).toHaveLength(3)
+        expect(saved()).toEqual(['Buy milk'])
+        expect(titles()).toEqual(['Groceries'])
+      })
+
+      /** The folder has its title, the answer was lost, and the next try is refused. */
+      const refusedAfter = async () => {
+        let sent = 0
+        let isOver = false
+        const made = await withFolder((what) => {
+          if (isOver) return undefined
+          if (what === 'title') return sent++ === 0 ? 'lose' : 'refuse'
+          return sent === 0 ? undefined : 'refuse'
+        })
+        await until(() => {
+          made.synced.retryNow()
+          return sent > 0 && made.synced.failures().length === 1 && made.synced.pending() === 0
+        }, 'the refusal')
+        isOver = true
+        return { ...made, address: containers().at(-1)! }
+      }
+
+      it('is stored in another folder when the folder was removed since', async () => {
+        const { synced, address } = await refusedAfter()
+        fake.resources.delete(address)
+        fake.resources.delete(`${address}/meta`)
+        await tryAll(synced)
+        expect(saved()).toEqual(['Buy milk'])
+        expect(titles()).toEqual(['Groceries'])
+      })
+
+      it('leaves the title that someone gave the folder since', async () => {
+        const { synced, folder, address } = await refusedAfter()
+        fake.update(`${address}/meta`, fake.resources.get(`${address}/meta`)!.body.replace('Groceries', 'Shopping'), 'text/turtle')
+        await tryAll(synced)
+        expect(saved()).toEqual(['Buy milk'])
+        expect(titles()).toEqual(['Shopping'])
+        expect(synced.folders.get(synced.currentKey(folder))?.title).toBe('Shopping')
+      })
+    })
+
+    it.each([['tries again', false, false], ['tries again after a reload', true, false], ['tries again after one more change and a reload', true, false, '2026-12-31T12:00:00.000Z'], ['dismisses it', false, true], ['dismisses it after a reload', true, true]])('keeps the rest of it as a change when that did not get through, and the person %s', async (_how: string, isReloaded: boolean, isDismissed: boolean, endTime?: string) => {
+      const { synced, key } = await changedSince()
+      let sent = 0
+      connection = body => body.includes('oat') && sent++ > 0 ? 'drop' : undefined
+      synced.retry(key)
+      await until(() => sent > 1, 'the change')
+      await pause(50)
+      if (endTime !== undefined) synced.update(synced.currentKey(key), { endTime })
+      // Closed at once: the device copy does not have the row yet.
+      if (isReloaded) synced.close()
+      const page = isReloaded ? tab() : synced
+      await page.ready
+      connection = body => body.includes('milk') ? 'refuse' : undefined
+      await until(() => {
+        page.retryNow()
+        return page.failures().length === 1 && page.pending() === 0
+      }, 'the refusal')
+      expect(page.failures()).toMatchObject([{ wanted: { data: { name: 'Buy oat milk' } } }])
+      connection = undefined
+      if (isDismissed) page.failures().forEach(failure => page.dismiss(failure.key))
+      else await tryAll(page)
+      expect(page.failures()).toEqual([])
+      expect(saved()).toEqual([isDismissed ? 'Buy milk' : 'Buy oat milk'])
+      expect((JSON.parse(documents()[0]![1].body) as Todo).endTime).toBe(endTime)
+      expect(names(page)).toEqual(saved())
+    })
+
     it('finds the row that was stored first, after two more changes that were refused', async () => {
       const { synced, key } = await changedSince()
       hold = address => address.includes('/types/') ? undefined : pause(20) as Promise<void>
@@ -1514,19 +1655,15 @@ describe('refused changes and the other tabs', () => {
       return { first, other, eggs }
     }
 
-    /** The other tab stores the batch, its answer about the second row is lost, and its next try is refused. */
+    /** The other tab stores the batch, its answer about the second row is lost, and its next try of that is refused. */
     const storedByOther = async ({ first, other }: { first: Synced<Todo>, other: Synced<Todo> }) => {
-      let lost = false
-      let refusals = 0
-      connection = (body) => {
-        if (body.includes('eggs') && !lost) {
-          lost = true
-          return 'lose'
-        }
-        return body.includes('bread') && lost && refusals++ === 0 ? 'refuse' : undefined
-      }
+      let tries = 0
+      connection = body => !body.includes('eggs') || tries > 1 ? undefined : ['lose' as const, 'refuse' as const][tries++]
       other.retry(other.failures()[0]!.key)
-      await until(() => refusals > 0 && first.failures().length === 1, 'the refusal in the other tab')
+      await until(() => {
+        other.retryNow()
+        return tries === 2 && first.failures()[0]?.kind === 'insert'
+      }, 'the refusal in the other tab')
       await pause(150)
       connection = undefined
     }

@@ -12,7 +12,7 @@ import type { Collection as DbCollection, PendingMutation } from '@tanstack/db'
 import { BroadcastChannelLeader, IndexedDBAdapter, LocalStorageAdapter, NonRetriableError, OfflineTransactionAPI, OutboxManager, WebLocksLeader, startOfflineExecutor } from '@tanstack/offline-transactions'
 import type { CreateOfflineTransactionOptions, LeaderElection, OfflineConfig, OfflineExecutor, OfflineTransaction, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import type { Client, Collection, Entity, Remembered, Rest, TitledContainer } from './client.js'
-import { ClientViolationError, NESTED, inParallel, restFor } from './client.js'
+import { ClientViolationError, ContainerLostError, NESTED, inParallel, restFor } from './client.js'
 import { LwsError } from './lws.js'
 import type { Member, StorageNotification } from './lws.js'
 import type { ShapeBinding } from './shape.js'
@@ -261,8 +261,8 @@ export interface Synced<T> {
    * those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
    * nothing to send, as for a row that was deleted elsewhere. When someone else changed the row before the person could
    * see it, that change stays and the row is a `conflict`. A new row that the server turns out to have, because the
-   * answer to an earlier try was lost or another tab stored it, is not stored a second time: what the person changed
-   * since is stored on it. When it was removed there since, it is stored anew.
+   * answer to an earlier try was lost or another tab stored it, is not stored a second time while the server
+   * keeps its idempotency key, a day: what the person changed since is stored on it. When it was removed there since, it is stored anew.
    */
   retry(key: string): void
   /** Forgets a failed write or a kept conflict. */
@@ -2142,14 +2142,27 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const folder = mutation.modified
     const sent: Sent = { write: writeOf(mutation as unknown as PendingMutation), redo: redoOf(mutation as unknown as PendingMutation, change.create), change }
     const home = await collection().catch(error => classify(error, sent))
+    const id = change.create?.id ?? change.idempotencyKey
+    const first = neverSent.delete(folder.key)
+    const create = (as: string): ReturnType<Client['createContainer']> => client.createContainer(home.container, folder.title, { idempotencyKey: as })
+    // The server lets a new folder get its title for two minutes only, so one that an earlier try made can be too old for
+    // it. One that was removed since is made anew when the person asked for it again, as a row is.
+    const isLost = (error: unknown) => error instanceof ContainerLostError && (error.status === 403 || change.creates !== undefined)
     let made: TitledContainer
     try {
-      made = await client.createContainer(home.container, folder.title, { idempotencyKey: change.create?.id ?? change.idempotencyKey })
+      made = await create(id).catch((error: unknown) => {
+        if (first || !isLost(error)) throw error
+        return create(`${id}.anew`).catch((again: unknown) => {
+          // This one gets too old as well: the next time the person tries, it goes on from there.
+          if (isLost(again)) sent.redo = { type: 'folder', folder, create: { id: `${id}.anew` } }
+          throw again
+        })
+      })
     }
     catch (error) {
       return classify(error, sent)
     }
-    const done: Folder = { key: folder.key, container: made.container, title: folder.title }
+    const done: Folder = { key: folder.key, container: made.container, title: made.title ?? folder.title }
     noteWrite(made.container)
     folderRows.set(folder.key, done)
     applyFolders([{ type: 'insert', folder: done }])
@@ -2191,6 +2204,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
           const container = addressOf(current(folder))
           if (container !== undefined) aliases.set(folder, container)
         }
+        // Stored by an earlier try that ended before the rest of it was: only that is still sent.
+        const here = neverSent.has(key) || change.moved ? key : await keyHere(home, key, mutation.modified)
+        const known = change.moved ? undefined : stored.get(here)
+        if (known !== undefined) return await restStored(home, here, mutation.modified, known.data, change)
         return await insertStored(home, key, mutation.modified, change)
       }
       key = await keyHere(home, key, mutation.original as Row<T>)
@@ -2451,24 +2468,33 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     cleared(key)
     showTwins()
     tabOutbox?.noteStored(key, entity.resource)
-    if (queued.size > 1 || (queued.get(key) ?? 0) > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(key, entity.resource)
-    if (!first && !gone.has(entity) && !wholeRows.has(key)) await changeStored(home, key, row, asSentBefore(entity, was, [row, ...earlier]), change)
+    if (first || gone.has(entity)) wholeRows.add(key)
+    // With the rest still to send, a later page has to know that it is stored: its try can be refused.
+    if (!wholeRows.has(key) || queued.size > 1 || (queued.get(key) ?? 0) > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(key, entity.resource)
+    await restStored(home, key, row, entity.data, change, was)
+  }
+
+  /** Stores what is not there yet of a new row that an earlier try stored: what was changed since, and its details. */
+  const restStored = async (home: Collection<T>, key: string, row: Row<T>, now: T, change: Change, was = change.create?.earlier?.[0] ?? row) => {
+    if (wholeRows.has(key)) return
+    await changeStored(home, key, row, asSentBefore(now, was, [row, ...change.create?.earlier ?? []]), change)
     wholeRows.add(key)
   }
 
   /**
-   * What an earlier try stored of a new row. Whether it got to the details is not known: a detail as one of the tries
-   * sent it is from this device, and any other was not there before, so one that someone else gave it is a question.
+   * What an earlier try stored of a new row, to compare the row with. A value that one of the tries sent is from this
+   * device. Any other is from someone else: it took the place of what `was` stored. Whether a try got to the details is
+   * not known, so before such a detail there was nothing.
    */
-  const asSentBefore = (entity: Entity<T>, was: Row<T>, tries: Row<T>[]): Record<string, unknown> => {
-    const now = toKeys(entity.data) as Record<string, unknown>
-    const details = binding.details.map((name) => {
+  const asSentBefore = (entity: T, was: Row<T>, tries: Row<T>[]): Record<string, unknown> => {
+    const now = toKeys(entity) as Record<string, unknown>
+    const names = new Set([...Object.keys(now), ...tries.flatMap(({ data }) => Object.keys(data as Record<string, unknown>))])
+    return Object.fromEntries([...names].map((name) => {
       const sent = tries.map(({ data }) => (data as Record<string, unknown>)[name])
       const place = sent.findIndex(value => same(asRead(value), asRead(now[name])))
-      if (place === -1) return [name, undefined]
+      if (place === -1) return [name, binding.details.includes(name) ? undefined : (was.data as Record<string, unknown>)[name]]
       return [name, place === 0 ? sent[0] : now[name]]
-    })
-    return { ...was.data, ...Object.fromEntries(details) as Record<string, unknown> }
+    }))
   }
 
   /** Stores what this device wants else in a new row that turned out to be stored as `original`. */
