@@ -1,7 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { Parser } from 'n3'
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
@@ -152,6 +152,117 @@ describe('files of a kind, synced (fixture server)', () => {
     expect(metadata).toContain(`<${resource}> <${MENTIONS}> <https://example.org/person/1>`)
     expect(metadata).not.toContain('<>')
     expect(synced.rows.get(synced.currentKey(row.key))?.resource).toBe(resource)
+  })
+
+  /** A new page whose file is stored and whose first title is refused, while the person gives it another title or not. */
+  const titleRefused = async (next?: string) => {
+    let isOver = false
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) =>
+      !isOver && init?.method === 'PUT' && String(init.body).includes('First title')
+        ? new Response(JSON.stringify({ status: 403, detail: 'No access' }), { status: 403, headers: { 'Content-Type': 'application/problem+json' } })
+        : fake.fetch(input, init) })
+    const synced = pages()
+    await synced.ready
+    const { key } = synced.insert({ body: 'Text', title: 'First title', mentions: ['https://example.org/first', 'https://example.org/a'] })
+    if (next !== undefined) synced.update(key, { title: next })
+    await vi.waitFor(() => expect(synced.failures()).toHaveLength(1))
+    await synced.flush()
+    isOver = true
+    const [resource] = [...fake.resources].find(([, { kind, body }]) => kind === 'data' && body === 'Text')!
+    const tryAgain = async () => {
+      synced.retry(key)
+      await vi.waitFor(() => expect(writes('POST').filter(({ body }) => body === 'Text')).toHaveLength(2))
+      await synced.flush()
+      expect(synced.failures()).toEqual([])
+      expect([...fake.resources.values()].filter(({ body }) => body === 'Text')).toHaveLength(1)
+      return synced.currentKey(key)
+    }
+    const details = (iri: string) => new Parser({ baseIRI: resource }).parse(metadataOf(resource)).filter(({ predicate }) => predicate.value === iri).map(({ object }) => object.value)
+    return { synced, resource, tryAgain, details }
+  }
+
+  it.each([[undefined, 'First title'], ['Next title', 'Next title']])('stores the title of a new page that was refused, changed since to %s (THU-1340)', async (next, title) => {
+    const { synced, tryAgain, details } = await titleRefused(next)
+    const key = await tryAgain()
+    expect(details(TITLE)).toEqual([title])
+    expect(details(MENTIONS)).toEqual(['https://example.org/first', 'https://example.org/a'])
+    expect(synced.conflict(key)).toBeUndefined()
+  })
+
+  it('keeps the title someone else gave a new page since, and asks (THU-1340)', async () => {
+    const { synced, resource, tryAgain, details } = await titleRefused()
+    fake.update(`${resource}/meta`, `${metadataOf(resource)}\n<${resource}> <${TITLE}> "Better title" .\n`, 'text/turtle')
+    const key = await tryAgain()
+    expect(details(TITLE)).toEqual(['Better title'])
+    expect(details(MENTIONS)).toEqual(['https://example.org/first', 'https://example.org/a'])
+    expect(synced.conflict(key)?.mine).toEqual({ title: 'First title' })
+  })
+
+  it('replaces the title that an earlier try of this device stored (THU-1340)', async () => {
+    const { synced, resource, tryAgain, details } = await titleRefused('Next title')
+    fake.update(`${resource}/meta`, `${metadataOf(resource)}\n<${resource}> <${TITLE}> "First title" .\n<${resource}> <${MENTIONS}> <https://example.org/a>, <https://example.org/first> .\n`, 'text/turtle')
+    const key = await tryAgain()
+    expect(details(TITLE)).toEqual(['Next title'])
+    expect(synced.conflict(key)).toBeUndefined()
+  })
+
+  it('writes no details again that an earlier try stored, in another order (THU-1340)', async () => {
+    const { synced, resource, tryAgain } = await titleRefused()
+    fake.update(`${resource}/meta`, `${metadataOf(resource)}\n<${resource}> <${TITLE}> "First title" .\n<${resource}> <${MENTIONS}> <https://example.org/a>, <https://example.org/first> .\n`, 'text/turtle')
+    const before = writes('PUT').length
+    const key = await tryAgain()
+    expect(writes('PUT')).toHaveLength(before)
+    expect(synced.conflict(key)).toBeUndefined()
+  })
+
+  it('leaves a page that it stored as someone changed it, while the next page of the batch waits (THU-1340)', async () => {
+    let isDown = true
+    let tries = 0
+    client = createClient({ base: BASE, persona: PERSONA, fetch: async (input, init) => {
+      if (isDown && init?.body === 'Second') {
+        tries++
+        throw new TypeError('no connection')
+      }
+      return fake.fetch(input, init)
+    } })
+    const listeners = new Set<() => void>()
+    const detector = { ...online, subscribe: (listener: () => void) => {
+      listeners.add(listener)
+      return () => listeners.delete(listener)
+    } }
+    const synced = openFileSync(client, documentKind, { ...settings(), onlineDetector: detector, container: 'Docs' })
+    open.push(synced as Synced<unknown>)
+    await synced.ready
+    let key = ''
+    synced.batch(() => {
+      key = synced.insert({ body: 'First', title: 'First title' }).key
+      synced.insert({ body: 'Second', title: 'Second title' })
+    })
+    await vi.waitFor(() => expect(tries).toBe(1))
+    const [resource] = [...fake.resources].find(([, { body }]) => body === 'First')!
+    fake.update(`${resource}/meta`, metadataOf(resource).replace('First title', 'Better title'), 'text/turtle')
+    isDown = false
+    await vi.waitFor(() => {
+      listeners.forEach(listener => listener())
+      synced.retryNow()
+      expect([...fake.resources.values()].some(({ body }) => body === 'Second')).toBe(true)
+    })
+    await synced.flush()
+    expect(metadataOf(resource)).toContain('Better title')
+    expect(synced.conflict(synced.currentKey(key))).toBeUndefined()
+    expect([...synced.rows.values()].map(({ data }) => data.title).sort()).toEqual(['Better title', 'Second title'])
+  })
+
+  it('stores a refused new page anew when it was removed since (THU-1340)', async () => {
+    const { synced, resource } = await titleRefused()
+    fake.resources.delete(resource)
+    fake.resources.delete(`${resource}/meta`)
+    synced.retry(synced.failures()[0]!.key)
+    await vi.waitFor(() => expect([...fake.resources.values()].filter(({ body }) => body === 'Text')).toHaveLength(1))
+    await synced.flush()
+    await synced.refresh()
+    expect([...synced.rows.values()].map(({ data }) => data)).toMatchObject([{ body: 'Text', title: 'First title' }])
+    expect(synced.failures()).toEqual([])
   })
 
   it('writes only the metadata for a new title, and only the file for new text', async () => {

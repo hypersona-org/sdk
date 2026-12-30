@@ -260,7 +260,9 @@ export interface Synced<T> {
    * changed again since, only what the newer change sets is left out. A new change to the row in place of a retry drops
    * those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
    * nothing to send, as for a row that was deleted elsewhere. When someone else changed the row before the person could
-   * see it, that change stays and the row is a `conflict`.
+   * see it, that change stays and the row is a `conflict`. A new row that the server turns out to have, because the
+   * answer to an earlier try was lost or another tab stored it, is not stored a second time: what the person changed
+   * since is stored on it. When it was removed there since, it is stored anew.
    */
   retry(key: string): void
   /** Forgets a failed write or a kept conflict. */
@@ -354,6 +356,7 @@ export function openSync<T>(client: Client, binding: ShapeBinding<T>, options: S
       ...(options.anywhere ? { anywhere: true } : {}),
     }),
     checkEach: false,
+    details: [],
   }, options)
 }
 
@@ -371,6 +374,7 @@ export function openFileSync<D>(client: Client, kind: FileKind<D>, options: Omit
     open: title => fileCollection(client, kind, { ...(title === undefined ? {} : { container: title }), ...(options.anywhere ? { anywhere: true } : {}) }),
     // A listing's stamp is the file's; a change to its metadata leaves it as it was, so each file is asked.
     checkEach: true,
+    details: Object.keys(kind.details ?? {}),
   }, options)
 }
 
@@ -381,6 +385,8 @@ interface Source<T> {
   open: (title: string | undefined) => Promise<Collection<T>>
   /** Asks every row with `If-None-Match` on each read, rather than trusting an unchanged listing stamp. */
   checkEach: boolean
+  /** The properties that are written next to a new document after it was made, so a try can end between the two. */
+  details: string[]
 }
 
 function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>): Synced<T> {
@@ -1802,6 +1808,21 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     else remove(redo.key)
   }
 
+  /**
+   * One of several. Two tabs can have left the same change in one entry, each by another key of the row: what the one
+   * before it did already is not made twice, as that would throw and leave all of them undone.
+   */
+  const makeAgainInBatch = (redo: Redo<T>) => {
+    if (redo.type === 'folder') {
+      if (!folders.has(current(redo.folder.key))) makeAgain(redo)
+      return
+    }
+    const key = current(redo.type === 'insert' ? redo.row.key : redo.key)
+    const shown = rows.get(key) as Row<T> | undefined
+    if ((redo.type === 'insert') === (shown === undefined)) makeAgain(redo)
+    else if (redo.type === 'insert') update(key, changedFrom(shown!.data as Record<string, unknown>, redo.row.data as Record<string, unknown>))
+  }
+
   /** What to do for rows once nothing of them is being sent, by the key the app gave. */
   const again = new Map<string, () => void>()
   /** One timer for all of them: a timer for each would start as many again for every row that waits. */
@@ -1956,7 +1977,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (all.length === 0) refused.drop(replaces)
     const [only, more] = all
     if (only !== undefined && more === undefined && (only.type === 'insert' || only.type === 'folder')) makeAgain(only, sameRequest)
-    else if (all.length > 0) batch(() => all.forEach(one => makeAgain(one)), sameRequest)
+    else if (all.length > 0) batch(() => all.forEach(makeAgainInBatch), sameRequest)
     // Stored as such a change wants it already: nothing is sent, and it is still newer than what was not sent before it.
     const asWanted = [...left.map(one => ({ redo: one, ...timesOf(kept) })), ...rest]
     asWanted.forEach(({ redo: one, ...times }) => {
@@ -2263,6 +2284,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       }
     }
     else {
+      // The insert has the whole row from here on. Left there, the mark would make a later change write all of it.
+      rebase.delete(key)
       const withRow = (redo: Redo<T>): Redo<T> => redo.type === 'insert' && isInsertOf(redo, key) ? { first: redo.row, ...redo, row } : redo
       kept.redo = kept.redo.map(withRow)
       if (kept.later !== undefined) kept.later = kept.later.map(one => ({ ...one, redo: withRow(one.redo) }))
@@ -2383,25 +2406,39 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   }
   const isRefusal = (error: unknown) => (error instanceof LwsError && error.status === 422) || error instanceof ClientViolationError || error instanceof ShapeMismatchError
 
+  /** The new rows that this page stored with all their properties: a try again of their batch leaves them as they are. */
+  const wholeRows = new Set<string>()
+
   /** Stores a new row, and keys it anew by its resource once nothing else of it is queued. */
   const insertStored = async (home: Collection<T>, key: string, row: Row<T>, change: Change) => {
     const into = home.in(containerOf(home, row.folder))
     const first = neverSent.delete(key)
-    const { id: idempotencyKey, earlier = [] } = change.create ?? { id: change.idempotencyKey }
+    const { id, earlier = [] } = change.create ?? { id: change.idempotencyKey }
+    const gone = new Set<Entity<T>>()
     const create = async (as: string, { data, rest }: Row<T> = row) => {
-      const created = await into.create(toAddresses(data as Record<string, unknown>) as T,
-        { idempotencyKey: as, ...(rest === undefined ? {} : { rest }) })
+      const values = toAddresses(data as Record<string, unknown>)
+      // An earlier try may have written the details, and someone may have changed them since: see asSentBefore.
+      const sent = first ? values : Object.fromEntries(Object.entries(values).filter(([name]) => !binding.details.includes(name)))
+      const created = await into.create(sent as T, { idempotencyKey: as, ...(rest === undefined ? {} : { rest }) })
+      if (first) return created
       // An earlier try may have stored it, and someone may have changed it since: the answer then has the ETag of now,
       // but not the values. Kept with the values sent here, a later change would write over the other person's.
-      // Removed since: the next read takes the row away.
-      return first ? created : await readUnlessGone(into, created.resource) ?? created
+      const now = await readUnlessGone(into, created.resource)
+      if (now === undefined) gone.add(created)
+      return now ?? created
     }
-    const made = (change.moved ? createMoved(into, key, row, create, idempotencyKey) : create(idempotencyKey)).then(entity => ({ entity, was: row }))
-    const { entity, was } = await made.catch(async (error: unknown) => {
-      const found = isKeyTaken(error) ? await storedBefore([...earlier].reverse(), as => create(idempotencyKey, as)) : undefined
-      if (found === undefined) throw error
-      return found
-    })
+    const store = async (as: string): Promise<{ entity: Entity<T>, was: Row<T> }> => {
+      const made = (change.moved ? createMoved(into, key, row, create, as) : create(as)).then(entity => ({ entity, was: row }))
+      const found = await made.catch(async (error: unknown) => {
+        const before = isKeyTaken(error) ? await storedBefore(earlier, was => create(as, was)) : undefined
+        if (before === undefined) throw error
+        return before
+      })
+      // Stored by an earlier try and removed since. The person asked for it again after that, so it is made anew, by
+      // every tab with the same next key. Without that, the next read takes the row away.
+      return gone.has(found.entity) && change.creates !== undefined ? store(`${as}.anew`) : found
+    }
+    const { entity, was } = await store(id)
     const folder = row.folder === undefined ? undefined : current(row.folder)
     // The answer to an earlier try was lost, and a read brought the row meanwhile: it is this one.
     const twin = [...stored.values()].find(entry => entry.resource === entity.resource && entry.key !== key)
@@ -2415,13 +2452,29 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     showTwins()
     tabOutbox?.noteStored(key, entity.resource)
     if (queued.size > 1 || (queued.get(key) ?? 0) > 1 || executor.getPendingCount() > 1) await tabOutbox?.keepAddress(key, entity.resource)
-    if (was !== row) await changeStored(home, key, row, was, change)
+    if (!first && !gone.has(entity) && !wholeRows.has(key)) await changeStored(home, key, row, asSentBefore(entity, was, [row, ...earlier]), change)
+    wholeRows.add(key)
   }
 
-  /** Stores what this device wants else in a new row that turned out to be stored as `was`. */
-  const changeStored = async (home: Collection<T>, key: string, row: Row<T>, was: Row<T>, change: Change) => {
-    const original = was.data as Record<string, unknown>
+  /**
+   * What an earlier try stored of a new row. Whether it got to the details is not known: a detail as one of the tries
+   * sent it is from this device, and any other was not there before, so one that someone else gave it is a question.
+   */
+  const asSentBefore = (entity: Entity<T>, was: Row<T>, tries: Row<T>[]): Record<string, unknown> => {
+    const now = toKeys(entity.data) as Record<string, unknown>
+    const details = binding.details.map((name) => {
+      const sent = tries.map(({ data }) => (data as Record<string, unknown>)[name])
+      const place = sent.findIndex(value => same(asRead(value), asRead(now[name])))
+      if (place === -1) return [name, undefined]
+      return [name, place === 0 ? sent[0] : now[name]]
+    })
+    return { ...was.data, ...Object.fromEntries(details) as Record<string, unknown> }
+  }
+
+  /** Stores what this device wants else in a new row that turned out to be stored as `original`. */
+  const changeStored = async (home: Collection<T>, key: string, row: Row<T>, original: Record<string, unknown>, change: Change) => {
     const mine = changedFrom(original, row.data as Record<string, unknown>)
+    if (Object.keys(mine).length === 0) return
     const sent: Sent = { write: { key, kind: 'update', wanted: row }, redo: updateOf(key, mine, original), change }
     try {
       await updateStored(home, key, mine, original, sent)
@@ -2788,7 +2841,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (each !== undefined) eaches.push([place, each])
       if (mutation.type === 'delete') removals.push([place, removalOf(mutation, decided)])
     })
-    if (idempotencyKey === undefined) mutations.filter(mutation => mutation.type === 'insert').forEach(mutation => neverSent.add(String(mutation.key)))
+    // One with a key of an earlier try may have been sent, by another tab as well.
+    const inserted = mutations.filter(mutation => mutation.type === 'insert').map(mutation => String(mutation.key))
+    inserted.forEach(key => idempotencyKey === undefined ? neverSent.add(key) : neverSent.delete(key))
     const mine = new Map(keys.map(key => [key, (made.get(key) ?? 0) + 1]))
     mine.forEach((count, key) => made.set(key, count))
     countQueued(keys, 1)

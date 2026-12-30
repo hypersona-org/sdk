@@ -406,7 +406,9 @@ export class FakeHypersona {
       return json({ status: 422, detail: 'This Idempotency-Key was sent before with another request.' }, 422)
     }
     if (repeated !== undefined) {
-      return new Response(null, { status: 201, headers: { Location: repeated, ETag: `"${this.resources.get(repeated)?.version ?? 1}"` } })
+      // As the server does: one that was removed since has an address, and no version.
+      const now = this.resources.get(repeated)
+      return new Response(null, { status: 201, headers: { Location: repeated, ...(now === undefined ? {} : { ETag: `"${now.version}"` }) } })
     }
     const response = this.store(request, container)
     if (key !== null && response.status === 201) {
