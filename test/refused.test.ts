@@ -1229,21 +1229,23 @@ describe('refused changes and the other tabs', () => {
       await until(() => maker.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
     })
 
-    it('sends what was left out of the refused batch too', async () => {
+    it.each(['change', 'removal'])('sends a %s that was left out of the refused batch too', async (kind) => {
       const { maker, other, keyOf } = await twoTabs()
       connection = body => body.includes('Wait') ? 'drop' : 'refuse'
       const [one, two] = [keyOf('Buy milk'), keyOf('Bake bread')]
       other.batch(() => {
         other.update(one, { name: 'Buy oat milk' })
-        other.update(two, { name: 'Bake rye bread' })
+        if (kind === 'change') other.update(two, { name: 'Bake rye bread' })
+        else other.remove(two)
       })
       await until(() => maker.failures().length === 1, 'the refusal in this tab')
       maker.retry(maker.failures()[0]!.key)
       connection = undefined
       maker.retryNow()
-      await until(() => saved().join() === 'Bake rye bread,Buy oat milk,Wait', 'both changes')
+      const left = kind === 'change' ? ['Bake rye bread', 'Buy oat milk'] : ['Buy oat milk']
+      await until(() => saved().join() === [...left, 'Wait'].join(), 'both changes')
       await until(() => maker.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
-      expect(names(maker)).toEqual(expect.arrayContaining(['Bake rye bread', 'Buy oat milk']))
+      await until(() => names(maker).filter(name => name !== 'Wait').toSorted().join() === left.join(), 'the rows in this tab')
     })
   })
 
@@ -1284,6 +1286,7 @@ describe('refused changes and the other tabs', () => {
       await until(() => answers === 2 && other.pending() === 0, 'the other try')
       await pause(100)
       expect(entryOnDevice()).toMatchObject({ made: changed.made, redo: changed.redo })
+      expect([first.status(key), other.status(key)]).toEqual(['failed', 'failed'])
       connection = undefined
       hold = undefined
       expect(first.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
@@ -1359,27 +1362,28 @@ describe('refused changes and the other tabs', () => {
       expect(last.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
     })
 
-    it('keeps the idempotency key of a new row that an earlier version of the SDK kept without one', async () => {
-      const before = tab()
-      await before.ready
-      refuse('POST')
-      const { key } = before.insert(milk)
-      await until(() => before.failures().length === 1, 'the refusal')
-      await pause(50)
-      before.close()
-      await pause(30)
-      const { id } = entryOnDevice()
-      const name = refusedKeys()[0]!
-      device.values.set(name, device.values.get(name)!.replace(/,"create":\{[^}]*\}/, ''))
-      expect(entryOnDevice().redo).toEqual([{ type: 'insert', row: { key, data: expect.anything() } }])
-      const page = tab()
+    it.each(['a row', 'a folder with a row'])('gives %s that is changed before its refusal another entry with the same idempotency key', async (what) => {
+      const page = tab(what === 'a row' ? {} : { folders: true })
       await page.ready
-      await until(() => page.failures().length === 1, 'the refusal after the page was opened again')
-      page.retry(key)
+      refuse('POST')
+      let release = () => {}
+      const held = new Promise<void>(resolve => release = resolve)
+      hold = address => address.includes('/types/') ? undefined : held
+      let key = ''
+      page.batch(() => {
+        const folder = what === 'a row' ? {} : { folder: page.addFolder('Shopping').key }
+        key = page.insert(milk, folder).key
+      })
+      await pause(50)
       page.update(key, { name: 'Buy oat milk' })
-      await until(() => page.pending() === 0 && page.failures().length === 1, 'the next refusal')
+      release()
+      await until(() => page.pending() === 0 && page.failures().length === 1, 'the refusal')
       await pause(100)
-      expect(entryOnDevice().redo).toMatchObject([{ create: { id: `${id}.0` }, row: { data: { name: 'Buy oat milk' } } }])
+      const { id, redo } = entryOnDevice()
+      const { create } = redo[0] as { create?: { id: string } }
+      // The key of the first change in what was sent, which had its number there.
+      expect(create?.id).toMatch(/^[\da-f-]{36}\.0$/)
+      expect(create?.id).not.toContain(id)
     })
 
     it('keeps the change on the device when the other tab did not hear of it', async () => {
