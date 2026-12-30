@@ -109,6 +109,8 @@ export interface IssuerMetadata {
   revocationEndpoint?: string
   /** The server lets the person pick several personas for an app that asks (`multiplePersonas`). */
   multiplePersonasSupported?: boolean
+  /** The server asks a person whether an app may use what others share with them only when the app says so (`sharedWithMe`). */
+  sharedWithMeSupported?: boolean
 }
 
 /**
@@ -678,6 +680,12 @@ export interface SessionOptions {
    * by someone else on the same device adds to the list too: `disconnect()` comes before another person connects.
    */
   multiplePersonas?: boolean
+  /**
+   * True is for an app that shows what other people share with the person (`client.sharedWithMe()`). The consent screen
+   * then asks the person whether the app may, and starts on no. Leave it out in any other app: the person is asked
+   * nothing about sharing. Someone who connected before sees the question at `start({ review: true })`. Needs `access`.
+   */
+  sharedWithMe?: boolean
 }
 
 /** See `SessionOptions.persona`. */
@@ -961,11 +969,15 @@ export class OAuthSession extends EventTarget implements TokenSource {
     if (options.whileAway === true && options.access === undefined) {
       throw new TypeError('whileAway needs access: say what the app asks for')
     }
+    if (options.sharedWithMe === true && options.access === undefined) {
+      throw new TypeError('sharedWithMe needs access: name the kinds of data the app uses')
+    }
     const href = options.access === undefined
       ? request.href
       : await pushRequest(doFetch, issuer, request, options.access, timeoutMs, {
           assignee: options.whileAway === true ? options.clientId : undefined,
           multiplePersonas: options.multiplePersonas === true && issuer.multiplePersonasSupported === true,
+          sharedWithMe: options.sharedWithMe === true && issuer.sharedWithMeSupported === true,
         })
     // `disconnect()` may have run meanwhile, and read back the details as an earlier connection kept them.
     this.issuer = issuer
@@ -1892,6 +1904,7 @@ function checkIssuer(metadata: Record<string, unknown>, issuerUrl: string): Issu
     ...(typeof pushed === 'string' ? { pushedAuthorizationRequestEndpoint: pushed } : {}),
     ...(revocation === undefined ? {} : { revocationEndpoint: revocation }),
     ...(metadata.multiple_personas_supported === true ? { multiplePersonasSupported: true } : {}),
+    ...(metadata.shared_with_me_supported === true ? { sharedWithMeSupported: true } : {}),
   }
 }
 
@@ -1936,7 +1949,7 @@ const PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
  * Pushes the request (RFC 9126) with what the app asks for, and returns the address to send the
  * person to: the authorization endpoint with the client id and the `request_uri` only.
  */
-async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number, { assignee, multiplePersonas }: { assignee?: string, multiplePersonas: boolean }): Promise<string> {
+async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number, { assignee, multiplePersonas, sharedWithMe }: { assignee?: string, multiplePersonas: boolean, sharedWithMe: boolean }): Promise<string> {
   const endpoint = issuer.pushedAuthorizationRequestEndpoint
   if (endpoint === undefined) {
     throw discoveryFailed('The issuer names no pushed authorization request endpoint')
@@ -1959,9 +1972,10 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
     actions: item.actions,
     ...(item.purpose === undefined ? {} : { purpose: item.purpose }),
     ...(multiplePersonas ? { multiple_personas: true } : {}),
+    ...(sharedWithMe ? { shared_with_me: true } : {}),
   }))
   // The same entries again for the app itself: the server takes one answer for all of it, so they ask the same. The
-  // purpose is said once, because the server limits how long the request may be, and so is that it takes several personas.
+  // purpose is said once, because the server limits how long the request may be, and so are the fields about the app.
   const forItself = assignee === undefined ? [] : details.map(({ type, datatypes, actions }) => ({ type, datatypes, actions, assignee }))
   body.set('authorization_details', JSON.stringify([...details, ...forItself]))
   let response: Response
