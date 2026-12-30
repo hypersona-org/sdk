@@ -105,3 +105,83 @@ it.each(WHO)('keeps the later of two refused changes when the clock is set back 
   })
   expect(wrong).toEqual([])
 })
+
+it.each([1_000 * 60, 1_000 * 60 * 60])('sends a change at once when an earlier one failed and the clock is then set back %i ms', async (ms) => {
+  const { wrong } = await play(1, async (world) => {
+    const tab = await open(world)
+    const keys = ['one', 'two'].map(name => tab.insert(todo(name)).key)
+    await online(world, tab)
+    let isFirst = true
+    world.fault = () => {
+      const fault = isFirst ? 'busy' : undefined
+      isFirst = false
+      return fault
+    }
+    tab.update(tab.currentKey(keys[0]!), { name: 'ONE' })
+    await pause(100)
+    world.clock.setBack(ms)
+    tab.update(tab.currentKey(keys[1]!), { name: 'TWO' })
+    await pause(1_000)
+    expect(stored(world).map(({ name }) => name).sort()).toEqual(['ONE', 'TWO'])
+    expect(tab.pending()).toBe(0)
+    tab.close()
+  })
+  expect(wrong).toEqual([])
+})
+
+it.each(['this tab', 'the other tab', 'both tabs'])('stores the later change of two tabs when the clock was set back before both, and %s closes', async (closes) => {
+  const { wrong } = await play(1, async (world) => {
+    const first = await open(world, 'mine')
+    const { key } = first.insert(todo('start'))
+    await online(world, first)
+    const second = await open(world, 'mine')
+    await pause(100)
+    world.clock.setBack(3_600_000)
+    await pause(60_000)
+    world.fake.offline = true
+    first.update(first.currentKey(key), { name: 'older' })
+    await pause(5_000)
+    second.update([...second.rows.keys()][0]!, { name: 'newer' })
+    await pause(5_000)
+    if (closes !== 'the other tab') first.close()
+    if (closes !== 'this tab') second.close()
+    const last = closes === 'both tabs' ? await open(world, 'mine') : closes === 'this tab' ? second : first
+    await pause(20_000)
+    await online(world, last)
+    await pause(5_000)
+    expect(stored(world)).toEqual([expect.objectContaining({ name: 'newer' })])
+    last.close()
+  })
+  expect(wrong).toEqual([])
+})
+
+it('keeps the later change when the earlier one was not sent after a refused one, and the clock is set back before the next page', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const first = await open(world)
+    const keys = ['milk', 'tea'].map(name => first.insert(todo(name)).key)
+    await online(world, first)
+    const [milk, tea] = keys.map(key => first.currentKey(key)) as [string, string]
+    world.fault = () => 'refuse'
+    first.batch(() => {
+      first.update(milk, { name: 'oat milk' })
+      first.update(tea, { name: 'green tea' })
+    })
+    await online(world, first)
+    first.close()
+    await pause(50)
+    world.clock.setBack(3_600_000)
+    const page = await open(world)
+    await pause(100)
+    page.update(tea, { name: 'black tea' })
+    await online(world, page)
+    world.fault = () => undefined
+    for (const key of [tea, milk]) {
+      page.retry(key)
+      await online(world, page)
+    }
+    expect(stored(world).map(({ name }) => name).sort()).toEqual(['black tea', 'oat milk'])
+    expect(page.failures()).toEqual([])
+    page.close()
+  })
+  expect(wrong).toEqual([])
+})

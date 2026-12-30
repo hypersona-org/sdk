@@ -632,13 +632,25 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /**
    * The latest change this page made or read from the outbox. The executor sends the changes in the order of their
    * times, so the next one is later than every one that waits, also when the device's clock was set back (THU-1407).
+   * When none waits it starts from the clock again: another tab goes by the clock alone.
    */
   let lastCreated = 0
   const createLast = (change: OfflineTransaction) => {
+    if (started && unwritten.size === 0 && executor.getPendingCount() === 0) lastCreated = 0
     lastCreated = Math.max(change.createdAt.getTime(), lastCreated + 1)
     change.createdAt = new Date(lastCreated)
     // Its first try is now. The executor would wait until the clock says again what it said when the change was made.
     change.nextAttemptAt = 0
+    // Nor should it wait for one before it that failed, whose next try is now as far away as the clock went back.
+    if (isSetBack()) executor.getOnlineDetector().notifyOnline()
+  }
+  /** How far the clock of the device is ahead of the time that passed since the page opened. */
+  let ahead = Date.now() - performance.now()
+  /** Whether the clock was set back since this was last asked. */
+  const isSetBack = () => {
+    const was = ahead
+    ahead = Date.now() - performance.now()
+    return ahead < was - 1000
   }
   /** The latest that the clock said when a change came on the screen, made here or read from the outbox. */
   let lastShown = 0
@@ -651,17 +663,16 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** The latest time a person's change has here: what they change next is newer, whatever the clock says. */
   let lastMade = 0
   const madeNow = () => lastMade = Math.max(Date.now(), lastMade + 1)
-  const noteMade = ({ made = 0, each = {} }: Times) => {
-    lastMade = Math.max(lastMade, made, ...Object.values(each))
+  const noteMade = ({ made = 0 }: Times) => {
+    lastMade = Math.max(lastMade, made)
   }
 
   /** Notes the times of the changes the outbox holds. A row shows once they are read, so what is made here comes after. */
   const noteTimes = (changes: OfflineTransaction[]) => {
     changes.forEach(({ createdAt, metadata }) => {
-      const { mades = [], eaches = [] } = (metadata ?? {}) as { mades?: number[], eaches?: [number, Record<string, number>][] }
+      const { mades = [] } = (metadata ?? {}) as { mades?: number[] }
       lastCreated = Math.max(lastCreated, createdAt.getTime())
       mades.forEach(made => noteMade({ made }))
-      eaches.forEach(([, each]) => noteMade({ each }))
     })
     // The executor puts them on the screen right after this.
     clockNow()
@@ -1840,7 +1851,6 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   const showKept = (entry: Kept<T>, waiting: OfflineTransaction[]) => {
     const addresses = new Map(entry.addresses)
-    noteMade(entry)
     entry.later?.forEach(noteMade)
     // Where to find a row or folder that what is made again names.
     addresses.forEach((address, key) => firstKeys.set(key, address))
