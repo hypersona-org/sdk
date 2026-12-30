@@ -56,7 +56,6 @@ class Answers {
   private faulty = false
   /** What the person did in this round: the properties of a row they changed, or that it is `new` or `gone`. */
   private touched = new Map<string, Set<string>>()
-  private inBatch = new Set<string>()
 
   constructor(world: World, outcome: Outcome, settings: AnswersSettings) {
     this.world = world
@@ -191,13 +190,11 @@ class Answers {
     const free = this.world.shuffled([...synced.rows.values()].filter(row => !this.touched.has(idOf(row.data))))
     const [first, second, third] = free
     const batch = (step: () => void) => {
-      const before = new Set(this.touched.keys())
       synced.batch(() => {
         this.nothing(n, third)
         step()
         this.nothing(n, third)
       })
-      if (this.settings.refuse > 0) [...this.touched.keys()].filter(id => !before.has(id)).forEach(id => this.inBatch.add(id))
     }
     const r = this.world.random()
     if (r < 0.4 && first !== undefined) this.edit(n, first)
@@ -219,8 +216,7 @@ class Answers {
     for (const [address, { kind, body }] of [...fake.resources]) {
       if (kind !== 'data') continue
       const todo = JSON.parse(body) as Todo, id = idOf(todo), touched = this.touched.get(id)
-      // Try again leaves out a row of a batch that someone changed since: THU-1408. Until then not a case for this one.
-      if (this.world.chance(0.5) || this.inBatch.has(id)) continue
+      if (this.world.chance(0.5)) continue
       const patch = Object.fromEntries(this.properties().map(property => [property, this.value(id, property)])) as Partial<Todo>
       fake.update(address, JSON.stringify({ ...todo, ...patch }))
       this.world.say(`someone else edits ${id} ${JSON.stringify(patch)}`)
@@ -236,7 +232,6 @@ class Answers {
     world.fake.offline = true
     this.faulty = true
     this.touched = new Map()
-    this.inBatch = new Set()
     for (let i = 1 + world.whole(4); i > 0; i--) {
       if (this.settings.back > 0 && world.chance(this.settings.back)) world.setBack()
       this.change()

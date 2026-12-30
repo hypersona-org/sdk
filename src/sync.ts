@@ -258,9 +258,10 @@ export interface Synced<T> {
    */
   useMine(key: string): void
   /**
-   * Sends a failed write again, and after it the writes of its `batch` that were not sent. One of those that changes or
-   * removes a row that has changed since is left out, so that the newer change is not lost. Of a row that the person
-   * changed again since, only what the newer change sets is left out. A new change to the row in place of a retry drops
+   * Sends a failed write again, and after it the writes of its `batch` that were not sent. Of those, what
+   * only the person changed is stored. A property that someone else changed too, and the removal of a row that someone
+   * else changed, become a `conflict`, and a change of a row that was deleted elsewhere is a failure of its own. Of a
+   * row that the person changed again since, only what the newer change sets is left out. A new change to the row in place of a retry drops
    * those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
    * nothing to send, as for a row that was deleted elsewhere. When someone else changed the row before the person could
    * see it, that change stays and the row is a `conflict`. A new row that the server turns out to have, because the
@@ -1625,11 +1626,35 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const key = current(redo.key)
     const row = rows.get(key) as Row<T> | undefined
     if (row === undefined || seen === undefined) return false
+    if (redo.type === 'delete') return changedSince(seen, row).length === 0 && same(seen.rest, row.rest)
+    return changedSince(seen, row, [...Object.keys(redo.patch.set), ...redo.patch.unset]).length === 0
+  }
+
+  /** Which of these properties, or of all, are not as they were when a change that was not sent was made. */
+  const changedSince = (seen: NonNullable<Later<T>['seen']>, row: Row<T>, names?: string[]): string[] => {
     const now = toAddresses(row.data as Record<string, unknown>)
     const earlier = (seen.before ?? []).map(fromPatch)
-    const isSeen = (name: string) => same(seen.data[name], now[name]) || earlier.some(values => name in values && same(values[name], now[name]))
-    if (redo.type === 'delete') return Object.keys(changedFrom(seen.data, now)).every(isSeen) && same(seen.rest, row.rest)
-    return [...Object.keys(redo.patch.set), ...redo.patch.unset].every(isSeen)
+    return (names ?? Object.keys(changedFrom(seen.data, now)))
+      .filter(name => !same(seen.data[name], now[name]) && !earlier.some(values => name in values && same(values[name], now[name])))
+  }
+
+  /**
+   * Of a change that was not sent, what is made again and what the person is asked: as for any other change, only what
+   * someone else changed too is a question (THU-1408).
+   */
+  const splitChange = (one: Later<T>): { make?: Later<T>, ask?: Later<T> } => {
+    if (isAsSeen(one)) return { make: one }
+    const { redo, seen } = one
+    const row = redo.type === 'update' ? rows.get(current(redo.key)) as Row<T> | undefined : undefined
+    if (redo.type !== 'update' || row === undefined || seen === undefined) return { ask: one }
+    const wanted = fromPatch(redo.patch)
+    const names = changedSince(seen, row, Object.keys(wanted))
+    const mine = Object.keys(wanted).filter(name => !names.includes(name))
+    const open = names.filter(name => !same(asRead(wanted[name]), asRead((row.data as Record<string, unknown>)[name])))
+    return {
+      ...(mine.length === 0 ? {} : { make: { ...one, redo: { ...redo, patch: lessOf(redo.patch, names) } } }),
+      ...(open.length === 0 ? {} : { ask: { ...one, redo: { ...redo, patch: lessOf(redo.patch, Object.keys(wanted).filter(name => !open.includes(name))) } } }),
+    }
   }
 
   /** A failure as the app sees it. */
@@ -2129,8 +2154,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const { redo, later = [] } = kept
     // The same request from every tab that sends this entry again, so the server stores a new row once.
     // What was not sent keeps the key it had, so one that is stored after all is not stored again either.
-    const toMake = stillToMake(later).filter(one => !isDone(one.redo))
-    const rest = toMake.filter(isAsSeen)
+    const parts = stillToMake(later).filter(one => !isDone(one.redo)).map(splitChange)
+    const rest = parts.flatMap(({ make }) => make ?? [])
     // Of another change of such a row, what this one does not change waits for the person as before.
     const besides = rest.flatMap(({ redo: one }) => (one.type === 'update' || one.type === 'delete') && openOf(current(one.key)) !== undefined ? [current(one.key)] : [])
       .filter(key => failures.get(key)?.kept !== kept)
@@ -2155,17 +2180,20 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       storedNextTo(current(one.key), mine, {}, times)
       if (besides.includes(current(one.key))) settle(current(one.key), {}, Object.keys(mine), times)
     })
-    toMake.filter(one => !rest.includes(one)).forEach(askLater)
+    parts.forEach(({ ask }) => ask !== undefined && askLater(ask))
   }
 
   /**
-   * A change that was not sent, of a row that someone changed since. When another change of the row waits for the person,
-   * they are asked about both, each property as they last set it.
+   * A change that was not sent, and that someone else's change met: the person decides. When another change of the row
+   * waits for them, they are asked about both, each property as they last set it.
    */
   const askLater = ({ redo, ...later }: Later<T>) => {
     if (redo.type !== 'update' && redo.type !== 'delete') return
     const key = current(redo.key)
-    if (openOf(key) === undefined) return
+    if (openOf(key) === undefined && isGone(redo)) {
+      record([{ key, kind: redo.type, status: 404, detail: DELETED_ELSEWHERE }], [], undefined, [], later)
+      return
+    }
     if (redo.type === 'delete') {
       endsLater(key, () => recordConflict(key, 'delete', {}, later), { type: 'delete', key }, later)
       return

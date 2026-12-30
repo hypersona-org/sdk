@@ -3051,6 +3051,88 @@ describe('several refused changes that share a row (THU-1348)', () => {
     synced.retry(eggsKey)
     await settled(synced)
     expect(saved()).toEqual(['Buy milk', 'Mint tea', 'Six eggs'])
+    // The person is asked, as for any other change.
+    expect(synced.conflict(teaKey)).toMatchObject(last === 'update' ? { kind: 'update', mine: { name: 'Black tea' } } : { kind: 'delete' })
+    expect(synced.failures().map(({ key }) => key)).not.toContain(eggsKey)
+  })
+
+  describe('a change of a batch whose row someone else changed (THU-1408)', () => {
+    /** Offline, the person renames one to-do and changes a second in the same batch. Someone else changes the second. */
+    async function changedElsewhere(change: (synced: Synced<Todo>, key: string) => void, theirs: Partial<Todo> | 'gone' | undefined, reads: boolean, refuses = true) {
+      const { synced, key: milkKey } = await withRow()
+      const added = synced.insert({ ...milk, name: 'Eggs' }).key
+      await until(() => synced.currentKey(added) !== added, 'the second row')
+      await pause(250)
+      const eggsKey = synced.currentKey(added), address = synced.rows.get(eggsKey)!.resource!
+      fake.offline = true
+      synced.batch(() => {
+        synced.update(milkKey, { name: 'Buy oat milk' })
+        change(synced, eggsKey)
+      })
+      await pause(100)
+      if (theirs === 'gone') fake.resources.delete(address)
+      else if (theirs !== undefined) fake.update(address, JSON.stringify({ ...JSON.parse(fake.resources.get(address)!.body), ...theirs }))
+      if (refuses) connection = body => body.includes('Buy oat milk') ? 'refuse' : undefined
+      fake.offline = false
+      if (reads) await synced.refresh()
+      synced.retryNow()
+      if (refuses) await failed(synced, milkKey)
+      await settled(synced)
+      connection = undefined
+      return { synced, milkKey, eggsKey, stored: () => JSON.parse(fake.resources.get(address)?.body ?? '{}') as Partial<Todo> }
+    }
+    const tickAndRename = (synced: Synced<Todo>, key: string) => synced.update(key, { name: 'Six eggs', actionStatus: 'CompletedActionStatus' })
+    const tick = (synced: Synced<Todo>, key: string) => synced.update(key, { actionStatus: 'CompletedActionStatus' })
+
+    it.each([
+      ['no refusal', tickAndRename, true, false, { name: 'Six eggs' }],
+      ['a refusal, before the page read their change', tickAndRename, false, true, { name: 'Six eggs' }],
+      ['a refusal, after the page read their change', tickAndRename, true, true, { name: 'Six eggs' }],
+      ['a refusal, and they changed something else', tick, true, true, undefined],
+    ] as const)('stores what only the person changed, and asks about the rest: %s', async (_, change, reads, refuses, mine) => {
+      const { synced, milkKey, eggsKey, stored } = await changedElsewhere(change, { name: 'Duck eggs' }, reads, refuses)
+      if (refuses) synced.retry(milkKey)
+      await settled(synced)
+      expect(stored()).toMatchObject({ name: 'Duck eggs', actionStatus: 'CompletedActionStatus' })
+      expect(saved()).toEqual(['Buy oat milk', 'Duck eggs'])
+      expect(synced.conflict(eggsKey)?.mine).toEqual(mine)
+      expect(synced.failures()).toEqual([])
+      if (mine === undefined) return
+      // The question is there on the next page as well, and can be answered.
+      const page = await reload(synced)
+      expect(page.status(eggsKey)).toBe('conflict')
+      page.useMine(eggsKey)
+      await settled(page)
+      expect(stored()).toMatchObject({ name: 'Six eggs', actionStatus: 'CompletedActionStatus' })
+      expect(page.conflict(eggsKey)).toBeUndefined()
+    })
+
+    it('asks nothing when both sides want the same', async () => {
+      const { synced, milkKey, eggsKey } = await changedElsewhere(tickAndRename, { name: 'Six eggs' }, true)
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(saved()).toEqual(['Buy oat milk', 'Six eggs'])
+      expect(synced.status(eggsKey)).toBe('synced')
+    })
+
+    it('asks about a removal, and removes the row after all when the person says so', async () => {
+      const { synced, milkKey, eggsKey } = await changedElsewhere((page, key) => page.remove(key), { name: 'Duck eggs' }, true)
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(saved()).toEqual(['Buy oat milk', 'Duck eggs'])
+      expect(synced.conflict(eggsKey)?.kind).toBe('delete')
+      synced.useMine(eggsKey)
+      await settled(synced)
+      expect(saved()).toEqual(['Buy oat milk'])
+    })
+
+    it('says so when the row was deleted elsewhere', async () => {
+      const { synced, milkKey, eggsKey } = await changedElsewhere(tick, 'gone', true)
+      synced.retry(milkKey)
+      await settled(synced)
+      expect(saved()).toEqual(['Buy oat milk'])
+      expect(synced.failures()).toMatchObject([{ key: eggsKey, kind: 'update', status: 404 }])
+    })
   })
 
   // THU-1361

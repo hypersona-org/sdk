@@ -13,7 +13,6 @@ export const PINNED: { program: ProgramName, seed: number, lost: string }[] = [
   // #78
   { program: 'moves', seed: 34, lost: 'a new row shown twice while a change of an earlier page waited' },
   { program: 'moves', seed: 71, lost: 'a new row shown twice while a change of an earlier page waited' },
-  { program: 'answers, late', seed: 2, lost: 'a new row shown twice while a change of an earlier page waited' },
   // #99
   { program: 'rows, refused', seed: 13, lost: 'the rest of a refused batch, on Try again' },
   { program: 'pages, refused', seed: 1, lost: 'the rest of a refused batch, on Try again' },
@@ -29,14 +28,14 @@ export const PINNED: { program: ProgramName, seed: number, lost: string }[] = [
   { program: 'rows, refused', seed: 2, lost: 'what someone else changed, when a change before was refused' },
   { program: 'pages, refused', seed: 2, lost: 'what someone else changed, when a change before was refused' },
   // #105
-  { program: 'answers, late', seed: 68, lost: 'an answer given before the rows are read' },
+  { program: 'answers, late', seed: 139, lost: 'an answer given before the rows are read' },
   // #108
   { program: 'rows, refused', seed: 14, lost: 'what the person decides on, when the page closes at the wrong moment' },
   { program: 'pages, refused', seed: 12, lost: 'what the person decides on, when the page closes at the wrong moment' },
   // #109
   { program: 'rows, refused', seed: 20, lost: 'the newer of two refused changes, and a question when a later change is refused' },
   { program: 'pages, refused', seed: 21, lost: 'the newer of two refused changes, and a question when a later change is refused' },
-  { program: 'answers, late', seed: 40, lost: 'the newer of two refused changes, and a question when a later change is refused' },
+  { program: 'answers, late', seed: 115, lost: 'the newer of two refused changes, and a question when a later change is refused' },
   { program: 'answers, two tabs', seed: 55, lost: 'the newer of two refused changes, and a question when a later change is refused' },
   // #113
   { program: 'days', seed: 1, lost: 'flush() offline when several changes wait' },
@@ -51,8 +50,12 @@ export const PINNED: { program: ProgramName, seed: number, lost: string }[] = [
   { program: 'pages, refused', seed: 64, lost: 'both of two refused changes of one row' },
   // #122
   { program: 'moves, refused', seed: 17, lost: 'a new row when only one of two tries is refused' },
-  { program: 'answers, two tabs', seed: 2, lost: 'a new row when only one of two tries is refused' },
+  { program: 'answers, two tabs', seed: 18, lost: 'a new row when only one of two tries is refused' },
   { program: 'answers, two tabs, late', seed: 59, lost: 'a new row when only one of two tries is refused' },
   // #123
   { program: 'moves, refused', seed: 90, lost: 'a refused row in a new folder after the page closed' },
+  // THU-1408
+  { program: 'rows, refused', seed: 17, lost: 'a change that Try again left out, as someone else changed the row' },
+  { program: 'pages, refused', seed: 56, lost: 'a change that Try again left out, as someone else changed the row' },
+  { program: 'answers, late', seed: 4, lost: 'a change that Try again left out, as someone else changed the row' },
 ]

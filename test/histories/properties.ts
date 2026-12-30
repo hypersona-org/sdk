@@ -255,6 +255,10 @@ function faults(world: World, settings: PropertiesSettings): void {
   }
 }
 
+/** Whether the person pressed Try again on a value of their own for this property. */
+const isAnswered = ({ pressed, start, theirs }: Subject, name: string) =>
+  pressed.has(name) && !same(pressed.get(name), start[name]) && !same(pressed.get(name), theirs.get(name))
+
 function judge(subject: Subject, now: Values, names: string[], outcome: Outcome): void {
   const at = subject.address.split('/').at(-1)
   for (const name of names) {
@@ -270,7 +274,7 @@ function judge(subject: Subject, now: Values, names: string[], outcome: Outcome)
       if (!asked) outcome.wrong.push(`both changed it, mine is gone and nobody asked: ${what}`)
     }
     else if (asked) outcome.notes.push(`asked, and theirs was overwritten: ${what}, not ${show(theirs)}`)
-    // Try again writes what the person saw as refused: that is an answer.
-    else (subject.pressed.has(name) && same(subject.pressed.get(name), value) ? outcome.notes : outcome.wrong).push(`both changed it, theirs is gone and nobody asked: ${what}, not ${show(theirs)}`)
+    // Try again writes what the person saw as refused: that is an answer, also for what they made of it later.
+    else (isAnswered(subject, name) && same(value, mine) || subject.pressed.has(name) && same(subject.pressed.get(name), value) ? outcome.notes : outcome.wrong).push(`both changed it, theirs is gone and nobody asked: ${what}, not ${show(theirs)}`)
   }
 }
