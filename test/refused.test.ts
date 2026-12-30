@@ -1,4 +1,4 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
@@ -1278,6 +1278,73 @@ describe('refused changes and the other tabs', () => {
       await until(() => first.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
     })
 
+    it('keeps what was changed with it, and the newer of another new row of its batch', async () => {
+      const [first, other] = [tab(), tab()]
+      await Promise.all([first.ready, other.ready])
+      const placed = first.insert({ ...milk, name: 'Bake bread' })
+      await until(() => first.currentKey(placed.key) !== placed.key && names(other).length === 1, 'the stored row')
+      const stored = first.currentKey(placed.key)
+      refuse('POST')
+      let [key, second] = ['', '']
+      first.batch(() => {
+        key = first.insert(milk).key
+        second = first.insert({ ...milk, name: 'Slice ham' }).key
+      })
+      await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+      allow()
+      let release = () => {}
+      const held = new Promise<void>(resolve => release = resolve)
+      let posts = 0
+      hold = address => address.includes('/types/') || ++posts !== 2 ? undefined : held
+      connection = body => body.includes('milk') ? 'refuse' : undefined
+      first.retry(key)
+      other.retry(key)
+      first.batch(() => {
+        first.update(key, { name: 'Buy oat milk' })
+        first.update(second, { name: 'Slice cheese' })
+        first.update(stored, { name: 'Bake rye bread' })
+      })
+      await until(() => first.failure(key)?.wanted?.data.name === 'Buy oat milk' && first.pending() === 0 && posts === 2, 'the change in the refused row')
+      await pause(100)
+      release()
+      await until(() => other.pending() === 0, 'the other try')
+      await pause(100)
+      connection = undefined
+      hold = undefined
+      expect(other.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
+      expect(other.failure(key)?.notSent?.map(({ kind, wanted }) => [kind, wanted?.data.name])).toEqual([['insert', 'Slice cheese'], ['update', undefined]])
+      other.retry(key)
+      await until(() => saved().join() === 'Bake rye bread,Buy oat milk,Slice cheese', 'every change')
+      await until(() => first.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
+    })
+
+    it('keeps the change when the clock of the device went back since the refusal', async () => {
+      const before = tab()
+      await before.ready
+      refuse('POST')
+      const { key } = before.insert(milk)
+      await until(() => before.failures().length === 1, 'the refusal')
+      await pause(50)
+      before.close()
+      await pause(30)
+      const now = Date.now
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() - 3_600_000)
+      onTestFinished(() => clock.mockRestore())
+      const page = tab()
+      await page.ready
+      await until(() => page.failures().length === 1, 'the refusal after the page was opened again')
+      page.retry(key)
+      page.update(key, { name: 'Buy oat milk' })
+      await until(() => page.pending() === 0 && page.failures().length === 1, 'the next refusal')
+      await pause(100)
+      page.close()
+      await pause(30)
+      const last = tab()
+      await last.ready
+      await until(() => last.failures().length === 1, 'the refusal on the device')
+      expect(last.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
+    })
+
     it('keeps the change on the device when the other tab did not hear of it', async () => {
       const list = new RefusedChanges<Todo>(device, 'todos', navigator.locks, () => undefined)
       const entry = (id: string, name: string, made: number): Kept<Todo> => {
@@ -1285,7 +1352,9 @@ describe('refused changes and the other tabs', () => {
         return { id, failures: [{ key: row.key, kind: 'insert', wanted: row, detail: 'No' }], redo: [{ type: 'insert', row }], addresses: [], made }
       }
       list.put(entry('changed', 'Buy oat milk', 2))
-      list.put(entry('older', 'Buy milk', 1))
+      const next = { ...entry('next', 'Bake bread', 1), failures: [{ key: 'urn:uuid:2', kind: 'insert' as const, detail: 'No' }] }
+      list.put(next)
+      list.put(entry('older', 'Buy milk', 1), [['next', 'urn:uuid:2']])
       expect((await list.load())?.entries.map(({ id }) => id)).toEqual(['changed'])
       list.put(entry('newest', 'Buy soy milk', 3))
       expect((await list.load())?.entries.map(({ id }) => id)).toEqual(['newest'])

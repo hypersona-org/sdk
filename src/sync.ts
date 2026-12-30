@@ -1585,13 +1585,25 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return kept !== undefined && redo?.type === 'insert' && more === undefined && current(redo.row.key) === key && isBefore(times.made, kept.made) ? { kept, redo } : undefined
   }
 
+  /**
+   * The changes that an entry has kept and those that were not sent now. Another tab that was refused the same batch kept
+   * the same ones, and of a new row that was changed there since, the newer one stays.
+   */
+  const joinedLater = (kept: Later<T>[] = [], later: Later<T>[]): Later<T>[] => {
+    const isSameRow = (one: Later<T>, other: Later<T>) => one.redo.type === 'insert' && isInsertOf(other.redo, one.redo.row.key)
+    const left = later.filter(one => !kept.some(other => isSameRow(one, other) && isBefore(one.made, other.made)))
+    return [...kept.filter(one => !left.some(other => same(other.redo, one.redo) || isSameRow(one, other))), ...left]
+  }
+
   /** Refuses a change that is sent now. What an earlier refusal of the row, or a question about it, kept stays with it. */
   const refuse = (write: FailedWrite<T>, given: Redo<T>[], change: Change) => {
     const before = refusedBefore(write.key)
     const made = given.length === 1 && given[0]!.type === 'insert' ? newerInsert(write.key, change) : undefined
     if (made !== undefined) {
       const { row } = made.redo
-      record([{ ...write, wanted: row }], given.map(one => ({ first: (one as typeof made.redo).row, ...one, row }) as Redo<T>), change, undefined, timesOf(made.kept))
+      const { later, addresses } = made.kept
+      record([{ ...write, wanted: row }], given.map(one => ({ first: (one as typeof made.redo).row, ...one, row }) as Redo<T>), change, joinedLater(later, laterOf(change.after ?? [])), timesOf(made.kept))
+      addAddresses(failures.get(write.key)!.kept, addresses)
       return
     }
     const earlier = updateIn(before) ?? askedOf(write.key)
@@ -1606,12 +1618,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       patch: toPatch({ ...fromPatch(earlier.patch), ...fromPatch(lessOf(one.patch, newer)) }),
       ...(one.base === undefined || earlier.base === undefined ? {} : { base: toPatch({ ...fromPatch(one.base), ...fromPatch(earlier.base) }) }),
     })
-    const later = laterOf(change.after ?? [])
-    // Another tab that was refused the same batch kept the same changes.
-    const kept = (before?.later ?? []).filter(one => !later.some(other => same(other.redo, one.redo)))
+    const later = joinedLater(before?.later, laterOf(change.after ?? []))
     const [only] = redo
     const wanted = write.wanted === undefined || earlier === undefined || only?.type !== 'update' ? {} : { wanted: { ...write.wanted, data: withValues(write.wanted.data, fromPatch(only.patch)) } }
-    record([{ ...write, ...wanted }], redo, change, [...kept, ...later], times)
+    record([{ ...write, ...wanted }], redo, change, later, times)
     if (before !== undefined) addAddresses(failures.get(write.key)!.kept, before.addresses)
   }
   const addAddresses = (kept: Kept<T>, addresses: [string, string][]) => {
@@ -2354,10 +2364,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // The insert has the whole row from here on. Left there, the mark would make a later change write all of it.
       rebase.delete(key)
       const withRow = (redo: Redo<T>): Redo<T> => redo.type === 'insert' && isInsertOf(redo, key) ? { first: redo.row, ...redo, row } : redo
-      const time = made === undefined ? {} : { made }
-      if (kept.redo.length === 1 && kept.redo.some(redo => isInsertOf(redo, key))) Object.assign(kept, time)
+      // Newer than what it changes, also when the clock of the device went back since.
+      const since = (before: Times) => (made === undefined ? {} : { made: Math.max(made, (before.made ?? 0) + 1) })
+      if (kept.redo.length === 1 && kept.redo.some(redo => isInsertOf(redo, key))) Object.assign(kept, since(kept))
       kept.redo = kept.redo.map(withRow)
-      if (kept.later !== undefined) kept.later = kept.later.map(one => ({ ...one, ...(isInsertOf(one.redo, key) ? time : {}), redo: withRow(one.redo) }))
+      if (kept.later !== undefined) kept.later = kept.later.map(one => ({ ...one, ...(isInsertOf(one.redo, key) ? since(one) : {}), redo: withRow(one.redo) }))
       renew(kept)
     }
     const failed = failures.get(key)
