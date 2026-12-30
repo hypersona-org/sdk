@@ -1248,12 +1248,21 @@ describe('refused changes and the other tabs', () => {
   })
 
   describe('a new row that is changed in one tab while another one tries it again (THU-1371)', () => {
+    /** The one entry that the device has of refused changes. */
+    const entryOnDevice = () => {
+      const { refused } = JSON.parse(device.values.get(refusedKeys()[0]!)!) as { refused: Kept<Todo>[] }
+      expect(refused).toHaveLength(1)
+      return refused[0]!
+    }
+
     it.each(['refused', 'stored'])('keeps the change when the other try is %s after it', async (end) => {
       const [first, other] = [tab(), tab()]
       await Promise.all([first.ready, other.ready])
       refuse('POST')
       const { key } = first.insert(milk)
       await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+      await pause(100)
+      const refused = entryOnDevice()
       allow()
       // The one that changes the row hears first that it is refused, and the other one a while later how it ended.
       let release = () => {}
@@ -1267,9 +1276,14 @@ describe('refused changes and the other tabs', () => {
       first.update(key, { name: 'Buy oat milk' })
       await until(() => posts === 2 && first.failure(key)?.wanted?.data.name === 'Buy oat milk', 'the change in the refused row')
       await pause(100)
+      const changed = entryOnDevice()
+      // Another entry than the one that the other tab tries, of the same new row: it keeps its idempotency key.
+      expect(changed.id).not.toBe(refused.id)
+      expect(changed.redo).toMatchObject([{ type: 'insert', create: { id: refused.id }, first: { data: { name: 'Buy milk' } }, row: { data: { name: 'Buy oat milk' } } }])
       release()
       await until(() => answers === 2 && other.pending() === 0, 'the other try')
       await pause(100)
+      expect(entryOnDevice()).toMatchObject({ made: changed.made, redo: changed.redo })
       connection = undefined
       hold = undefined
       expect(first.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
@@ -1345,6 +1359,29 @@ describe('refused changes and the other tabs', () => {
       expect(last.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
     })
 
+    it('keeps the idempotency key of a new row that an earlier version of the SDK kept without one', async () => {
+      const before = tab()
+      await before.ready
+      refuse('POST')
+      const { key } = before.insert(milk)
+      await until(() => before.failures().length === 1, 'the refusal')
+      await pause(50)
+      before.close()
+      await pause(30)
+      const { id } = entryOnDevice()
+      const name = refusedKeys()[0]!
+      device.values.set(name, device.values.get(name)!.replace(/,"create":\{[^}]*\}/, ''))
+      expect(entryOnDevice().redo).toEqual([{ type: 'insert', row: { key, data: expect.anything() } }])
+      const page = tab()
+      await page.ready
+      await until(() => page.failures().length === 1, 'the refusal after the page was opened again')
+      page.retry(key)
+      page.update(key, { name: 'Buy oat milk' })
+      await until(() => page.pending() === 0 && page.failures().length === 1, 'the next refusal')
+      await pause(100)
+      expect(entryOnDevice().redo).toMatchObject([{ create: { id: `${id}.0` }, row: { data: { name: 'Buy oat milk' } } }])
+    })
+
     it('keeps the change on the device when the other tab did not hear of it', async () => {
       const list = new RefusedChanges<Todo>(device, 'todos', navigator.locks, () => undefined)
       const entry = (id: string, name: string, made: number): Kept<Todo> => {
@@ -1352,8 +1389,8 @@ describe('refused changes and the other tabs', () => {
         return { id, failures: [{ key: row.key, kind: 'insert', wanted: row, detail: 'No' }], redo: [{ type: 'insert', row }], addresses: [], made }
       }
       list.put(entry('changed', 'Buy oat milk', 2))
-      const next = { ...entry('next', 'Bake bread', 1), failures: [{ key: 'urn:uuid:2', kind: 'insert' as const, detail: 'No' }] }
-      list.put(next)
+      list.put({ ...entry('next', 'Bake bread', 1), failures: [{ key: 'urn:uuid:2', kind: 'update', detail: 'No' }], redo: [] })
+      expect((await list.load())?.entries.map(({ id }) => id)).toEqual(['changed', 'next'])
       list.put(entry('older', 'Buy milk', 1), [['next', 'urn:uuid:2']])
       expect((await list.load())?.entries.map(({ id }) => id)).toEqual(['changed'])
       list.put(entry('newest', 'Buy soy milk', 3))
