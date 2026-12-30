@@ -36,7 +36,7 @@ Publishing is an owner decision. The first version went out by hand. release-ple
 
 ## Random histories
 
-A bug in offline sync shows only when a few things happen in one order: an edit, a lost answer, a page that closes, another edit. `test/histories/` plays such orders at random against the fixture server and checks that nothing a person changed is gone without a word: it is stored, or it is listed in `failures()` or `conflict()`. A change to `src/sync.ts`, `src/refused.ts` or `src/tab-outbox.ts` needs these to stay right.
+A bug in offline sync shows only when a few things happen in one order: an edit, a lost answer, a page that closes, another edit. `test/histories/` plays such orders at random against the fixture server and checks that nothing a person changed is gone without a word: it is stored, or it is listed in `failures()` or `conflict()`. `moves.ts` checks less: every row must be there once, and an older version of it is only noted, as moving a row takes the place of an edit that waits. A change to `src/sync.ts`, `src/refused.ts` or `src/tab-outbox.ts` needs these to stay right.
 
 A history comes from a program and a seed. It runs on a clock of its own (`clock.ts`), where timers, dates, ids and messages between tabs come from the seed too. The same seed is the same history on every machine, and minutes of it take milliseconds.
 
@@ -48,7 +48,7 @@ A history comes from a program and a seed. It runs on a clock of its own (`clock
 | `days.ts` | A bad connection, a call to `flush()` after each part of the day, and a page that dies |
 | `tab-order.ts` | Tabs that open, close and disconnect on one outbox |
 
-`npm test` plays the histories in `pinned.ts`, which each lost something before a fix, and the first 40 seeds of every program. Programs with `known` in `programs.ts` still find a loss that has an issue: `npm test` plays only their pinned histories.
+`npm test` plays the histories in `pinned.ts`, which each went wrong before a fix, and the first 40 seeds of every program. Programs with `known` in `programs.ts` still find a loss that has an issue: `npm test` plays only their pinned histories.
 
 A long round takes new seeds. Each night `.github/workflows/histories.yml` runs one on `main`, and its *Run workflow* button starts one with the number of histories you choose, on the branch you choose. It fails when a program without `known` loses something. On your machine:
 
@@ -65,4 +65,4 @@ When a round finds a loss, it prints the seed and the last command above with it
 2. Make the shortest test of it in `test/sync.test.ts`, and the fix.
 3. Add the program, the seed and what was lost to `pinned.ts`. Check that it fails without your fix.
 
-A change to a program makes other histories of the same seeds, so the pinned ones no longer show what they did. Run the changed program on the version before each fix in `pinned.ts` (copy `test/` over that commit in a worktree) and pin seeds that fail there and pass on `main`.
+A change to a program makes other histories of the same seeds, so the pinned ones no longer show what they did. Run the changed program on the version before each fix in `pinned.ts` (copy `test/`, `fixtures/` and `vitest.histories.config.ts` over that commit in a worktree) and pin seeds that fail there and pass on `main`.

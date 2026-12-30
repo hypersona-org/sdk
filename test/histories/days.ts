@@ -55,6 +55,8 @@ class Days {
   private busy = new Set<string>()
   /** Rows of a batch that was not sent because the server refused another row of it: THU-1408. */
   private readonly unsent = new Set<string>()
+  /** The rows this person edited, by key: one that is gone is on no screen. */
+  private readonly idByKey = new Map<string, string>()
   private ids = 0
   private versions = 0
 
@@ -92,8 +94,8 @@ class Days {
     synced.onStatus(() => {
       this.keys(tab).forEach(key => tab.heard.set(key, synced.status(key)))
       for (const { key } of synced.failures().flatMap(({ notSent = [] }) => notSent)) {
-        const row = synced.rows.get(key)
-        if (row !== undefined) this.unsent.add(idOf(row.data))
+        const id = this.idByKey.get(key)
+        if (id !== undefined) this.unsent.add(id)
       }
     })
     return tab
@@ -134,6 +136,7 @@ class Days {
     this.world.say(`edits ${name}`)
     this.moment()
     keys.add(row.key)
+    this.idByKey.set(row.key, id)
     synced.update(row.key, { name })
   }
 
@@ -158,7 +161,8 @@ class Days {
     else if (r < 0.8 && r >= 0.7) synced.batch(() => rows.slice(0, 2).forEach(row => this.edit(tab, row)))
     else if (r < 0.85 && r >= 0.8) {
       synced.batch(() => undefined)
-      if (first !== undefined) synced.update(first.key, { name: first.data.name })
+      // Not a row with a question: this would answer it.
+      if (first !== undefined && synced.conflict(first.key) === undefined) synced.update(first.key, { name: first.data.name })
     }
     else if (r < 0.9 && r >= 0.85) synced.batch(() => synced.remove(synced.insert(todo('passing')).key))
     else if (r < 0.95 && r >= 0.9) {
@@ -269,11 +273,12 @@ class Days {
         if (this.want.get(id) === wanted.data.name) this.want.delete(id)
       }
     }
-    for (const name of stored) {
-      const id = name.split(' ')[0]!
-      if (!this.unsent.has(id) || this.want.get(id) === name) continue
+    for (const id of this.unsent) {
+      const name = stored.find(one => one.startsWith(`${id} `))
+      if (this.want.get(id) === name) continue
       outcome.notes.push(`not sent, as the rest of its batch was refused: round ${round}, ${this.want.get(id)}`)
-      this.want.set(id, name)
+      if (name === undefined) this.want.delete(id)
+      else this.want.set(id, name)
     }
     const wanted = [...this.want.values()].sort()
     if (JSON.stringify(stored) !== JSON.stringify(wanted)) outcome.wrong.push(`stored something else: round ${round}, ${stored.filter(name => !wanted.includes(name)).join(', ') || 'nothing'} and not ${wanted.filter(name => !stored.includes(name)).join(', ') || 'nothing'}`)

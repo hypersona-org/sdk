@@ -110,7 +110,7 @@ class Moves {
     catch (error) {
       this.world.say(`THROWS ${what} ${String(error)}`)
       // A row that another tab moved can still be listed for a while: THU-1373.
-      const known = this.settings.tabs > 1 && String(error).includes('there is no item in the collection')
+      const known = this.settings.tabs > 1 && /there is no item in the collection|was not found in the collection/.test(String(error))
       this.outcome[known ? 'notes' : 'wrong'].push(`throws: ${what} ${String(error).slice(0, 90)}`)
     }
   }

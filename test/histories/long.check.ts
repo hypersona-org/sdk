@@ -15,7 +15,12 @@ const [part, parts] = PART.split('/').map(Number) as [number, number]
 const chosen = programs.filter(([name], index) => HISTORY === undefined ? index % parts === part - 1 : name === HISTORY)
 const from = FROM === undefined ? Math.floor(Date.now() / 1000) % 1_000_000_000 : Number(FROM)
 
-it('knows the program that is asked for', () => {
+it('knows the program and the numbers that are asked for', () => {
+  // A count such as 2,000 would play nothing, and that looks right.
+  expect(Number.isSafeInteger(Number(COUNT)) && Number(COUNT) > 0, 'COUNT is a number, such as 2000').toBe(true)
+  expect(Number.isSafeInteger(from), 'FROM is a number').toBe(true)
+  expect(SEED === undefined || Number.isSafeInteger(Number(SEED)), 'SEED is a number').toBe(true)
+  expect(part >= 1 && part <= parts, 'PART is such as 2/4').toBe(true)
   expect(chosen.length, `HISTORY is one of: ${programs.map(([name]) => name).join('; ')}`).toBeGreaterThan(0)
 })
 

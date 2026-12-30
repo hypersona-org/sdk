@@ -27,7 +27,12 @@ const ROUNDS = 5
 type Property = 'name' | 'endTime'
 const idOf = (todo: Todo) => todo.name.split(' ')[0]!
 const show = (todo: Todo) => `${todo.name}|${todo.endTime ?? '-'}`
-const listed = (names: string[], others: string[]) => names.filter(name => !others.includes(name)).join(', ') || 'nothing'
+/** The names that others don't have, or have less often. */
+const listed = (names: string[], others: string[]) => {
+  const times = (all: string[], name: string) => all.filter(one => one === name).length
+  const more = [...new Set(names)].filter(name => times(names, name) > times(others, name))
+  return more.map(name => others.includes(name) ? `${name} ${times(names, name)} times` : name).join(', ') || 'nothing'
+}
 
 export function answers(seed: number, settings: AnswersSettings = ANSWERS): Promise<Outcome> {
   return play(seed, (world, outcome) => new Answers(world, outcome, settings).run())
