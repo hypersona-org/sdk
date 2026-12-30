@@ -3,8 +3,8 @@ import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/o
 import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
 import { openSync } from '../src/sync.js'
-import type { DeviceStore, Synced, SyncOptions } from '../src/sync.js'
-import type { Kept } from '../src/refused.js'
+import type { DeviceStore, Row, Synced, SyncOptions } from '../src/sync.js'
+import type { Kept, Later } from '../src/refused.js'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
 import { BASE, FakeHypersona, PERSONA } from './fake-hypersona.js'
@@ -1334,6 +1334,38 @@ describe('refused changes and the other tabs', () => {
       await tryAll(next)
       expect(requests.filter(({ method }) => method === 'POST')).toEqual([])
       expect(saved()).toEqual(['Buy oat milk'])
+    })
+
+    it('is sent with the change made to it, when an earlier SDK left it with the rest of a batch', async () => {
+      const synced = tab()
+      await synced.ready
+      connection = body => body.includes('bread') ? 'refuse' : undefined
+      let eggs = ''
+      synced.batch(() => {
+        synced.insert({ ...milk, name: 'bread' })
+        eggs = synced.insert({ ...milk, name: 'eggs' }).key
+      })
+      synced.update(eggs, { name: 'six eggs' })
+      await until(() => synced.failures()[0]?.notSent?.[0]?.wanted?.data.name === 'six eggs', 'the change of the copy')
+      await pause(50)
+      synced.close()
+      await pause(50)
+      // An earlier SDK said nothing of how a row was sent, and kept the row before its change next to it.
+      const kept = left()
+      const [entry] = kept.refused as [Kept<Todo>]
+      const [later] = entry.later as [Later<Todo>]
+      const { row, first } = later.redo as { row: Row<Todo>, first: Row<Todo> }
+      entry.redo = entry.redo.map(redo => ({ type: 'insert', row: (redo as { row: Row<Todo> }).row }))
+      entry.later = [{ ...later, first, redo: { type: 'insert', row } }]
+      device.values.set(refusedKeys()[0]!, JSON.stringify(kept))
+      // It stored the copy already, and the answer was lost.
+      const todos = await client.shape(todoShape, { container: 'Todos' })
+      connection = undefined
+      await todos.create(first.data, { idempotencyKey: later.id })
+      const next = tab()
+      await next.ready
+      await tryAll(next)
+      expect(saved()).toEqual(['bread', 'six eggs'])
     })
 
     it('says so when the server has its key with something else, and stores it when the person tries again', async () => {
