@@ -1243,6 +1243,7 @@ describe('refused changes and the other tabs', () => {
       maker.retryNow()
       await until(() => saved().join() === 'Bake rye bread,Buy oat milk,Wait', 'both changes')
       await until(() => maker.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
+      expect(names(maker)).toEqual(expect.arrayContaining(['Bake rye bread', 'Buy oat milk']))
     })
   })
 
