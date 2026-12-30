@@ -3035,6 +3035,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     refused.change(asked.at[0], entry => entry.conflict === undefined ? entry : { ...entry, conflict: { ...entry.conflict, mine: toPatch(mine), ...wanted } })
   }
 
+  /** The row still waits for the person. */
+  const setOpen = (key: string) => setStatus([key], failures.has(key) ? 'failed' : 'conflict')
+
   /** Whether the person is still to decide on a removal of the row that is newer than this change of it. */
   const waitsForRemoval = (key: string, times: Times): boolean => {
     const [refusedRemoval] = refusedBefore(key)?.redo.filter(redo => redo.type === 'delete' && current(redo.key) === key) ?? []
@@ -3044,7 +3047,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const settle = (key: string, kept: Record<string, unknown>, stores: string[] | 'whole row', times: Times) => {
     // The removal decides on all of the row: nothing of an earlier change is asked next to it (THU-1422).
     if (waitsForRemoval(key, times)) {
-      setStatus([key], failures.has(key) ? 'failed' : 'conflict')
+      setOpen(key)
       return
     }
     // What the person set again since is still theirs to decide on.
@@ -3063,7 +3066,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       const open = openOf(key)
       const older = over.filter(name => open !== undefined && isBefore(timeOf(open.times, name), timeOf(times, name)))
       if (older.length > 0) leaveToStored(key, older)
-      setStatus([key], failures.has(key) ? 'failed' : 'conflict')
+      setOpen(key)
     }
   }
 
