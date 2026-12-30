@@ -2,6 +2,17 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.18.2](https://github.com/hypersona-org/sdk/compare/v0.18.1...v0.18.2) (2026-12-30)
+
+
+### Bug Fixes
+
+* **oauth:** start a connection while an old one ends ([#119](https://github.com/hypersona-org/sdk/issues/119)) ([4b3c49f](https://github.com/hypersona-org/sdk/commit/4b3c49f43b6e281a1eca13abb3d04aefa1cceb95))
+* **sync:** keep an edit made as the page closes ([#118](https://github.com/hypersona-org/sdk/issues/118)) ([931b0ad](https://github.com/hypersona-org/sdk/commit/931b0ade79cc77a14d69b59ae4a8559d4d9771b0))
+* **sync:** keep both of two refused changes of one row ([#121](https://github.com/hypersona-org/sdk/issues/121)) ([f7428bd](https://github.com/hypersona-org/sdk/commit/f7428bdd3ed424ade88f6db2b4c5be169e706555))
+* **sync:** store a new row once when only one of two tries is refused ([#122](https://github.com/hypersona-org/sdk/issues/122)) ([bfbcfed](https://github.com/hypersona-org/sdk/commit/bfbcfed836b8218d203960eb1773b717cb15965b))
+* **sync:** store a refused row in a new folder after the page closed ([#123](https://github.com/hypersona-org/sdk/issues/123)) ([ec4962e](https://github.com/hypersona-org/sdk/commit/ec4962ecc4a2421fc7cdfd11c4ad5b3cac0c7b86))
+
 ## [0.18.1](https://github.com/hypersona-org/sdk/compare/v0.18.0...v0.18.1) (2026-12-29)
 
 
