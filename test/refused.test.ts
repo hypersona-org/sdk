@@ -1,9 +1,10 @@
-import { afterEach, beforeEach, describe, expect, it } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, onTestFinished, vi } from 'vitest'
 import type { LeaderElection, OnlineDetector, StorageAdapter } from '@tanstack/offline-transactions'
 import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
 import { openSync } from '../src/sync.js'
 import type { DeviceStore, Row, Synced, SyncOptions } from '../src/sync.js'
+import { RefusedChanges } from '../src/refused.js'
 import type { Kept, Later } from '../src/refused.js'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
@@ -1194,6 +1195,211 @@ describe('refused changes and the other tabs', () => {
     expect(saved()).toEqual(['Buy milk'])
     expect([first, other].map(one => [names(one), one.failures()])).toEqual([[['Buy milk'], []], [['Buy milk'], []]])
     expect(refusedKeys()).toEqual([])
+  })
+
+  describe('of a row that this tab made, and still has under its first key (THU-1371)', () => {
+    /** Two rows made in one tab, which can't send a third one, and another tab that has them by their address. */
+    const twoTabs = async () => {
+      const maker = tab()
+      await maker.ready
+      connection = body => body.includes('Wait') ? 'drop' : undefined
+      const first = maker.insert(milk).key
+      const second = maker.insert({ ...milk, name: 'Bake bread' }).key
+      maker.insert({ ...milk, name: 'Wait' })
+      await until(() => documents().length === 2 && maker.status(second) === 'synced', 'the rows')
+      const other = tab()
+      await other.ready
+      await until(() => names(other).length === 2, 'the rows in the other tab')
+      const keyOf = (name: string) => other.rows.toArray.find(({ data }) => data.name === name)!.key
+      return { maker, other, first, second, keyOf }
+    }
+
+    it('says so in this tab, and can be sent again there', async () => {
+      const { maker, other, first, keyOf } = await twoTabs()
+      connection = body => body.includes('Wait') ? 'drop' : 'refuse'
+      const key = keyOf('Buy milk')
+      expect(maker.currentKey(first)).toBe(first)
+      other.update(key, { name: 'Buy oat milk' })
+      await until(() => maker.failures().length === 1, 'the refusal in this tab')
+      expect(maker.failure(first)).toMatchObject({ kind: 'update', status: 403 })
+      maker.retry(maker.failures()[0]!.key)
+      connection = undefined
+      maker.retryNow()
+      await until(() => saved().includes('Buy oat milk'), 'the change')
+      await until(() => maker.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
+    })
+
+    it.each(['change', 'removal'])('sends a %s that was left out of the refused batch too', async (kind) => {
+      const { maker, other, keyOf } = await twoTabs()
+      connection = body => body.includes('Wait') ? 'drop' : 'refuse'
+      const [one, two] = [keyOf('Buy milk'), keyOf('Bake bread')]
+      other.batch(() => {
+        other.update(one, { name: 'Buy oat milk' })
+        if (kind === 'change') other.update(two, { name: 'Bake rye bread' })
+        else other.remove(two)
+      })
+      await until(() => maker.failures().length === 1, 'the refusal in this tab')
+      maker.retry(maker.failures()[0]!.key)
+      connection = undefined
+      maker.retryNow()
+      const left = kind === 'change' ? ['Bake rye bread', 'Buy oat milk'] : ['Buy oat milk']
+      await until(() => saved().join() === [...left, 'Wait'].join(), 'both changes')
+      await until(() => maker.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
+      await until(() => names(maker).filter(name => name !== 'Wait').toSorted().join() === left.join(), 'the rows in this tab')
+    })
+  })
+
+  describe('a new row that is changed in one tab while another one tries it again (THU-1371)', () => {
+    /** The one entry that the device has of refused changes. */
+    const entryOnDevice = () => {
+      const { refused } = JSON.parse(device.values.get(refusedKeys()[0]!)!) as { refused: Kept<Todo>[] }
+      expect(refused).toHaveLength(1)
+      return refused[0]!
+    }
+
+    it.each(['refused', 'stored'])('keeps the change when the other try is %s after it', async (end) => {
+      const [first, other] = [tab(), tab()]
+      await Promise.all([first.ready, other.ready])
+      refuse('POST')
+      const { key } = first.insert(milk)
+      await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+      await pause(100)
+      const refused = entryOnDevice()
+      allow()
+      // The one that changes the row hears first that it is refused, and the other one a while later how it ended.
+      let release = () => {}
+      const held = new Promise<void>(resolve => release = resolve)
+      let posts = 0
+      hold = address => address.includes('/types/') || ++posts !== 2 ? undefined : held
+      let answers = 0
+      connection = () => answers++ === 0 || end === 'refused' ? 'refuse' : undefined
+      first.retry(key)
+      other.retry(key)
+      first.update(key, { name: 'Buy oat milk' })
+      await until(() => posts === 2 && first.failure(key)?.wanted?.data.name === 'Buy oat milk', 'the change in the refused row')
+      await pause(100)
+      const changed = entryOnDevice()
+      // Another entry than the one that the other tab tries, of the same new row: it keeps its idempotency key.
+      expect(changed.id).not.toBe(refused.id)
+      expect(changed.redo).toMatchObject([{ type: 'insert', create: { id: refused.id }, first: { data: { name: 'Buy milk' } }, row: { data: { name: 'Buy oat milk' } } }])
+      release()
+      await until(() => answers === 2 && other.pending() === 0, 'the other try')
+      await pause(100)
+      expect(entryOnDevice()).toMatchObject({ made: changed.made, redo: changed.redo })
+      expect([first.status(key), other.status(key)]).toEqual(['failed', 'failed'])
+      connection = undefined
+      hold = undefined
+      expect(first.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
+      first.retry(key)
+      await until(() => saved().join() === 'Buy oat milk', 'the changed row')
+      await until(() => first.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
+    })
+
+    it('keeps what was changed with it, and the newer of another new row of its batch', async () => {
+      const [first, other] = [tab(), tab()]
+      await Promise.all([first.ready, other.ready])
+      const placed = first.insert({ ...milk, name: 'Bake bread' })
+      await until(() => first.currentKey(placed.key) !== placed.key && names(other).length === 1, 'the stored row')
+      const stored = first.currentKey(placed.key)
+      refuse('POST')
+      let [key, second] = ['', '']
+      first.batch(() => {
+        key = first.insert(milk).key
+        second = first.insert({ ...milk, name: 'Slice ham' }).key
+      })
+      await until(() => first.failures().length === 1 && other.failures().length === 1, 'both')
+      allow()
+      let release = () => {}
+      const held = new Promise<void>(resolve => release = resolve)
+      let posts = 0
+      hold = address => address.includes('/types/') || ++posts !== 2 ? undefined : held
+      connection = body => body.includes('milk') ? 'refuse' : undefined
+      first.retry(key)
+      other.retry(key)
+      first.batch(() => {
+        first.update(key, { name: 'Buy oat milk' })
+        first.update(second, { name: 'Slice cheese' })
+        first.update(stored, { name: 'Bake rye bread' })
+      })
+      await until(() => first.failure(key)?.wanted?.data.name === 'Buy oat milk' && first.pending() === 0 && posts === 2, 'the change in the refused row')
+      await pause(100)
+      release()
+      await until(() => other.pending() === 0, 'the other try')
+      await pause(100)
+      connection = undefined
+      hold = undefined
+      expect(other.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
+      expect(other.failure(key)?.notSent?.map(({ kind, wanted }) => [kind, wanted?.data.name])).toEqual([['insert', 'Slice cheese'], ['update', undefined]])
+      other.retry(key)
+      await until(() => saved().join() === 'Bake rye bread,Buy oat milk,Slice cheese', 'every change')
+      await until(() => first.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
+    })
+
+    it('keeps the change when the clock of the device went back since the refusal', async () => {
+      const before = tab()
+      await before.ready
+      refuse('POST')
+      const { key } = before.insert(milk)
+      await until(() => before.failures().length === 1, 'the refusal')
+      await pause(50)
+      before.close()
+      await pause(30)
+      const now = Date.now
+      const clock = vi.spyOn(Date, 'now').mockImplementation(() => now() - 3_600_000)
+      onTestFinished(() => clock.mockRestore())
+      const page = tab()
+      await page.ready
+      await until(() => page.failures().length === 1, 'the refusal after the page was opened again')
+      page.retry(key)
+      page.update(key, { name: 'Buy oat milk' })
+      await until(() => page.pending() === 0 && page.failures().length === 1, 'the next refusal')
+      await pause(100)
+      page.close()
+      await pause(30)
+      const last = tab()
+      await last.ready
+      await until(() => last.failures().length === 1, 'the refusal on the device')
+      expect(last.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
+    })
+
+    it.each(['a row', 'a folder with a row'])('gives %s that is changed before its refusal another entry with the same idempotency key', async (what) => {
+      const page = tab(what === 'a row' ? {} : { folders: true })
+      await page.ready
+      refuse('POST')
+      let release = () => {}
+      const held = new Promise<void>(resolve => release = resolve)
+      hold = address => address.includes('/types/') ? undefined : held
+      let key = ''
+      page.batch(() => {
+        const folder = what === 'a row' ? {} : { folder: page.addFolder('Shopping').key }
+        key = page.insert(milk, folder).key
+      })
+      await pause(50)
+      page.update(key, { name: 'Buy oat milk' })
+      release()
+      await until(() => page.pending() === 0 && page.failures().length === 1, 'the refusal')
+      await pause(100)
+      const { id, redo } = entryOnDevice()
+      const { create } = redo[0] as { create?: { id: string } }
+      // The key of the first change in what was sent, which had its number there.
+      expect(create?.id).toMatch(/^[\da-f-]{36}\.0$/)
+      expect(create?.id).not.toContain(id)
+    })
+
+    it('keeps the change on the device when the other tab did not hear of it', async () => {
+      const list = new RefusedChanges<Todo>(device, 'todos', navigator.locks, () => undefined)
+      const entry = (id: string, name: string, made: number): Kept<Todo> => {
+        const row = { key: 'urn:uuid:1', data: { ...milk, name } }
+        return { id, failures: [{ key: row.key, kind: 'insert', wanted: row, detail: 'No' }], redo: [{ type: 'insert', row }], addresses: [], made }
+      }
+      list.put(entry('changed', 'Buy oat milk', 2))
+      list.put({ ...entry('next', 'Bake bread', 1), failures: [{ key: 'urn:uuid:2', kind: 'update', detail: 'No' }], redo: [] })
+      expect((await list.load())?.entries.map(({ id }) => id)).toEqual(['changed', 'next'])
+      list.put(entry('older', 'Buy milk', 1), [['next', 'urn:uuid:2']])
+      expect((await list.load())?.entries.map(({ id }) => id)).toEqual(['changed'])
+      list.put(entry('newest', 'Buy soy milk', 3))
+      expect((await list.load())?.entries.map(({ id }) => id)).toEqual(['newest'])
+    })
   })
 
   describe('a new row that a try stores while another one is refused (THU-1340)', () => {

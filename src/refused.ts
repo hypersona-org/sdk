@@ -150,6 +150,12 @@ export function lessOf(patch: Patch, names: string[]): Patch {
   }
 }
 
+/** Whether `one` has the new row that `other` is about as the person made it later. */
+function isNewer<T>(one: Kept<T>, other: Kept<T>): boolean {
+  const [mine, theirs] = [one, other].map(({ redo }) => (redo.length === 1 && redo[0]!.type === 'insert' ? redo[0]!.row.key : undefined))
+  return mine !== undefined && mine === theirs && (one.made ?? 0) > (other.made ?? 0)
+}
+
 /** The name the sync `name` keeps its refused changes under. */
 export function refusedName(name: string): string {
   return `${name} refused`
@@ -194,14 +200,19 @@ export class RefusedChanges<T> {
   /**
    * Adds an entry, in the place of the one with its id and of what other entries, also of other tabs, say of its rows.
    * `replaced` goes out in the same write: a page that closes between two writes would lose what the person has to
-   * decide on (THU-1348).
+   * decide on (THU-1348). A new row that the person changed since in another tab stays as it is there, and the entry with
+   * the older one is not kept (THU-1371).
    */
   put(kept: Kept<T>, replaced: KeptKey[] = []): void {
     // As it is now: the caller may go on changing its own.
     const entry = JSON.parse(JSON.stringify(kept)) as Kept<T>
     const rows = new Set(keysOf(entry).map(([, key]) => key))
     const out = new Set(replaced.map(key => JSON.stringify(key)))
-    this.edit(list => [...without(list.filter(one => one.id !== entry.id), key => rows.has(key[1]) || out.has(JSON.stringify(key))), entry], () => this.known.add(entry.id))
+    this.edit((list) => {
+      const others = list.filter(one => one.id !== entry.id)
+      if (others.some(one => isNewer(one, entry))) return without(others, key => out.has(JSON.stringify(key)))
+      return [...without(others, key => rows.has(key[1]) || out.has(JSON.stringify(key))), entry]
+    }, () => this.known.add(entry.id))
   }
 
   /**
