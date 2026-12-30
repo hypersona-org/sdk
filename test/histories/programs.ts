@@ -13,22 +13,21 @@ export interface Program {
 }
 
 const TWO_TABS = 'THU-1373: a change in one tab that meets a change of the same row waiting in another'
-const REFUSED = 'THU-1422: a change is lost when several changes of one row are refused in turn'
 
 /** Every program that a long round runs. `npm test` runs the first histories of the ones without `known`. */
 export const PROGRAMS = {
   'rows': { run: seed => properties(seed) },
   'rows, two tabs': { run: seed => properties(seed, { ...PROPERTIES, tabs: 2 }) },
   'rows, three tabs, batches, bad connection': { run: seed => properties(seed, { ...PROPERTIES, tabs: 3, batch: 0.8, lost: 0.3 }) },
-  'rows, refused': { run: seed => properties(seed, { ...PROPERTIES, refuse: 0.4, lost: 0.1, reload: 0 }), known: REFUSED },
+  'rows, refused': { run: seed => properties(seed, { ...PROPERTIES, refuse: 0.4, lost: 0.1, reload: 0 }) },
   'pages': { run: seed => properties(seed, { ...PROPERTIES, kind: 'pages' }) },
   'pages, two tabs': { run: seed => properties(seed, { ...PROPERTIES, kind: 'pages', tabs: 2 }) },
-  'pages, refused': { run: seed => properties(seed, { ...PROPERTIES, kind: 'pages', refuse: 0.4, lost: 0.1, reload: 0 }), known: REFUSED },
+  'pages, refused': { run: seed => properties(seed, { ...PROPERTIES, kind: 'pages', refuse: 0.4, lost: 0.1, reload: 0 }) },
   'moves': { run: seed => moves(seed, { ...MOVES, tabs: 1 }) },
   'moves, two tabs': { run: seed => moves(seed) },
   'moves, three tabs': { run: seed => moves(seed, { ...MOVES, tabs: 3 }) },
-  'moves, refused': { run: seed => moves(seed, { ...MOVES, tabs: 1, refuse: 0.4, mixed: true }), known: REFUSED },
-  'moves, everything refused': { run: seed => moves(seed, { ...MOVES, tabs: 1, refuse: 1, others: false, close: 0 }), known: REFUSED },
+  'moves, refused': { run: seed => moves(seed, { ...MOVES, tabs: 1, refuse: 0.4, mixed: true }), known: 'THU-1373: a moved row can be listed for a moment while its copy is sent again, and moving it then throws' },
+  'moves, everything refused': { run: seed => moves(seed, { ...MOVES, tabs: 1, refuse: 1, others: false, close: 0 }) },
   'moves, two tabs, refused': { run: seed => moves(seed, { ...MOVES, refuse: 0.4, mixed: true }), known: 'THU-1373: a row that another tab moved is still listed, and changing it throws' },
   'answers': { run: seed => answers(seed) },
   'answers, late': { run: seed => answers(seed, { ...ANSWERS, late: 40 }) },

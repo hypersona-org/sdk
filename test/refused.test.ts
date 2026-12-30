@@ -3789,6 +3789,52 @@ describe('several refused changes that share a row (THU-1348)', () => {
     })
   })
 
+  describe('several changes of one row that were not sent (THU-1422)', () => {
+    it('gives each property the time of the change that set it', async () => {
+      const endTime = '2032-01-01T08:00:00.000Z'
+      const { synced, key: milkKey } = await withRow()
+      const added = ['Eggs', 'Tea'].map(name => synced.insert({ ...milk, name }).key)
+      await until(() => added.every(key => synced.currentKey(key) !== key), 'the other rows')
+      await settled(synced)
+      const [eggsKey, teaKey] = added.map(key => synced.currentKey(key)) as [string, string]
+      fake.offline = true
+      const changes: [string, string, Partial<Todo>][] = [[milkKey, 'Buy oat milk', { name: 'Green tea' }], [eggsKey, 'Six eggs', { name: 'Black tea' }], [milkKey, 'Buy goat milk', { endTime }]]
+      for (const [key, name, tea] of changes) {
+        synced.batch(() => {
+          synced.update(key, { name })
+          synced.update(teaKey, tea)
+        })
+        await pause(20)
+      }
+      connection = body => /"(?:Buy (?:oat|goat) milk|Six eggs)"/u.test(body) ? 'refuse' : undefined
+      fake.offline = false
+      synced.retryNow()
+      await settled(synced)
+      // The milk has both its changes of the tea now: the green one, older than the black, and the time, newer.
+      expect(synced.failure(milkKey)?.notSent).toHaveLength(2)
+      connection = undefined
+      for (const key of [milkKey, eggsKey]) {
+        synced.retry(key)
+        await settled(synced)
+      }
+      expect(synced.rows.get(teaKey)?.data).toMatchObject({ name: 'Black tea', endTime })
+      expect(synced.failures()).toEqual([])
+    })
+
+    it('does not put an older value back when someone else set the newer one too', async () => {
+      const { synced, eggs, tea } = await olderAndBatch('name', false, { actionStatus: 'CompletedActionStatus' })
+      const resource = synced.rows.get(tea)!.resource!
+      fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body) as Todo, name: 'Two teas' }))
+      await synced.refresh()
+      for (const key of [eggs, tea]) {
+        synced.retry(key)
+        await settled(synced)
+      }
+      expect(summary()).toEqual(['Buy oat milk', 'Six eggs', 'Two teas, done'])
+      expect(synced.failures()).toEqual([])
+    })
+  })
+
   it('keeps the changes that were not sent when a later batch is refused while a row waits for them', async () => {
     const { synced, key: milkKey } = await withRow()
     const added = ['Eggs', 'Tea', 'Salt'].map(name => synced.insert({ ...milk, name }).key)
@@ -3818,5 +3864,169 @@ describe('several refused changes that share a row (THU-1348)', () => {
     synced.retry(eggs)
     await settled(synced)
     expect(summary()).toEqual(['Buy oat milk, done', 'Sea salt', 'Six eggs', 'Two teas'])
+  })
+
+  describe('several refusals of one row (THU-1422)', () => {
+    const done = { actionStatus: 'CompletedActionStatus' } as const
+
+    it.each([[false], [true]])('still tells of a row of a batch that was deleted elsewhere once the rest is stored, the other row deleted too: %s', async (isBoth) => {
+      const { synced, key: milkKey } = await withRow()
+      const eggs = synced.insert({ ...milk, name: 'Eggs' })
+      await isSynced(synced, eggs.key)
+      await settled(synced)
+      const eggsKey = synced.currentKey(eggs.key)
+      fake.offline = true
+      synced.batch(() => {
+        synced.update(milkKey, { name: 'Buy oat milk' })
+        synced.update(eggsKey, { name: 'Six eggs' })
+      })
+      await pause(30)
+      for (const key of isBoth ? [milkKey, eggsKey] : [milkKey]) fake.resources.delete(synced.rows.get(key)!.resource!)
+      fake.offline = false
+      synced.retryNow()
+      await failed(synced, milkKey)
+      await settled(synced)
+      expect(synced.failure(milkKey)?.notSent).toHaveLength(1)
+      for (let i = 0; i < 2; i++) {
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(summary()).toEqual(isBoth ? [] : ['Six eggs'])
+        expect(synced.failure(milkKey)).toMatchObject({ kind: 'update', status: 404, wanted: { data: { name: 'Buy oat milk' } } })
+        expect(synced.failure(milkKey)?.notSent).toBeUndefined()
+        expect(synced.failures()).toHaveLength(isBoth ? 2 : 1)
+      }
+    })
+
+    it('says that a row was deleted elsewhere when someone changed the same property before that', async () => {
+      const { synced, key } = await withRow()
+      const resource = synced.rows.get(key)!.resource!
+      connection = body => body.includes('"Buy oat milk"') ? 'drop' : undefined
+      synced.update(key, { name: 'Buy oat milk' })
+      await pause(50)
+      fake.update(resource, JSON.stringify({ ...JSON.parse(fake.resources.get(resource)!.body) as Todo, name: 'Buy goat milk' }))
+      await synced.refresh()
+      await pause(300)
+      synced.close()
+      fake.resources.delete(resource)
+      connection = undefined
+      const page = tab()
+      await until(() => page.failures().length > 0, 'the refusal')
+      expect(page.failures()).toMatchObject([{ kind: 'update', status: 404, wanted: { data: { name: 'Buy oat milk' } } }])
+    })
+
+    describe('with a second row', () => {
+      /** Two stored rows. The changes of `change` are made offline and then sent, while the milk can't be renamed. */
+      const refusedMilk = async (change: (synced: Synced<Todo>, milkKey: string, eggsKey: string) => Promise<void> | void, options: SyncOptions<Todo> = {}) => {
+        const { synced, key: milkKey } = await withRow(options)
+        const eggs = synced.insert({ ...milk, name: 'Eggs' })
+        await isSynced(synced, eggs.key)
+        await settled(synced)
+        const eggsKey = synced.currentKey(eggs.key)
+        connection = body => body.includes('"Buy oat milk') ? 'refuse' : undefined
+        fake.offline = true
+        await change(synced, milkKey, eggsKey)
+        await pause(30)
+        fake.offline = false
+        synced.retryNow()
+        await settled(synced)
+        connection = undefined
+        return { synced, milkKey, eggsKey, eggsAddress: synced.rows.get(eggsKey)?.resource }
+      }
+      const both = (synced: Synced<Todo>, milkKey: string, eggsKey: string, data: Partial<Todo>, name = 'Buy oat milk') => synced.batch(() => {
+        synced.update(milkKey, { name })
+        synced.update(eggsKey, data)
+      })
+
+      it('still tells of a row deleted elsewhere that was changed twice', async () => {
+        const { synced, milkKey, eggsKey } = await refusedMilk(async (tab, first, second) => {
+          tab.update(second, done)
+          await pause(30)
+          tab.batch(() => {
+            tab.update(second, { name: 'Six eggs' })
+            tab.update(first, { endTime: '2026-11-17T18:00:00.000Z' })
+          })
+          await pause(30)
+          fake.resources.delete(tab.rows.get(second)!.resource!)
+        })
+        expect(synced.failure(eggsKey)).toMatchObject({ status: 404, detail: 'This was deleted elsewhere.' })
+        synced.retry(eggsKey)
+        await settled(synced)
+        expect(synced.rows.get(milkKey)?.data).toMatchObject({ endTime: '2026-11-17T18:00:00.000Z' })
+        expect(synced.failures()).toMatchObject([{ key: eggsKey, status: 404, detail: 'This was deleted elsewhere.' }])
+      })
+
+      it.each(['before the refusal', 'after it'])('says nothing of a row that the person removed themselves %s', async (when) => {
+        const { synced, milkKey, eggsKey } = await refusedMilk(async (tab, first, second) => {
+          both(tab, first, second, { name: 'Six eggs' })
+          await pause(30)
+          if (when === 'before the refusal') tab.remove(second)
+        })
+        if (when === 'after it') synced.remove(eggsKey)
+        await settled(synced)
+        expect(synced.failure(milkKey)?.notSent).toBeUndefined()
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(summary()).toEqual(['Buy oat milk'])
+        expect(synced.failures()).toEqual([])
+      })
+
+      it('asks about a removal that was not sent, also when an earlier change of the row is stored', async () => {
+        const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
+          both(tab, first, second, { endTime: '2026-11-17T18:00:00.000Z' })
+          await pause(30)
+          tab.batch(() => {
+            tab.update(first, { name: 'Buy oat milk now' })
+            tab.remove(second)
+          })
+        })
+        fake.update(eggsAddress!, JSON.stringify({ ...JSON.parse(fake.resources.get(eggsAddress!)!.body) as Todo, name: 'Brown eggs' }))
+        const page = await reload(synced)
+        await page.refresh()
+        for (const { key } of page.failures()) page.retry(key)
+        await settled(page)
+        expect(page.rows.get(milkKey)?.data.name).toBe('Buy oat milk now')
+        expect(page.failures()).toEqual([])
+        expect(page.conflict(eggsKey)).toMatchObject({ kind: 'delete' })
+      })
+
+      it('does not store an older value when someone else stored the newest one', async () => {
+        const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
+          both(tab, first, second, { name: 'Six eggs' })
+          await pause(30)
+          both(tab, first, second, { name: 'Ten eggs' }, 'Buy oat milk now')
+        }, { onConflict: () => 'mine' })
+        fake.update(eggsAddress!, JSON.stringify({ ...JSON.parse(fake.resources.get(eggsAddress!)!.body) as Todo, name: 'Ten eggs' }))
+        await synced.refresh()
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(summary()).toEqual(['Buy oat milk now', 'Ten eggs'])
+        expect(synced.rows.get(eggsKey)?.data.name).toBe('Ten eggs')
+        expect([synced.failures(), synced.conflict(eggsKey)]).toEqual([[], undefined])
+      })
+    })
+
+    it('stores a change made on a refused new row while an earlier change of it waits', async () => {
+      const synced = tab()
+      await synced.ready
+      fake.offline = true
+      const { key } = synced.insert(milk)
+      synced.update(key, done)
+      await pause(30)
+      let change: (() => void) | undefined = () => synced.update(key, { name: 'Buy oat milk' })
+      synced.onStatus(() => {
+        if (synced.status(key) !== 'failed') return
+        change?.()
+        change = undefined
+      })
+      refuse('POST')
+      fake.offline = false
+      synced.retryNow()
+      await until(() => change === undefined, 'the refusal')
+      await settled(synced)
+      allow()
+      synced.failures().forEach(failure => synced.retry(failure.key))
+      await settled(synced)
+      expect(summary()).toEqual(['Buy oat milk, done'])
+    })
   })
 })
