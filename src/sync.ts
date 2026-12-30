@@ -1674,7 +1674,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (redo.type === 'folder') return { key: redo.folder.key, kind: 'insert' as const, wantedFolder: redo.folder }
       return { key: current(redo.key), kind: redo.type }
     })
-    return { ...failure, key, ...(notSent === undefined ? {} : { notSent }) }
+    return { ...failure, key, ...(notSent === undefined || notSent.length === 0 ? {} : { notSent }) }
   }
 
   const mutationsOf = (after: NotSent[] = []) => after.map(({ mutation }) => mutation)
@@ -2171,12 +2171,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const isGone = (redo: Redo<T>) => (redo.type === 'update' || redo.type === 'delete') && !rows.has(current(redo.key))
 
   /** Makes these changes of an entry again, with what was not sent after them. */
-  const makeAll = (kept: Kept<T>, left: Redo<T>[], replaces: KeptKey[] = []) => {
+  const makeAll = (kept: Kept<T>, first: Redo<T>[], replaces: KeptKey[] = []) => {
     const { redo, later = [] } = kept
     // The same request from every tab that sends this entry again, so the server stores a new row once.
     // What was not sent keeps the key it had, so one that is stored after all is not stored again either.
     const parts = stillToMake(later).filter(one => !isDone(one.redo)).map(splitChange)
-    const rest = parts.flatMap(({ make }) => make ?? [])
+    const leaveOver = beforeAgreed(parts.flatMap(({ agreed }) => agreed ?? []))
+    const left = first.flatMap(one => leaveOver({ redo: one, id: kept.id, ...timesOf(kept) })).map(one => one.redo)
+    const rest = parts.flatMap(({ make }) => make === undefined ? [] : leaveOver(make))
     // Of another change of such a row, what this one does not change waits for the person as before.
     const besides = rest.flatMap(({ redo: one }) => (one.type === 'update' || one.type === 'delete') && openOf(current(one.key)) !== undefined ? [current(one.key)] : [])
       .filter(key => failures.get(key)?.kept !== kept)
@@ -2219,6 +2221,19 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (agreed !== undefined) agreedLater(agreed)
       if (ask !== undefined) askLater(ask)
     })
+  }
+
+  /**
+   * Leaves out of a change what a newer one of the row wants as it is stored already: made, the older value would take
+   * its place (THU-1422).
+   */
+  const beforeAgreed = (agreed: Later<T>[]) => (one: Later<T>): Later<T>[] => {
+    const { redo } = one
+    if (redo.type !== 'update') return [one]
+    const names = Object.keys(fromPatch(redo.patch))
+    const over = names.filter(name => agreed.some(newer => newer.redo.type === 'update' && current(newer.redo.key) === current(redo.key)
+      && name in fromPatch(newer.redo.patch) && isBefore(timeOf(one, name), timeOf(newer, name))))
+    return over.length === names.length ? [] : [{ ...one, redo: { ...redo, patch: lessOf(redo.patch, over) } }]
   }
 
   /** What a change that was not sent wanted, and what is stored instead stays: what an earlier change wanted there is over. */
@@ -2467,7 +2482,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (mutation.type === 'delete') return await removeStored(home, key, asRemoved(mutation.original as Row<T>, removal, change.moved), change)
       if (!stored.has(key)) refuseWithInsert(mutation, change)
       const under = refusedUnder(key)
-      if (isRebased && under.length === 0 && openOf(key) === undefined && stored.has(key)) {
+      if (isRebased && under.length === 0 && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
         // The row as this device wants it, with the earlier change that could not be sent: nothing says what that was.
         whole = { mine: changedFrom(now, (mutation.modified.data ?? {})), original: now }
@@ -2823,16 +2838,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    */
   const updateStored = async (home: Collection<T>, key: string, mine: Partial<Record<keyof T & string, unknown>>, original: Record<string, unknown>, { write, change }: Sent, whole = false) => {
     const base = stored.get(key)
-    if (base === undefined) {
-      refuse({ ...write, detail: 'This was not stored, so it cannot be changed.' }, [], change)
-      throw new NonRetriableError(`${key} is not stored`)
-    }
-    const kept: Record<string, unknown> = {}
     const refuseGone = (): never => {
       drop(key)
       refuse({ ...write, status: 404, detail: DELETED_ELSEWHERE }, [], change)
       throw new NonRetriableError(`${key} was deleted`)
     }
+    if (base === undefined) {
+      // A row with an address was just read, and is not there: an earlier change of it can have been told that already.
+      if ((write.wanted?.resource ?? addressOf(key)) !== undefined) return refuseGone()
+      refuse({ ...write, detail: 'This was not stored, so it cannot be changed.' }, [], change)
+      throw new NonRetriableError(`${key} is not stored`)
+    }
+    const kept: Record<string, unknown> = {}
     const attempt = async (latest: Stored<T>, left: number): Promise<void> => {
       if (left === 0) {
         setStatus([key], 'waiting')
@@ -2922,10 +2939,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Removes the row while it is as the person saw it. One that someone changed since stays, and the person decides. */
   const removeStored = async (home: Collection<T>, key: string, isAsSeen: ReturnType<typeof asRemoved>, times: Times, tries = 3): Promise<void> => {
     const latest = stored.get(key)
-    if (latest === undefined) {
+    const removed = () => {
+      drop(key)
+      removedAfter(key, times)
       endsLater(key, () => cleared(key))
-      return
     }
+    if (latest === undefined) return removed()
     /** The row as the server has it now. */
     const readAgain = async (): Promise<Stored<T>> => {
       const now = await home.read(latest.resource)
@@ -2940,15 +2959,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         return
       }
       await home.remove(entityOf(stored.get(key) ?? latest))
-      drop(key)
-      endsLater(key, () => cleared(key))
+      removed()
     }
     catch (error) {
-      if (error instanceof LwsError && error.status === 404) {
-        drop(key)
-        endsLater(key, () => cleared(key))
-        return
-      }
+      if (error instanceof LwsError && error.status === 404) return removed()
       if (error instanceof LwsError && error.status === 412) {
         // Changed after this device last read it.
         if (isAsSeen(await readAgain()) && tries > 0) return removeStored(home, key, isAsSeen, times, tries - 1)
@@ -2966,19 +2980,27 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    */
   const storedNextTo = (key: string, mine: Record<string, unknown>, kept: Record<string, unknown>, times: Times) => {
     const names = Object.keys(mine)
-    const told = (one: Later<T>): Later<T>[] => {
-      const { redo, seen } = one
-      if ((redo.type !== 'update' && redo.type !== 'delete') || current(redo.key) !== key) return [one]
+    tellLater(key, (one, redo) => {
+      const { seen } = one
       const when = (name: string) => redo.type === 'delete' ? one.made : timeOf(one, name)
       const before = Object.entries(mine).filter(([name]) => !(name in kept) && isBefore(timeOf(times, name), when(name)))
       const next = seen === undefined || before.length === 0 ? one : { ...one, seen: { ...seen, before: [...seen.before ?? [], toPatch(toAddresses(Object.fromEntries(before)))] } }
       if (redo.type === 'delete') return [next]
       const patch = lessOf(redo.patch, names.filter(name => isBefore(when(name), timeOf(times, name))))
       return Object.keys(fromPatch(patch)).length === 0 ? [] : [{ ...next, redo: { ...redo, patch } }]
-    }
+    })
+  }
+
+  /** The person removed the row: what they changed on it before that, and that was not sent, is over (THU-1422). */
+  const removedAfter = (key: string, times: Times) => tellLater(key, one => isBefore(times.made, one.made) ? [one] : [])
+
+  /** Changes what is left of the changes of a row that were not sent, here and on the device. */
+  const tellLater = (key: string, tell: (one: Later<T>, redo: Extract<Redo<T>, { type: 'update' | 'delete' }>) => Later<T>[]) => {
+    const isOfRow = ({ redo }: Later<T>) => (redo.type === 'update' || redo.type === 'delete') && current(redo.key) === key
+    const told = (one: Later<T>): Later<T>[] => isOfRow(one) ? tell(one, one.redo as Extract<Redo<T>, { type: 'update' | 'delete' }>) : [one]
     const entries = [...failures.values(), ...[...hidden.values()].flat().flatMap(({ failed }) => failed ?? [])].map(({ kept: entry }) => entry)
     for (const entry of new Set(entries)) {
-      if (!entry.later?.some(({ redo }) => (redo.type === 'update' || redo.type === 'delete') && current(redo.key) === key)) continue
+      if (!entry.later?.some(isOfRow)) continue
       entry.later = entry.later.flatMap(told)
       refused.change(entry.id, one => one.later === undefined ? one : { ...one, later: one.later.flatMap(told) })
     }
@@ -3013,7 +3035,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     refused.change(asked.at[0], entry => entry.conflict === undefined ? entry : { ...entry, conflict: { ...entry.conflict, mine: toPatch(mine), ...wanted } })
   }
 
+  /** Whether the person is still to decide on a removal of the row that is newer than this change of it. */
+  const waitsForRemoval = (key: string, times: Times): boolean => {
+    const [refusedRemoval] = refusedBefore(key)?.redo.filter(redo => redo.type === 'delete' && current(redo.key) === key) ?? []
+    return (refusedRemoval !== undefined || conflicts.get(key)?.kind === 'delete') && isBefore(times.made, openOf(key)?.times.made)
+  }
+
   const settle = (key: string, kept: Record<string, unknown>, stores: string[] | 'whole row', times: Times) => {
+    // The removal decides on all of the row: nothing of an earlier change is asked next to it (THU-1422).
+    if (waitsForRemoval(key, times)) {
+      setStatus([key], failures.has(key) ? 'failed' : 'conflict')
+      return
+    }
     // What the person set again since is still theirs to decide on.
     const newer = stores === 'whole row' ? [] : newerOpen(key, stores, times)
     const over = stores === 'whole row' ? stores : stores.filter(name => !newer.includes(name))
