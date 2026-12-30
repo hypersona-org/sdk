@@ -258,10 +258,11 @@ export interface Synced<T> {
    */
   useMine(key: string): void
   /**
-   * Sends a failed write again, and after it the writes of its `batch` that were not sent. One of those that changes or
-   * removes a row that has changed since is left out, so that the newer change is not lost. Of a row that the person
-   * changed again since, only what the newer change sets is left out. A new change to the row in place of a retry drops
-   * those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
+   * Sends a failed write again, and after it the writes of its `batch` that were not sent. Of those, what only the
+   * person changed is stored. A property that someone else changed too is a `conflict`, unless `onConflict` decides, and
+   * so is the removal of a row that someone else changed. A change of a row that was deleted elsewhere is a failure of
+   * its own. Of a row that the person changed again since, only what the newer change sets is left out. A new change to
+   * the row in place of a retry drops those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
    * nothing to send, as for a row that was deleted elsewhere. When someone else changed the row before the person could
    * see it, that change stays and the row is a `conflict`. A new row that the server turns out to have, because the
    * answer to an earlier try was lost or another tab stored it, is not stored a second time while the server
@@ -635,8 +636,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * When none waits it starts from the clock again: another tab goes by the clock alone.
    */
   let lastCreated = 0
+  /** How many changes are on their way into the outbox: the executor counts one only once it is written. */
+  let arriving = 0
   const createLast = (change: OfflineTransaction) => {
-    if (started && unwritten.size === 0 && executor.getPendingCount() === 0) lastCreated = 0
+    if (started && unwritten.size + arriving === 0 && executor.getPendingCount() === 0) lastCreated = 0
     lastCreated = Math.max(change.createdAt.getTime(), lastCreated + 1)
     change.createdAt = new Date(lastCreated)
     // Its first try is now. The executor would wait until the clock says again what it said when the change was made.
@@ -1625,11 +1628,43 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const key = current(redo.key)
     const row = rows.get(key) as Row<T> | undefined
     if (row === undefined || seen === undefined) return false
+    if (redo.type === 'delete') return changedSince(seen, row).length === 0 && same(seen.rest, row.rest)
+    return changedSince(seen, row, [...Object.keys(redo.patch.set), ...redo.patch.unset]).length === 0
+  }
+
+  /** Which of these properties, or of all, are not as they were when a change that was not sent was made. */
+  const changedSince = (seen: NonNullable<Later<T>['seen']>, row: Row<T>, names?: string[]): string[] => {
     const now = toAddresses(row.data as Record<string, unknown>)
     const earlier = (seen.before ?? []).map(fromPatch)
-    const isSeen = (name: string) => same(seen.data[name], now[name]) || earlier.some(values => name in values && same(values[name], now[name]))
-    if (redo.type === 'delete') return Object.keys(changedFrom(seen.data, now)).every(isSeen) && same(seen.rest, row.rest)
-    return [...Object.keys(redo.patch.set), ...redo.patch.unset].every(isSeen)
+    return (names ?? Object.keys(changedFrom(seen.data, now)))
+      .filter(name => !same(seen.data[name], now[name]) && !earlier.some(values => name in values && same(values[name], now[name])))
+  }
+
+  /**
+   * Of a change that was not sent, what is made again and what the person is asked: as for any other change, only what
+   * someone else changed too is a question (THU-1408). Nothing is left to do for
+   * what is `agreed`: they chose the same, or `onConflict` chose theirs.
+   */
+  const splitChange = (one: Later<T>): { make?: Later<T> | undefined, ask?: Later<T> | undefined, agreed?: Later<T> | undefined } => {
+    if (isAsSeen(one)) return { make: one }
+    const { redo, seen } = one
+    const row = redo.type === 'update' ? rows.get(current(redo.key)) as Row<T> | undefined : undefined
+    if (redo.type !== 'update' || row === undefined || seen === undefined) return { ask: one }
+    const wanted = fromPatch(redo.patch)
+    const names = changedSince(seen, row, Object.keys(wanted))
+    const base = toKeys(seen.data as T) as Record<string, unknown>
+    const theirs = row.data as Record<string, unknown>
+    // As when a change is stored: the app answers, else the person.
+    const answers = new Map(names.filter(name => !same(asRead(wanted[name]), asRead(theirs[name]))).map(name => [name,
+      options.onConflict?.({ key: row.key, property: name as keyof T & string, base: base[name], mine: wanted[name], theirs: theirs[name] }) ?? 'ask']))
+    const part = (some: string[]): Later<T> | undefined => some.length === 0
+      ? undefined
+      : { ...one, redo: { ...redo, patch: lessOf(redo.patch, Object.keys(wanted).filter(name => !some.includes(name))) } }
+    return {
+      make: part(Object.keys(wanted).filter(name => !names.includes(name) || answers.get(name) === 'mine')),
+      ask: part(names.filter(name => answers.get(name) === 'ask')),
+      agreed: part(names.filter(name => (answers.get(name) ?? 'theirs') === 'theirs')),
+    }
   }
 
   /** A failure as the app sees it. */
@@ -1927,7 +1962,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (!started) await starting
       // The outbox may be cleared already: the change would stay in it.
       if (disconnecting) throw new NonRetriableError('This sync is disconnected')
-      if (executor.isOfflineEnabled) return inside.persistTransaction?.(change)
+      if (executor.isOfflineEnabled) {
+        arriving += 1
+        try {
+          return await inside.persistTransaction?.(change)
+        } finally {
+          arriving -= 1
+        }
+      }
       if (await leaving.get(change.id)) throw new NonRetriableError('This sync is closed')
       // Sent from here on: a later close must not leave it in an outbox as well.
       unwritten.delete(`tx:${change.id}`)
@@ -2129,8 +2171,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const { redo, later = [] } = kept
     // The same request from every tab that sends this entry again, so the server stores a new row once.
     // What was not sent keeps the key it had, so one that is stored after all is not stored again either.
-    const toMake = stillToMake(later).filter(one => !isDone(one.redo))
-    const rest = toMake.filter(isAsSeen)
+    const parts = stillToMake(later).filter(one => !isDone(one.redo)).map(splitChange)
+    const rest = parts.flatMap(({ make }) => make ?? [])
     // Of another change of such a row, what this one does not change waits for the person as before.
     const besides = rest.flatMap(({ redo: one }) => (one.type === 'update' || one.type === 'delete') && openOf(current(one.key)) !== undefined ? [current(one.key)] : [])
       .filter(key => failures.get(key)?.kept !== kept)
@@ -2155,17 +2197,37 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       storedNextTo(current(one.key), mine, {}, times)
       if (besides.includes(current(one.key))) settle(current(one.key), {}, Object.keys(mine), times)
     })
-    toMake.filter(one => !rest.includes(one)).forEach(askLater)
+    parts.forEach(({ agreed, ask }) => {
+      if (agreed !== undefined) agreedLater(agreed)
+      if (ask !== undefined) askLater(ask)
+    })
+  }
+
+  /** What a change that was not sent wanted, and what is stored instead stays: what an earlier change wanted there is over. */
+  const agreedLater = ({ redo, ...times }: Later<T>) => {
+    if (redo.type !== 'update') return
+    const key = current(redo.key)
+    const mine = fromPatch(redo.patch)
+    storedNextTo(key, mine, {}, times)
+    const open = openOf(key)
+    const over = Object.keys(mine).filter(name => open?.names?.includes(name) && isBefore(timeOf(open.times, name), timeOf(times, name)))
+    if (over.length === 0) return
+    if (leavesSome(key, over)) leaveToStored(key, over)
+    // While the rest of the change is on its way, that says how the row is.
+    else endsLater(key, () => queued.has(key) ? refused.drop(forget(key)) : cleared(key))
   }
 
   /**
-   * A change that was not sent, of a row that someone changed since. When another change of the row waits for the person,
-   * they are asked about both, each property as they last set it.
+   * A change that was not sent, and that someone else's change met: the person decides. When another change of the row
+   * waits for them, they are asked about both, each property as they last set it.
    */
   const askLater = ({ redo, ...later }: Later<T>) => {
     if (redo.type !== 'update' && redo.type !== 'delete') return
     const key = current(redo.key)
-    if (openOf(key) === undefined) return
+    if (openOf(key) === undefined && isGone(redo)) {
+      record([{ key, kind: redo.type, status: 404, detail: DELETED_ELSEWHERE }], [], undefined, [], later)
+      return
+    }
     if (redo.type === 'delete') {
       endsLater(key, () => recordConflict(key, 'delete', {}, later), { type: 'delete', key }, later)
       return
@@ -2381,10 +2443,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
         return await insertStored(home, key, mutation.modified, change)
       }
       key = await keyHere(home, key, mutation.original as Row<T>)
+      // Taken here for a removal too: one that becomes a question leaves the row, and its next change is an ordinary one.
+      const isRebased = rebase.delete(key)
       if (!stored.has(key) && mutation.type === 'delete') dropLater(key)
       if (mutation.type === 'delete') return await removeStored(home, key, asRemoved(mutation.original as Row<T>, removal, change.moved), change)
       if (!stored.has(key)) refuseWithInsert(mutation, change)
-      const isRebased = rebase.delete(key)
       const under = refusedUnder(key)
       if (isRebased && under.length === 0 && stored.has(key)) {
         const now = toKeys(stored.get(key)!.data) as Record<string, unknown>
@@ -3101,6 +3164,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       doneBefore.delete(transaction.id)
       unheld.delete(kept)
       countQueued(keys, -1)
+      // A row of this change that was not sent, with nothing more on its way: a later change of it is compared as any other.
+      keys.filter(key => !queued.has(key)).forEach(key => rebase.delete(key))
       // A write that failed after it was sent has its reason on the row's status already. One that never reached the
       // sender (the outbox could not keep it, or the executor stopped) left the row 'saving' with nothing under way,
       // and TanStack DB took the change off the screen: put it back once, and otherwise say it was not saved.

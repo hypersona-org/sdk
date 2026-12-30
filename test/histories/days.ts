@@ -55,7 +55,7 @@ class Days {
   private readonly refused = new Set<string>()
   /** Rows another tab may not have heard of yet: one row, one tab, for as long as a round lasts. */
   private busy = new Set<string>()
-  /** Rows of a batch that was not sent because the server refused another row of it: THU-1408. */
+  /** Rows of a batch that was not sent because the server refused another row of it. Nobody presses Try again here. */
   private readonly unsent = new Set<string>()
   /** The rows this person edited, by key: one that is gone is on no screen. */
   private readonly idByKey = new Map<string, string>()

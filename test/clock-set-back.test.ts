@@ -185,3 +185,38 @@ it('keeps the later change when the earlier one was not sent after a refused one
   })
   expect(wrong).toEqual([])
 })
+
+it('stores the later change when the clock is set back while the earlier one is written to the outbox, and the first try of that fails', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const page = new Page()
+    const options = world.options(page)
+    let writing = 0
+    const outbox = {
+      ...options.outbox,
+      set: async (key: string, value: string) => {
+        await pause(key.includes('tx:') ? writing : 0)
+        await options.outbox.set(key, value)
+      },
+    }
+    const tab = openSync(world.client(page), todoShape, { ...options, outbox, container: 'Todos', onConflict: () => 'mine' })
+    await tab.ready
+    const { key } = tab.insert(todo('start'))
+    await online(world, tab)
+
+    writing = 60
+    let isBusy = true
+    world.fault = ({ body }) => {
+      if (!isBusy || !body.includes('"older"')) return undefined
+      isBusy = false
+      return 'busy'
+    }
+    tab.update(tab.currentKey(key), { name: 'older' })
+    await pause(20)
+    world.clock.setBack(3_600_000)
+    tab.update(tab.currentKey(key), { name: 'newer' })
+    await pause(10_000)
+    expect(stored(world)).toEqual([expect.objectContaining({ name: 'newer' })])
+    tab.close()
+  })
+  expect(wrong).toEqual([])
+})
