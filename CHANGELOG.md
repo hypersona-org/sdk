@@ -2,6 +2,20 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.20.0](https://github.com/hypersona-org/sdk/compare/v0.19.0...v0.20.0) (2026-12-31)
+
+
+### Features
+
+* ship the to-do binding of todo 1.6.0 and ask for the whole major (HYP-166) ([#139](https://github.com/hypersona-org/sdk/issues/139)) ([ff7e156](https://github.com/hypersona-org/sdk/commit/ff7e156b484d9d727f06f2101f615e0eee7f13dc))
+
+
+### Bug Fixes
+
+* **sync:** say what was typed in a change that was not sent, and keep a deleted row off the screen (HYP-439) ([#138](https://github.com/hypersona-org/sdk/issues/138)) ([fae768e](https://github.com/hypersona-org/sdk/commit/fae768e57821fdafb23af5c5090fd3984dacf9d6))
+* **sync:** say what was typed when the rest of a batch meets a deleted row (HYP-466) ([#141](https://github.com/hypersona-org/sdk/issues/141)) ([6e9848d](https://github.com/hypersona-org/sdk/commit/6e9848d61b41863b1493f5f24b12303ee6b13f79))
+* **sync:** tell both changes of a row that was deleted elsewhere (HYP-466) ([#142](https://github.com/hypersona-org/sdk/issues/142)) ([ad8e4ef](https://github.com/hypersona-org/sdk/commit/ad8e4efc99d1d94f3edeff34bc01ceecf01992c4))
+
 ## [0.19.0](https://github.com/hypersona-org/sdk/compare/v0.18.2...v0.19.0) (2026-12-31)
 
 
