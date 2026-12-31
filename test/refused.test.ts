@@ -3869,7 +3869,7 @@ describe('several refused changes that share a row (THU-1348)', () => {
   describe('several refusals of one row (THU-1422)', () => {
     const done = { actionStatus: 'CompletedActionStatus' } as const
 
-    it.each([[false], [true]])('still tells of a row of a batch that was deleted elsewhere once the rest is stored, the other row deleted too: %s', async (isBoth) => {
+    it.each([[false, false], [true, false], [true, true]])('still tells of a row of a batch that was deleted elsewhere once the rest is stored, the other row deleted too: %s, and read since: %s', async (isBoth, isRead) => {
       const { synced, key: milkKey } = await withRow()
       const eggs = synced.insert({ ...milk, name: 'Eggs' })
       await isSynced(synced, eggs.key)
@@ -3887,6 +3887,7 @@ describe('several refused changes that share a row (THU-1348)', () => {
       await failed(synced, milkKey)
       await settled(synced)
       expect(synced.failure(milkKey)?.notSent).toHaveLength(1)
+      if (isRead) await synced.refresh()
       for (let i = 0; i < 2; i++) {
         synced.retry(milkKey)
         await settled(synced)
@@ -3894,6 +3895,7 @@ describe('several refused changes that share a row (THU-1348)', () => {
         expect(synced.failure(milkKey)).toMatchObject({ kind: 'update', status: 404, wanted: { data: { name: 'Buy oat milk' } } })
         expect(synced.failure(milkKey)?.notSent).toBeUndefined()
         expect(synced.failures()).toHaveLength(isBoth ? 2 : 1)
+        if (isBoth) expect(synced.failure(eggsKey)).toMatchObject({ kind: 'update', status: 404, wanted: { key: eggsKey, data: { name: 'Six eggs' } } })
       }
     })
 

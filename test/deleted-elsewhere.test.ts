@@ -89,6 +89,46 @@ it('tells what was wanted in every change of a batch when its rows were deleted 
   expect(wrong).toEqual([])
 })
 
+// HYP-466
+it('tells what was wanted in the rest of a batch when its rows were deleted elsewhere and the person removed the first', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const open = (page = new Page()) => openSync(world.client(page), todoShape, { ...world.options(page), container: 'Todos' })
+    const page = new Page()
+    const first = open(page)
+    await first.ready
+    const made = ['milk', 'eggs'].map(name => first.insert(todo(name)).key)
+    await first.flush()
+    await pause(300)
+    const [milk, eggs] = made.map(key => first.currentKey(key)) as [string, string]
+    for (const key of [milk, eggs]) world.fake.resources.delete(first.rows.get(key)!.resource!)
+    world.fake.offline = true
+    first.batch(() => {
+      first.update(milk, { name: 'oat milk' })
+      first.update(eggs, { name: 'six eggs' })
+    })
+    first.remove(milk)
+    await first.flush()
+    world.crash(page)
+
+    // The next page reads that both rows are gone before it sends anything.
+    world.fake.offline = false
+    const next = open()
+    await until(() => next.pending() === 0)
+    await pause(300)
+    const isListed = (synced: typeof first) =>
+      expect(synced.failures()).toMatchObject([{ key: eggs, kind: 'update', status: 404, wanted: { key: eggs, data: { name: 'six eggs' } } }])
+    isListed(next)
+    next.close()
+
+    const last = open()
+    await last.ready
+    await pause(300)
+    isListed(last)
+    last.close()
+  })
+  expect(wrong).toEqual([])
+})
+
 it('tells the newer text of a change that was not sent, when the row was changed since and then deleted elsewhere', async () => {
   const { wrong } = await play(1, async (world) => {
     const page = new Page()
