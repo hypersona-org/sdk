@@ -308,6 +308,9 @@ interface Stored<T> {
   rest?: Rest
 }
 
+/** A tab, and the numbers of its last write and of the last row it found gone. An earlier SDK leaves the second one out. */
+type Numbers = [tab: string, wrote: number, unfound?: number]
+
 interface Snapshot<T> {
   version: number
   rows: Stored<T>[]
@@ -316,8 +319,8 @@ interface Snapshot<T> {
   aliases?: [string, string][]
   /** Saved before a first read was done: rows are missing. It saves reading these again, and is not a copy to go by. */
   partial?: true
-  /** Per tab, the number of its last write this copy includes: a tab sees by it whether the copy predates its own. */
-  writes?: [string, number][]
+  /** Per tab, what this copy includes of it: a tab sees by it whether the copy predates its own. */
+  writes?: Numbers[]
 }
 
 type Handles = {
@@ -779,6 +782,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     ...(entry.rest === undefined ? {} : { rest: entry.rest }),
   })
 
+  /** A row of the collection without the fields that the collection adds to it. */
+  const plainRow = (row: Row<T>): Row<T> => Object.fromEntries(Object.entries(row).filter(([name]) => !name.startsWith('$'))) as unknown as Row<T>
+
   /** Reference values as the app sees them: the key of the row a stored address names. */
   const toKeys = (data: T): T => {
     if (references.size === 0) return data
@@ -865,18 +871,31 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Names this tab in the copies it saves, and counts its writes. */
   const tab = crypto.randomUUID()
   let wrote = 0
-  /** What this tab wrote, removed or found gone: the address of the row or folder, and the number of its latest write. */
+  /** What this tab wrote or removed: the address of the row or folder, and the number of its latest write. */
   const own = new Map<string, number>()
-  /** The last write of each other tab that the rows here include. */
-  let theirs: [string, number][] = []
-  /** The last write of each other tab that any copy named. The server has them all, so a read that starts now includes them. */
-  const named = new Map<string, number>()
-  const noteWrite = (address: string) => own.set(address, ++wrote)
+  /** The last numbers of each other tab that the rows here include. */
+  let theirs: Numbers[] = []
+  /** The last numbers of each other tab that any copy named. The server has them all, so a read that starts now includes them. */
+  const named = new Map<string, [wrote: number, unfound: number]>()
+  let unfound = 0
+  /**
+   * The rows that a read of this tab no longer found, with a number of their own: a copy that does not include it is
+   * older than that read. They are no writes, since it is known how such a row ended. Counted as writes, they would make
+   * the tabs read the server again and again for as long as one of them keeps saving (HYP-439).
+   */
+  const foundGone = new Map<string, number>()
+  const noteWrite = (address: string) => {
+    foundGone.delete(address)
+    own.set(address, ++wrote)
+  }
 
-  /** Counts the rows that a read no longer found as writes of this tab: a copy that does not include the read is older. */
-  const noteLeft = (found: Stored<T>[]) => {
-    const here = new Set(found.map(entry => entry.resource))
-    for (const { resource } of stored.values()) if (!here.has(resource)) noteWrite(resource)
+  const noteLeft = (left: Stored<T>[]) => {
+    const here = new Set(left.map(entry => entry.resource))
+    for (const { resource } of stored.values()) {
+      if (here.has(resource)) continue
+      own.delete(resource)
+      foundGone.set(resource, ++unfound)
+    }
   }
 
   /** Puts one stored entry in place, in the merge base and in the synced rows. */
@@ -987,7 +1006,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       rows: [...stored.values(), ...twins.filter(twin => !here.has(twin.resource))].map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
       folders: [...folderRows.values()].filter(folder => folder.container !== undefined).map(folder => ({ ...folder, key: now(folder.key) })),
       aliases: [...aliases, ...renamed],
-      writes: [...theirs, [tab, wrote]],
+      writes: [...theirs, [tab, wrote, unfound]],
     }
   }
 
@@ -1077,16 +1096,18 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    */
   const withOwnWrites = (copy: Snapshot<T>): Snapshot<T> | undefined => {
     const writes = Array.isArray(copy.writes) ? copy.writes : []
-    const included = new Map(writes).get(tab) ?? 0
+    const [, included = 0, includedUnfound = 0] = writes.find(([name]) => name === tab) ?? []
     const others = writes.filter(([name]) => name !== tab)
-    for (const [name, number] of others) {
-      const last = Math.max(number, named.get(name) ?? 0)
+    for (const [name, number, unfoundThere = 0] of others) {
+      const [last, lastUnfound] = named.get(name) ?? [0, 0]
       named.delete(name)
-      named.set(name, last)
+      named.set(name, [Math.max(number, last), Math.max(unfoundThere, lastUnfound)])
     }
-    const missing = new Set([...own].filter(([, number]) => number > included).map(([address]) => address))
-    const knew = new Map(theirs)
-    if (missing.size > 0 && others.some(([name, number]) => number > (knew.get(name) ?? 0))) {
+    const after = (numbered: Map<string, number>, last: number) => [...numbered].filter(([, number]) => number > last).map(([address]) => address)
+    const written = after(own, included)
+    const missing = new Set([...written, ...after(foundGone, includedUnfound)])
+    const knew = new Map(theirs.map(([name, number]) => [name, number]))
+    if (written.length > 0 && others.some(([name, number]) => number > (knew.get(name) ?? 0))) {
       // Both tabs wrote without knowing of the other: only the server knows which write came last. A read that is under
       // way may have begun too early to tell.
       const readAgain = () => void refresh().catch(() => undefined)
@@ -1362,7 +1383,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
     takenOut = new Set()
-    const included = [...named].slice(-TABS_NAMED)
+    const included = [...named].slice(-TABS_NAMED).map(([name, numbers]): Numbers => [name, ...numbers])
     const home = await collection()
     const { lws } = client
     let contents: Awaited<ReturnType<Client['contents']>>
@@ -1574,7 +1595,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const seen = toAddresses(data as Record<string, unknown>)
     const names = redo.type === 'delete' ? undefined : [...Object.keys(redo.patch.set), ...redo.patch.unset]
     const before = beforeRefused(redo.key, data as Record<string, unknown>, names).map(toPatch)
-    return { redo, id, ...when, ...(redo.type === 'delete' ? {} : { row: mutation.modified as unknown as Row<T> }), seen: {
+    return { redo, id, ...when, ...(redo.type === 'delete' ? {} : { row: plainRow(mutation.modified as unknown as Row<T>) }), seen: {
       data: names === undefined ? seen : Object.fromEntries(names.map(name => [name, seen[name]])),
       ...(names === undefined && rest !== undefined ? { rest } : {}),
       ...(before.length === 0 ? {} : { before }),
@@ -1700,7 +1721,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (redo.type === 'folder') return { key: redo.folder.key, kind: 'insert' as const, wantedFolder: redo.folder }
       const key = current(redo.key), row = rows.get(key) as Row<T> | undefined ?? made
       // The row can be gone by now, so without this nothing would say what the person wanted (HYP-439).
-      return { key, kind: redo.type, ...(redo.type === 'delete' || row === undefined ? {} : { wanted: { ...row, key, data: toKeys(withValues(row.data, fromPatch(redo.patch))) } }) }
+      return { key, kind: redo.type, ...(redo.type === 'delete' || row === undefined ? {} : { wanted: { ...plainRow(row), key, data: toKeys(withValues(row.data, fromPatch(redo.patch))) } }) }
     })
     return { ...failure, key, ...(notSent === undefined || notSent.length === 0 ? {} : { notSent }) }
   }
@@ -3012,9 +3033,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       const { seen } = one
       const when = (name: string) => redo.type === 'delete' ? one.made : timeOf(one, name)
       const before = Object.entries(mine).filter(([name]) => !(name in kept) && isBefore(timeOf(times, name), when(name)))
-      const next = seen === undefined || before.length === 0 ? one : { ...one, seen: { ...seen, before: [...seen.before ?? [], toPatch(toAddresses(Object.fromEntries(before)))] } }
+      const newer = names.filter(name => isBefore(when(name), timeOf(times, name)))
+      // What the person changed since is what they want: `row` tells it when the row itself is gone.
+      const shown = one.row === undefined || newer.length === 0 ? one
+        : { ...one, row: { ...one.row, data: withValues(one.row.data, Object.fromEntries(newer.map(name => [name, mine[name]]))) } }
+      const next = seen === undefined || before.length === 0 ? shown : { ...shown, seen: { ...seen, before: [...seen.before ?? [], toPatch(toAddresses(Object.fromEntries(before)))] } }
       if (redo.type === 'delete') return [next]
-      const patch = lessOf(redo.patch, names.filter(name => isBefore(when(name), timeOf(times, name))))
+      const patch = lessOf(redo.patch, newer)
       return Object.keys(fromPatch(patch)).length === 0 ? [] : [{ ...next, redo: { ...redo, patch } }]
     })
   }
