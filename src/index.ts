@@ -10,4 +10,4 @@ export { OAuthError, OAuthSession, PERSONAS_CHANGED_EVENT, PERSONA_CHANGED_EVENT
 export type { AccessRequest, AuthorizationRequest, CallbackExpectations, ConnectedPersona, Connection, Discovery, DiscoverOptions, ExchangeOptions, IssuerMetadata, OAuthErrorCode, OtherPersona, PersonaChangedDetail, PersonaMode, PersonasChangedDetail, PkceMaterial, Prompt, ProtectedResourceMetadata, ServiceSessionOptions, SessionOptions, SessionStore, StartOptions, Token, TokenSource, VisitSource } from './oauth.js'
 export { atForm, atShapeHub, compatibleWith, kindOf, registered, samePackage, sameVersion, shapeHubOf, slashForm } from './shape-iri.js'
 export { APPROVAL_RELATION, findHandle, handleDomain, handleParts, linkWith, shareOutcome, shareRequest } from './sharing.js'
-export type { FindHandleOptions, FoundHandle, SharedByMe, SharedStorage, SharedThing, SharedWithMe, ShareOptions, ShareOutcome, ShareThing, StartedShare } from './sharing.js'
+export type { FindHandleOptions, FoundHandle, SharedByMe, SharedByMeEntry, SharedStorage, SharedThing, SharedWithMe, ShareOptions, ShareOutcome, ShareState, ShareThing, StartedShare } from './sharing.js'

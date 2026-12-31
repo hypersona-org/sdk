@@ -323,25 +323,46 @@ export type ShareRight = 'look' | 'change' | 'add' | 'remove'
 const RIGHTS: readonly unknown[] = ['look', 'change', 'add', 'remove'] satisfies ShareRight[]
 
 /** One share the app started, as far as its grant still reads what it shares. */
-export interface SharedByMe {
-  /** The handle the person shared with: present only when they kept the one the app filled in. */
+export interface SharedByMeEntry {
+  /**
+   * The handle the person shared with: present when they kept the one the app filled in, or let the app see who they
+   * share with. Never there for a share sent to an email address.
+   */
   to?: { handle: string }
+  /**
+   * Whether the other person accepted. Someone who said "Not now" stays `waiting`, so never show that as "not seen
+   * yet". Absent when the server does not say.
+   */
+  state?: ShareState
   things: (SharedThing & { rights: ShareRight[] })[]
 }
 
-/**
- * Reads `GET {base}/p/{persona}/shared-by-me` with the app's own token: the shares this app started, newest first. It
- * says nothing of whether the other person accepted, and an entry leaves the list 44 days after it was sent.
- */
-export async function readSharedByMe(doFetch: typeof fetch, base: string, persona: string): Promise<SharedByMe[]> {
-  const response = await doFetch(`${base}/p/${encodeURIComponent(persona)}/shared-by-me`, { cache: 'no-store', headers: { Accept: 'application/json' } })
-  if (!response.ok) throw new LwsError(await problemOf(response, 'The shares this app started could not be read'))
-  const body = await response.json() as { shared?: unknown }
-  return Array.isArray(body.shared) ? body.shared.flatMap(startedShare) : []
+/** How far a share the app started is. */
+export type ShareState = 'waiting' | 'accepted'
+
+export interface SharedByMe {
+  /** False until the person lets the app see who they share with; the list is there without it, often without `to`. */
+  permission: boolean
+  /** The shares, newest first. */
+  shared: SharedByMeEntry[]
+  /** True when the oldest shares were left out: a share that is missing here is then not one that was stopped. */
+  more: boolean
 }
 
-function startedShare(value: unknown): SharedByMe[] {
-  const entry = value as { to?: { handle?: unknown }, things?: unknown }
+/**
+ * Reads `GET {base}/p/{persona}/shared-by-me` with the app's own token: the shares this app started, newest first. A
+ * share nobody accepted leaves the list 14 days after it was sent, an accepted one stays until it is stopped.
+ */
+export async function readSharedByMe(doFetch: typeof fetch, base: string, persona: string): Promise<SharedByMe> {
+  const response = await doFetch(`${base}/p/${encodeURIComponent(persona)}/shared-by-me`, { cache: 'no-store', headers: { Accept: 'application/json' } })
+  if (!response.ok) throw new LwsError(await problemOf(response, 'The shares this app started could not be read'))
+  const body = await response.json() as { permission?: unknown, shared?: unknown, more?: unknown }
+  const shared = Array.isArray(body.shared) ? body.shared.flatMap(startedShare) : []
+  return { permission: body.permission === true, shared, more: body.more === true }
+}
+
+function startedShare(value: unknown): SharedByMeEntry[] {
+  const entry = value as { to?: { handle?: unknown }, state?: unknown, things?: unknown }
   if (entry === null || typeof entry !== 'object') return []
   const things = Array.isArray(entry.things)
     ? entry.things.flatMap((thing: { rights?: unknown }) => {
@@ -350,7 +371,8 @@ function startedShare(value: unknown): SharedByMe[] {
       })
     : []
   const handle = typeof entry.to?.handle === 'string' ? entry.to.handle : undefined
-  return [{ ...(handle === undefined ? {} : { to: { handle } }), things }]
+  const state = entry.state === 'waiting' || entry.state === 'accepted' ? entry.state : undefined
+  return [{ ...(handle === undefined ? {} : { to: { handle } }), ...(state === undefined ? {} : { state }), things }]
 }
 
 /** The target of the `Link` with relation `rel`, from one `Link` header. */

@@ -275,17 +275,27 @@ describe('titles', () => {
 describe('client.sharedByMe', () => {
   it('reads the shares the app started, with rights, and the handle only when given', async () => {
     const { fetch, sent } = recording(() => new Response(JSON.stringify({
+      permission: true,
       shared: [
-        { to: { handle: 'sam' }, things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change', 'add', 'remove', 'own'] }] },
-        { things: [{ scope: 'item', item: `${ROOT}/a`, rights: ['look'] }, { scope: 'nope' }] },
+        { to: { handle: 'sam' }, state: 'accepted', things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change', 'add', 'remove', 'own'] }] },
+        { state: 'waiting', things: [{ scope: 'item', item: `${ROOT}/a`, rights: ['look'] }, { scope: 'nope' }] },
         7,
       ],
     }), { status: 200 }))
-    expect(await createClient({ base: BASE, persona: PERSONA, fetch }).sharedByMe()).toEqual([
-      { to: { handle: 'sam' }, things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change', 'add', 'remove'] }] },
-      { things: [{ scope: 'item', item: `${ROOT}/a`, rights: ['look'] }] },
-    ])
+    expect(await createClient({ base: BASE, persona: PERSONA, fetch }).sharedByMe()).toStrictEqual({
+      permission: true,
+      shared: [
+        { to: { handle: 'sam' }, state: 'accepted', things: [{ scope: 'collection', collection: `${ROOT}/groceries/`, rights: ['look', 'change', 'add', 'remove'] }] },
+        { state: 'waiting', things: [{ scope: 'item', item: `${ROOT}/a`, rights: ['look'] }] },
+      ],
+      more: false,
+    })
     expect(sent[0]!.url).toBe(`${BASE}/p/${PERSONA}/shared-by-me`)
+  })
+
+  it('leaves out a state it does not know, and says when the oldest shares were left out', async () => {
+    const { fetch } = recording(() => new Response(JSON.stringify({ shared: [{ things: [] }, { state: 'refused', things: [] }], more: true }), { status: 200 }))
+    expect(await createClient({ base: BASE, persona: PERSONA, fetch }).sharedByMe()).toStrictEqual({ permission: false, shared: [{ things: [] }, { things: [] }], more: true })
   })
 
   it('throws a refusal, such as 404 while sharing is off', async () => {
