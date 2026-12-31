@@ -1717,14 +1717,21 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
   }
 
+  /**
+   * The row as a change that was not sent wanted it. The row can be gone by now, so without what the change kept of it
+   * nothing would say what the person wanted (HYP-439).
+   */
+  const wantedIn = (redo: Extract<Redo<T>, { type: 'update' | 'delete' }>, made?: Row<T>): Pick<FailedWrite<T>, 'wanted'> => {
+    const key = current(redo.key), row = rows.get(key) as Row<T> | undefined ?? made
+    return redo.type === 'delete' || row === undefined ? {} : { wanted: { ...plainRow(row), key, data: toKeys(withValues(row.data, fromPatch(redo.patch))) } }
+  }
+
   /** A failure as the app sees it. */
   const shownFailure = (key: string, { failure, kept }: { failure: FailedWrite<T>, kept: Kept<T> }): FailedWrite<T> => {
     const notSent = kept.later?.map(({ redo, row: made }) => {
       if (redo.type === 'insert') return { key: redo.row.key, kind: redo.type, wanted: redo.row }
       if (redo.type === 'folder') return { key: redo.folder.key, kind: 'insert' as const, wantedFolder: redo.folder }
-      const key = current(redo.key), row = rows.get(key) as Row<T> | undefined ?? made
-      // The row can be gone by now, so without this nothing would say what the person wanted (HYP-439).
-      return { key, kind: redo.type, ...(redo.type === 'delete' || row === undefined ? {} : { wanted: { ...plainRow(row), key, data: toKeys(withValues(row.data, fromPatch(redo.patch))) } }) }
+      return { key: current(redo.key), kind: redo.type, ...wantedIn(redo, made) }
     })
     return { ...failure, key, ...(notSent === undefined || notSent.length === 0 ? {} : { notSent }) }
   }
@@ -2310,7 +2317,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (redo.type !== 'update' && redo.type !== 'delete') return
     const key = current(redo.key)
     if (openOf(key) === undefined && isGone(redo)) {
-      record([{ key, kind: redo.type, status: 404, detail: DELETED_ELSEWHERE }], [], undefined, [], later)
+      record([{ key, kind: redo.type, status: 404, detail: DELETED_ELSEWHERE, ...wantedIn(redo, later.row) }], [], undefined, [], later)
       return
     }
     if (redo.type === 'delete') {

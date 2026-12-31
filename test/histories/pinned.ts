@@ -70,4 +70,6 @@ export const PINNED: { program: ProgramName, seed: number, lost: string }[] = [
   { program: 'days, the clock goes back', seed: 798_710_201, lost: 'what was typed in a change that was not sent, of a row that was removed since' },
   { program: 'days, the clock goes back', seed: 798_713_355, lost: 'what was typed in a change that was not sent, of a row that was removed since' },
   { program: 'answers, two tabs, bad connection', seed: 798_710_558, lost: 'a change to a removed row that an older copy showed again' },
+  // HYP-466
+  { program: 'days', seed: 798_733_268, lost: 'what was typed in the rest of a refused batch, when its rows were deleted and the person removed the refused one' },
 ]
