@@ -325,8 +325,9 @@ const RIGHTS: readonly unknown[] = ['look', 'change', 'add', 'remove'] satisfies
 /** One share the app started, as far as its grant still reads what it shares. */
 export interface SharedByMeEntry {
   /**
-   * The handle the person shared with: present when they kept the one the app filled in, or let the app see who they
-   * share with. Never there for a share sent to an email address.
+   * The handle the person shared with: present when they kept the one the app filled in (see also `permission` of
+   * `SharedByMe`). Never there for a share sent to an email address, and gone once the other person hides their handle:
+   * have words for a share without it, such as "Shared with someone else".
    */
   to?: { handle: string }
   /**
@@ -341,7 +342,11 @@ export interface SharedByMeEntry {
 export type ShareState = 'waiting' | 'accepted'
 
 export interface SharedByMe {
-  /** False until the person lets the app see who they share with; the list is there without it, often without `to`. */
+  /**
+   * Whether the person lets the app see who they share with, so that `to` is there for the shares sent since. Hypersona
+   * offers that only to an app that asked for it when it connected (`share_recipients`), which this SDK can't do yet:
+   * until it can, this is false. Don't send people to Hypersona to turn it on.
+   */
   permission: boolean
   /** The shares, newest first. */
   shared: SharedByMeEntry[]
