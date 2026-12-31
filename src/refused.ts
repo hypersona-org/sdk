@@ -59,6 +59,8 @@ export interface Later<T> extends Times {
   id: string
   /** Where an earlier SDK kept the `first` of a new row. */
   first?: Row<T>
+  /** For an update: the row as the person wanted it, to show when the row itself is gone. An entry of an earlier SDK has none. */
+  row?: Row<T>
   /**
    * What it was made on, for a change to a stored row: the whole row for a delete, else the properties it changes.
    * `before` has what they were before earlier changes of this device that were refused, or not sent, themselves.

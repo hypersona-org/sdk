@@ -278,7 +278,14 @@ class Days {
         if (this.want.get(id) === wanted.data.name) this.want.delete(id)
       }
     }
-    // After a change of a row that was deleted elsewhere, the rest of its batch is not sent. It must be listed for that.
+    // After a change of a row that was deleted elsewhere, the rest of its batch is not sent. It must be listed for that,
+    // and with what was wanted when its own row is gone too.
+    for (const { wanted } of tabs.flatMap(({ synced }) => synced.failures()).flatMap(({ notSent = [] }) => notSent)) {
+      const id = wanted === undefined ? undefined : idOf(wanted.data)
+      if (id === undefined || this.want.get(id) !== wanted!.data.name || stored.some(name => name.startsWith(`${id} `))) continue
+      outcome.notes.push(`listed as not sent, and removed: round ${round}, ${wanted!.data.name}`)
+      this.want.delete(id)
+    }
     for (const { synced } of tabs) this.notSent(synced).forEach(id => this.dropped.add(id))
     for (const name of stored) {
       const id = name.split(' ')[0]!, last = this.want.get(id)

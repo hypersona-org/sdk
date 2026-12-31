@@ -135,8 +135,8 @@ export interface FailedWrite<T = unknown> {
   wantedFolder?: Folder
   /**
    * The writes after it in the same `batch`, which were not sent: `retry` sends them too, and `dismiss` drops them.
-   * When a later change of the refused row waited already, that one decides, and they are sent after it. A row or
-   * folder that was to be made has its `wanted` or `wantedFolder`.
+   * When a later change of the refused row waited already, that one decides, and they are sent after it. An insert
+   * or update has its `wanted` or `wantedFolder`.
    */
   notSent?: Pick<FailedWrite<T>, 'key' | 'kind' | 'wanted' | 'wantedFolder'>[]
 }
@@ -865,13 +865,19 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Names this tab in the copies it saves, and counts its writes. */
   const tab = crypto.randomUUID()
   let wrote = 0
-  /** What this tab wrote or removed: the address of the row or folder, and the number of its latest write. */
+  /** What this tab wrote, removed or found gone: the address of the row or folder, and the number of its latest write. */
   const own = new Map<string, number>()
   /** The last write of each other tab that the rows here include. */
   let theirs: [string, number][] = []
   /** The last write of each other tab that any copy named. The server has them all, so a read that starts now includes them. */
   const named = new Map<string, number>()
   const noteWrite = (address: string) => own.set(address, ++wrote)
+
+  /** Counts the rows that a read no longer found as writes of this tab: a copy that does not include the read is older. */
+  const noteLeft = (found: Stored<T>[]) => {
+    const here = new Set(found.map(entry => entry.resource))
+    for (const { resource } of stored.values()) if (!here.has(resource)) noteWrite(resource)
+  }
 
   /** Puts one stored entry in place, in the merge base and in the synced rows. */
   const keep = (entry: Stored<T>) => {
@@ -1448,6 +1454,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // One that came with the search was shown before the folder was listed.
       next.push({ ...entry, key, ...elsewhereOf(entry.resource) })
     }
+    // A copy saved before this read, by this tab or another, still has them, and would show them again (HYP-439).
+    noteLeft(next)
     const nextFolders: Folder[] = titled.map(folder => {
       const known = [...folderRows.values()].find(row => row.container === folder.container)
       return { key: known?.key ?? folder.container, container: folder.container, title: folder.title! }
@@ -1566,7 +1574,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const seen = toAddresses(data as Record<string, unknown>)
     const names = redo.type === 'delete' ? undefined : [...Object.keys(redo.patch.set), ...redo.patch.unset]
     const before = beforeRefused(redo.key, data as Record<string, unknown>, names).map(toPatch)
-    return { redo, id, ...when, seen: {
+    return { redo, id, ...when, ...(redo.type === 'delete' ? {} : { row: mutation.modified as unknown as Row<T> }), seen: {
       data: names === undefined ? seen : Object.fromEntries(names.map(name => [name, seen[name]])),
       ...(names === undefined && rest !== undefined ? { rest } : {}),
       ...(before.length === 0 ? {} : { before }),
@@ -1687,10 +1695,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** A failure as the app sees it. */
   const shownFailure = (key: string, { failure, kept }: { failure: FailedWrite<T>, kept: Kept<T> }): FailedWrite<T> => {
-    const notSent = kept.later?.map(({ redo }) => {
+    const notSent = kept.later?.map(({ redo, row: made }) => {
       if (redo.type === 'insert') return { key: redo.row.key, kind: redo.type, wanted: redo.row }
       if (redo.type === 'folder') return { key: redo.folder.key, kind: 'insert' as const, wantedFolder: redo.folder }
-      return { key: current(redo.key), kind: redo.type }
+      const key = current(redo.key), row = rows.get(key) as Row<T> | undefined ?? made
+      // The row can be gone by now, so without this nothing would say what the person wanted (HYP-439).
+      return { key, kind: redo.type, ...(redo.type === 'delete' || row === undefined ? {} : { wanted: { ...row, key, data: toKeys(withValues(row.data, fromPatch(redo.patch))) } }) }
     })
     return { ...failure, key, ...(notSent === undefined || notSent.length === 0 ? {} : { notSent }) }
   }
@@ -3493,6 +3503,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (next === 'gone') return []
       return [next ?? entry]
     })
+    noteLeft(rowsNow)
     adopt({ version: SNAPSHOT_VERSION, rows: [...rowsNow, ...twins], folders: [...folderRows.values()].filter(folder => folder.container !== undefined) })
     saveSoon()
   }

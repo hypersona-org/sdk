@@ -1329,7 +1329,7 @@ describe('refused changes and the other tabs', () => {
       connection = undefined
       hold = undefined
       expect(other.failure(key)?.wanted?.data.name).toBe('Buy oat milk')
-      expect(other.failure(key)?.notSent?.map(({ kind, wanted }) => [kind, wanted?.data.name])).toEqual([['insert', 'Slice cheese'], ['update', undefined]])
+      expect(other.failure(key)?.notSent?.map(({ kind, wanted }) => [kind, wanted?.data.name])).toEqual([['insert', 'Slice cheese'], ['update', 'Bake rye bread']])
       other.retry(key)
       await until(() => saved().join() === 'Bake rye bread,Buy oat milk,Slice cheese', 'every change')
       await until(() => first.failures().length === 0 && other.failures().length === 0, 'the end of the refusal')
@@ -2590,7 +2590,7 @@ describe('a refused change with a later one of the same row waiting (THU-1344)',
       const first = connection!
       connection = body => body.includes('Buy oat milk') ? 'refuse' : first(body)
       await until(() => page.failure(key)?.wanted?.data.name === 'Buy oat milk' && page.pending() === 0, 'the second refusal')
-      expect(page.failure(key)?.notSent).toEqual([{ key: other, kind: 'update' }])
+      expect(page.failure(key)?.notSent).toMatchObject([{ key: other, kind: 'update', wanted: { key: other, data: { name: 'Buy six eggs' } } }])
       connection = undefined
       await pause(200)
       page.retry(key)
