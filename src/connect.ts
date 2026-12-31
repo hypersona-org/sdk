@@ -163,7 +163,7 @@ const ELEMENT_CSS = `:host { display: inline-block; }
 :host([hidden]) { display: none; }
 :host([full-width]) { display: block; }
 :host([full-width]) .hs-connect { width: 100%; }
-.hs-problem { max-width: 360px; margin: 8px 0 0; font-family: 'IBM Plex Sans', sans-serif; font-size: 14px; line-height: 1.5; color: #b42318; }
+.hs-problem { max-width: 360px; margin: 8px 0 0; font-family: 'IBM Plex Sans', sans-serif; font-size: 14px; line-height: 1.5; color: #b42318; overflow-wrap: anywhere; }
 .hs-problem[hidden] { display: none; }
 .hs-problem a { color: inherit; font-weight: 600; }
 ${CONNECT_BUTTON_CSS}`

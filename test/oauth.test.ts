@@ -623,6 +623,8 @@ describe('the reason the server gives for a refusal', () => {
     (secret: string) => `${'x'.repeat(290)}${secret}`,
     (secret: string) => `Refused: ${secret.slice(0, 3)}\u200b${secret.slice(3)}`,
     (secret: string) => `Refused: ${secret.slice(0, 3)}\n${secret.slice(3)}`,
+    (secret: string) => `Refused: ${secret.toLowerCase()}`,
+    (secret: string) => `Refused: ${secret.toUpperCase()}`,
   ]
   const repeating = (path: string, echo: (secret: string) => string, name: string, seen: string[], op: FakeOp): typeof fetch => async (input, init) => {
     const url = input instanceof Request ? input.url : String(input)
@@ -640,7 +642,7 @@ describe('the reason the server gives for a refusal', () => {
         issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, access: { datatypes: [TODO], actions: ['read'] },
         fetch: repeating('/par', echo, name, seen, op),
       })
-      const error = await failure(s.start(name === 'login_hint' ? { loginHint: 'someone@example.com' } : {}))
+      const error = await failure(s.start(name === 'login_hint' ? { loginHint: 'Some.One@Example.com' } : {}))
       expect(seen[0]?.length).toBeGreaterThan(8)
       expect(error.code).toBe('invalid_request')
       expect(error.description).toBeUndefined()

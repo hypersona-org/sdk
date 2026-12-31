@@ -2052,15 +2052,17 @@ const DESCRIPTION_LENGTH = 300
 
 /**
  * The server's `error_description` on one line, without control or invisible formatting characters, and cut to a fixed
- * length. Left out whole when it repeats a private value of the request: that is looked for before the text is cut, so
- * no half of one stays.
+ * length. Left out whole when it repeats a private value of the request, in capitals or not: that is looked for before
+ * the text is cut, so no half of one stays.
  */
 function safeDescription(value: unknown, sent: URLSearchParams): string | undefined {
   if (typeof value !== 'string') return undefined
   const line = value.replaceAll(/\p{Cf}/gu, '').replaceAll(/[\p{Cc}\s]+/gu, ' ').trim()
   if (line === '') return undefined
-  const unbroken = value.replaceAll(/[\p{Cf}\p{Cc}\s]+/gu, '')
-  const repeats = PRIVATE_PARAMETERS.some(name => sent.getAll(name).some(secret => secret !== '' && (value.includes(secret) || unbroken.includes(secret))))
+  const said = value.toLowerCase()
+  const unbroken = said.replaceAll(/[\p{Cf}\p{Cc}\s]+/gu, '')
+  const secrets = PRIVATE_PARAMETERS.flatMap(name => sent.getAll(name)).filter(secret => secret !== '').map(secret => secret.toLowerCase())
+  const repeats = secrets.some(secret => said.includes(secret) || unbroken.includes(secret))
   if (repeats) return undefined
   const characters = [...line]
   return characters.length <= DESCRIPTION_LENGTH ? line : `${characters.slice(0, DESCRIPTION_LENGTH - 1).join('')}…`
