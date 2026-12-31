@@ -1852,7 +1852,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return { ...row, data: withValues(row.data, mine) }
   }
 
-  const recordConflict = (key: string, kind: KeptConflict<T>['kind'], mine: Record<string, unknown>, times: Times = {}) => {
+  const recordConflict = (key: string, kind: KeptConflict<T>['kind'], mine: Record<string, unknown>, times: Times = {}, made?: Row<T>) => {
+    if (kind === 'update' && !rows.has(key) && !stored.has(key)) {
+      // A question is about a row that is there. What waited in the row already is told in the same failure (HYP-466).
+      const row = failures.get(key)?.failure.wanted ?? conflicts.get(key)?.about.wanted ?? made
+      const wanted = row === undefined ? {} : { wanted: { ...row, key, data: toKeys(withValues(row.data, mine)) } }
+      record([{ key, kind, status: 404, detail: DELETED_ELSEWHERE, ...wanted }], [], undefined, [], times)
+      return
+    }
     const when = timesOf(times)
     const replaced = forget(key)
     const now = stored.get(key)
@@ -2326,7 +2333,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
     const mine = { ...leftOther(key, []), ...fromPatch(redo.patch) }
     const times = joinedWith(key, Object.keys(fromPatch(redo.patch)), later)
-    endsLater(key, () => recordConflict(key, 'update', mine, times), { type: 'update', key, patch: toPatch(mine) }, times)
+    endsLater(key, () => recordConflict(key, 'update', mine, times, later.row), { type: 'update', key, patch: toPatch(mine) }, times)
   }
 
   /**
