@@ -132,8 +132,7 @@ class Days {
     this.world.say(`edits ${name}`)
     this.moment()
     keys.add(row.key)
-    // A new change to a refused row takes the place of trying again, and drops what came after it in its batch.
-    this.notSent(synced, row.key).forEach(one => this.dropped.add(one))
+    this.inPlaceOfRetry(synced, row.key)
     this.dropped.delete(id)
     synced.update(row.key, { name })
   }
@@ -145,7 +144,16 @@ class Days {
     this.world.say(`removes ${id}`)
     this.moment()
     keys.add(row.key)
+    this.inPlaceOfRetry(synced, row.key)
     synced.remove(row.key)
+  }
+
+  /**
+   * A new change to a refused row, its removal too, takes the place of trying again, and drops what came after it in its
+   * batch, as `retry` says.
+   */
+  private inPlaceOfRetry(synced: Tab['synced'], key: string): void {
+    this.notSent(synced, key).forEach(one => this.dropped.add(one))
   }
 
   /** The rows, by the id in the name, with a change that was not sent after a refused one: of this row, or of any. */
