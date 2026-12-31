@@ -120,7 +120,7 @@ The session signs a one-minute token, exchanges it for a 5-minute token to that 
 
 ## Use any kind from ShapeHub
 
-The package ships a binding for `todo` 1.0.0, enough for a first to-do. For a newer version, or any other kind, such as calendar events, the `hypersona` command line writes the types and the binding from what ShapeHub serves:
+The package ships a binding for `todo`, the newest 1.x when it was released. For a version you pin yourself, or any other kind, such as calendar events, the `hypersona` command line writes the types and the binding from what ShapeHub serves:
 
 ```shell
 npx hypersona init              # starts hypersona.json
