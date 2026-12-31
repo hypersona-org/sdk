@@ -23,6 +23,9 @@ const SEARCH = `${BASE}/p/${PERSONA}/types/search`
 export const HOMES = `${BASE}/p/${PERSONA}/types/homes`
 const CONFORMS_TO = 'http://purl.org/dc/terms/conformsTo'
 export const NOTIFICATIONS = `${BASE}/p/${PERSONA}/notifications`
+/** The to-do kind as the hosted service lists it, which `@hypersona-org/sdk/todo` is of. */
+const TODO_NOW = 'https://shapehub.org/hypersona/todo@1.6.0#Todo'
+const TODO_NOW_FILES = `${BASE}/shapes/todo/1.6.0/`
 export const SUGGESTION = 'https://hypersona.org/shapehub/docs/1.0.0#Suggestion'
 export const DOCUMENT = 'https://hypersona.org/shapehub/docs/1.0.0#Document'
 const KIND_NAMES: Record<string, string> = { [SHAPE]: 'Todo', [SUGGESTION]: 'Suggestion', [DOCUMENT]: 'Document' }
@@ -227,8 +230,12 @@ export class FakeHypersona {
     if (url === `${BASE}/shapes`) {
       return json({ packages: [
         { slug: 'todo', version: '1.0.0', shapes: [{ iri: SHAPE, name: 'Todo', targetClass: 'https://schema.org/Action', context: CONTEXT, schema: SCHEMA }] },
+        { slug: 'todo', version: '1.6.0', shapes: [{ iri: TODO_NOW, name: 'Todo', targetClass: 'https://schema.org/Action', context: `${TODO_NOW_FILES}Todo.context.jsonld`, schema: `${TODO_NOW_FILES}Todo.schema.json` }] },
         { slug: 'docs', version: '1.0.0', shapes: [{ iri: SUGGESTION, name: 'Suggestion', targetClass: 'https://hypersona.org/ns/docs#Suggestion', context: SUGGESTION_CONTEXT, schema: SUGGESTION_SCHEMA }] },
       ] })
+    }
+    if (url === `${TODO_NOW_FILES}Todo.context.jsonld`) {
+      return new Response(readFileSync(join(import.meta.dirname, '..', 'fixtures', 'todo-1.6.0', 'Todo.context.jsonld'), 'utf8'), { headers: { 'Content-Type': 'application/ld+json' } })
     }
     if (url === SUGGESTION_CONTEXT) {
       return new Response(docsFixture('Suggestion.context.jsonld'), { headers: { 'Content-Type': 'application/ld+json' } })

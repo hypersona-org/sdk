@@ -11,8 +11,8 @@ const args = (out: string) => ['--schema', fixtures('Todo.schema.json'), '--cont
 describe('hypersona-typegen CLI (fixture inputs)', () => {
   it('writes the generated module and exits 0', () => {
     const out = join(mkdtempSync(join(tmpdir(), 'typegen-')), 'todo.ts')
-    expect(run(args(out))).toBe(0)
-    expect(readFileSync(out, 'utf8')).toBe(readFileSync(new URL('../src/generated/todo.ts', import.meta.url), 'utf8'))
+    expect(run([...args(out), '--import', '../../src/shape.js'])).toBe(0)
+    expect(readFileSync(out, 'utf8')).toBe(readFileSync(new URL('./generated/todo-1.0.0.ts', import.meta.url), 'utf8'))
   })
 
   it('writes the module when no concept scheme is passed', () => {
