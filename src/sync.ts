@@ -262,7 +262,7 @@ export interface Synced<T> {
    * person changed is stored. A property that someone else changed too is a `conflict`, unless `onConflict` decides, and
    * so is the removal of a row that someone else changed. A change of a row that was deleted elsewhere is a failure of
    * its own. Of a row that the person changed again since, only what the newer change sets is left out. A new change to
-   * the row in place of a retry drops those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
+   * the row in place of a retry, its removal too, drops those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
    * nothing to send, as for a row that was deleted elsewhere. When someone else changed the row before the person could
    * see it, that change stays and the row is a `conflict`. A new row that the server turns out to have, because the
    * answer to an earlier try was lost or another tab stored it, is not stored a second time while the server

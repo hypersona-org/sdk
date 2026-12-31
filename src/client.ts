@@ -255,10 +255,10 @@ export interface Client {
    */
   sharedWithMe(): Promise<SharedWithMe>
   /**
-   * The shares this app started, newest first, as far as its grant still reads them. Whether the other person accepted
-   * is never told; keep your own marker when the person comes back with `sent`.
+   * The shares this app started, newest first, as far as its grant still reads them, each `waiting` or `accepted`.
+   * A refusal is never told: it stays `waiting`. `more` is true when the oldest shares were left out.
    */
-  sharedByMe(): Promise<SharedByMe[]>
+  sharedByMe(): Promise<SharedByMe>
 }
 
 export function createClient(options: ClientOptions): Client {
