@@ -3,6 +3,7 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { describe, expect, it } from 'vitest'
 import { run } from '../src/cli.js'
+import { generateShapeModule } from '../src/typegen.js'
 
 const fixtures = (name: string) => new URL(`../fixtures/todo-1.0.0/${name}`, import.meta.url).pathname
 const scheme = new URL('../fixtures/todo-1.0.0/status-1.0.0.jsonld', import.meta.url).pathname
@@ -12,7 +13,10 @@ describe('hypersona-typegen CLI (fixture inputs)', () => {
   it('writes the generated module and exits 0', () => {
     const out = join(mkdtempSync(join(tmpdir(), 'typegen-')), 'todo.ts')
     expect(run(args(out))).toBe(0)
-    expect(readFileSync(out, 'utf8')).toBe(readFileSync(new URL('../src/generated/todo.ts', import.meta.url), 'utf8'))
+    const read = (file: string) => JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>
+    expect(readFileSync(out, 'utf8')).toBe(generateShapeModule({
+      schema: read(fixtures('Todo.schema.json')), context: read(fixtures('Todo.context.jsonld')), slug: 'todo', version: '1.0.0', iri: 'https://hypersona.org/shapehub/todo/1.0.0#Todo', concepts: read(scheme),
+    }))
   })
 
   it('writes the module when no concept scheme is passed', () => {

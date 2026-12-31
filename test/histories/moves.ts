@@ -1,5 +1,5 @@
-import type { Todo } from '../../src/generated/todo.js'
-import { todoShape } from '../../src/generated/todo.js'
+import type { Todo } from '../generated/todo-1.0.0.js'
+import { todoShape } from '../generated/todo-1.0.0.js'
 import { createClient } from '../../src/index.js'
 import { openSync } from '../../src/sync.js'
 import type { Synced, Row } from '../../src/sync.js'

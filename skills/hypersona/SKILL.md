@@ -62,7 +62,7 @@ Do this first, before you design any data model. The shape is the contract your 
 
    `pull`, which `add` runs and you run again after a checkout, reads each kind's schema and context from ShapeHub and writes a typed binding to `src/kinds/{Name}.ts` (set `generate.folder` for another folder inside the project: relative, with `/`, no `..`). It sends no credential. Code against the generated type, commit the binding, and run `npx hypersona pull --check` in CI: it writes nothing and fails when a binding is not what ShapeHub serves. Each command prints its outcome on the first line, `✓` or `✗`; add `--json` to read the result as fields. For a shape outside a manifest, `npx hypersona-typegen` does the same from a downloaded schema and context.
 
-4. **Ask for that shape** in `access.datatypes` (step 5) and open it with `client.shape(...)` (step 6).
+4. **Ask for every version with the same first number** in `access.datatypes` (step 5), such as `https://shapehub.org/hypersona/todo@1#Todo`, and open the binding with `client.shape(...)` (step 6). The person's approval covers the whole of 1.x whichever version you name, so this says what they approve and stays the same when the app moves to a newer 1.x. For a draft of your own, name its exact version: a range means the newest published version when there is one.
 
 Propose a new package only when no listed shape describes the thing at all, not because a field is missing or named differently. Tell the person which shapes you looked at and why none fits, then follow [Add a kind](#9-add-a-kind). Do not store the app's records with no shape.
 
@@ -91,8 +91,8 @@ Propose a new package only when no listed shape describes the thing at all, not 
   }
   ```
 
-- `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://shapehub.org/hypersona/todo@1.6.0#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
-- Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona-org/sdk/todo` is a ready binding for `todo` 1.0.0, which is the same kind; use it when the app needs none of the later fields.
+- `src/kinds/Todo.ts` exports `todoShape` and the `Todo` type. The app asks for `https://shapehub.org/hypersona/todo@1#Todo` and uses `client.shape(todoShape)`. Its to-dos are the same kind of data that every other to-do app on Hypersona reads and writes.
+- Do not draft a "task" package with a `title` and a `done` flag: that is a to-do with other field names, and no other app would read it. `@hypersona-org/sdk/todo` is a ready binding of the same kind, for a quick try without a project of its own. It moves to a newer 1.x with the SDK, so an app pulls its own.
 
 ## 2. Install
 
@@ -100,7 +100,7 @@ Propose a new package only when no listed shape describes the thing at all, not 
 npm install @hypersona-org/sdk
 ```
 
-Node 22 or later, or any current browser. The package is ESM with TypeScript types.
+Node 22.12 or later, or any current browser. The package is ESM with TypeScript types.
 
 | Import | What it gives you |
 | --- | --- |
@@ -110,7 +110,9 @@ Node 22 or later, or any current browser. The package is ESM with TypeScript typ
 | `@hypersona-org/sdk/connect-button.css`, `@hypersona-org/sdk/assets/connect-glyph-brand.svg`, `.../connect-glyph-surface.svg` | The same button as plain CSS and SVG, for a page with no JavaScript. |
 | `@hypersona-org/sdk/sync` | `openSync`: a copy of one kind on the device that works offline (step 6). Needs `@tanstack/db` and `@tanstack/offline-transactions` installed next to the SDK. |
 | `@hypersona-org/sdk/recurrence` | `occurrences`: the times a repeating event happens in a range of dates (step 6). |
-| `@hypersona-org/sdk/todo` | A ready binding for the `todo` 1.0.0 shape. |
+| `@hypersona-org/sdk/todo` | A ready binding of the to-do kind, the newest 1.x when the SDK was released. |
+| `@hypersona-org/sdk/validate` | `compileValidator`: checks a value against a kind's JSON Schema before you send it, for `client.shape(binding, { validate })`. Node and bundlers. |
+| `@hypersona-org/sdk/typegen` | `generateShapeModule`: what the two commands below use to write a binding, for a build script of your own. |
 | `hypersona` (bin) | `hypersona pull` writes bindings from `hypersona.json`; `init`, `build`, `check`, `publish` and `release` make your own package ([Add a kind](#9-add-a-kind)). |
 | `hypersona-typegen` (bin) | Generates a typed binding from one downloaded schema and context. |
 
@@ -166,7 +168,7 @@ const session = new OAuthSession({
   redirectUri: ROOT.href,
   store: localStorage,                           // the person comes back to a new page; stays connected after a restart
   access: {
-    datatypes: ['https://shapehub.org/hypersona/todo@1.6.0#Todo'],   // the shape you picked in step 1
+    datatypes: ['https://shapehub.org/hypersona/todo@1#Todo'],   // the kind you picked in step 1, every 1.x
     actions: ['read', 'create', 'modify', 'delete'],
     purpose: 'Keep your to-dos in your persona',
   },

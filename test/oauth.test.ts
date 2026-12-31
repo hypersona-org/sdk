@@ -8,7 +8,7 @@ import {
   discover, exchangeCode, findStorage, parseCallback, resourceMetadataFromChallenge,
 } from '../src/index.js'
 import { connectProblem } from '../src/connect.js'
-import { todoShape } from '../src/generated/todo.js'
+import { todoShape } from './generated/todo-1.0.0.js'
 import { BASE, PERSONA } from './fake-hypersona.js'
 import { ACCESS_TOKEN, CLIENT_ID, FakeOp, REDIRECT_URI, RESOURCE, STORAGE, SUBJECT } from './fake-op.js'
 import type { FakeOpOptions } from './fake-op.js'

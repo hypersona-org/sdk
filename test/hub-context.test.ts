@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createClient } from '../src/index.js'
-import type { Todo } from '../src/generated/todo.js'
-import { todoShape } from '../src/generated/todo.js'
+import type { Todo } from './generated/todo-1.0.0.js'
+import { todoShape } from './generated/todo-1.0.0.js'
 import { BASE, FakeHypersona, PERSONA } from './fake-hypersona.js'
 
 // A Hypersona whose ShapeHub has an address of its own (THU-860): the fixture server of test/fake-hypersona.ts, seen

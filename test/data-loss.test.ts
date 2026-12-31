@@ -10,8 +10,8 @@ import type { Triple } from '../src/rdf.js'
 import type { ShapeBinding } from '../src/shape.js'
 import { openSync } from '../src/sync.js'
 import type { DeviceStore, Synced } from '../src/sync.js'
-import type { Todo } from '../src/generated/todo.js'
-import { todoShape } from '../src/generated/todo.js'
+import type { Todo } from './generated/todo-1.0.0.js'
+import { todoShape } from './generated/todo-1.0.0.js'
 import { BASE, CONTEXT, DOCUMENT, FakeHypersona, PERSONA, SUGGESTION } from './fake-hypersona.js'
 
 // Every test here runs against test/fake-hypersona.ts: a fixture with no authentication, OAuth, tokens or consent.

@@ -4,8 +4,9 @@ import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
 import { openSync } from '../src/sync.js'
 import type { Synced, SyncOptions } from '../src/sync.js'
-import type { Todo } from '../src/generated/todo.js'
-import { todoShape } from '../src/generated/todo.js'
+import type { Todo } from './generated/todo-1.0.0.js'
+import { todoShape } from './generated/todo-1.0.0.js'
+import { todoShape as shippedShape } from '../src/generated/todo.js'
 import { BASE, FakeHypersona, PERSONA } from './fake-hypersona.js'
 import { webLocks } from './web-locks.js'
 
@@ -91,7 +92,8 @@ describe('an app that moved to another version of its kind', () => {
     ['a newer version', NEWER, {}],
     ['a newer version, without Web Locks', NEWER, { leaderElection: leader }],
     ['the address of its package on ShapeHub', 'https://shapehub.org/hypersona/todo@1.0.0#Todo', {}],
-  ])('sends the changes made offline before it moved to %s', async (_, moved, options) => {
+    ['the binding the package ships now, from the one it shipped before', shippedShape.iri, {}, shippedShape],
+  ] as [string, string, SyncOptions<Todo>, typeof todoShape?][])('sends the changes made offline before it moved to %s', async (_, moved, options, binding) => {
     const before = sync(EARLIER, options)
     await before.ready
     const bread = before.insert({ ...milk, name: 'Bread' })
@@ -105,7 +107,7 @@ describe('an app that moved to another version of its kind', () => {
     await saved()
     before.close()
 
-    const after = sync(moved, options)
+    const after = sync(moved, options, binding)
     await until(() => names(after).join() === 'Buy milk,Rye bread', 'the rows while still offline')
     expect(stored()).toEqual(['Bread', 'Eggs'])
     fake.offline = false

@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
-import type { Todo } from '../src/generated/todo.js'
-import { todoShape } from '../src/generated/todo.js'
+import type { Todo } from './generated/todo-1.0.0.js'
+import { todoShape } from './generated/todo-1.0.0.js'
 import { openSync } from '../src/sync.js'
 import type { Synced } from '../src/sync.js'
 import type { World } from './histories/world.js'

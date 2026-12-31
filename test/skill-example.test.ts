@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs'
 import { describe, expect, it } from 'vitest'
-import { exampleProblems, namedVersions, newestTodo, NEWEST_TODO } from '../scripts/skill-example.mjs'
+import { bindingProblems, exampleProblems, namedVersions, newestTodo, NEWEST_TODO } from '../scripts/skill-example.mjs'
 
 const skill = readFileSync(new URL('../skills/hypersona/SKILL.md', import.meta.url), 'utf8')
 
@@ -29,6 +29,13 @@ describe('the skill worked example check (THU-946)', () => {
     const problems = exampleProblems(skill, '9.9.9')
     expect(problems.length).toBe(namedVersions(skill).length)
     expect(problems[0]).toMatch(/names todo \d+\.\d+\.\d+ in .*; ShapeHub's newest is 9\.9\.9/)
+  })
+
+  it('finds the shipped to-do binding at the version the example picks, and says when it is behind', () => {
+    const binding = readFileSync(new URL('../src/generated/todo.ts', import.meta.url), 'utf8')
+    expect(bindingProblems(binding, namedVersions(skill)[0]?.version ?? '')).toEqual([])
+    expect(bindingProblems(binding, '9.9.9')).toEqual([expect.stringMatching(/todo\.ts is of .*#Todo; ShapeHub's newest is .*todo@9\.9\.9#Todo/)])
+    expect(bindingProblems('', '9.9.9')).toHaveLength(1)
   })
 
   it('fails when the example can no longer be found', () => {

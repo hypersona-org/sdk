@@ -1,7 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { OAuthSession, PERSONAS_CHANGED_EVENT, PERSONA_CHANGED_EVENT, bearerFetch, createClient } from '../src/index.js'
 import type { PersonasChangedDetail, SessionOptions } from '../src/index.js'
-import { todoShape } from '../src/generated/todo.js'
+import { todoShape } from './generated/todo-1.0.0.js'
 import { BASE } from './fake-hypersona.js'
 import { CLIENT_ID, FakeOp, PERSON, REDIRECT_URI, RESOURCE, accessTokenFor } from './fake-op.js'
 import type { FakeOpOptions, FakePersona } from './fake-op.js'
