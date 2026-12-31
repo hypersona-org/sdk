@@ -81,7 +81,9 @@ export function connectProblem(error: unknown, where: { page?: string, server?: 
   if (code !== undefined && UNREACHED.has(code)) {
     text = `Hypersona did not answer ${at}. Is ${at} one of this app's redirect URIs? Register it, then try again.`
   } else if (code !== undefined && UNKNOWN_APP.has(code)) {
+    const { description } = error as { description?: unknown }
     text = `Hypersona does not know this app at ${at} (${code}). Check its client ID and redirect URIs.`
+    if (typeof description === 'string') text += ` It said: ${description}`
   } else {
     text = `Connect could not start at ${at}${error instanceof Error && error.message !== '' ? `: ${error.message}` : '.'}`
   }

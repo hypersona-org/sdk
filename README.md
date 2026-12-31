@@ -58,7 +58,7 @@ This page shows the Connect with Hypersona button, and once the person has conne
 
 Load it through a bundler such as Vite: the main entry depends on `jsonld` and `n3`. The `await`s sit in a function because a bundler's default build, such as Vite's, refuses `await` at the top level of a module. Hypersona checks the to-do against the shared `todo` shape before it stores it, and the person sees your app's write in their activity.
 
-When Connect cannot start, for example because this page's address is not one of the app's redirect URIs, the element shows one line under the button that says what failed, names the page and links to your apps on Hypersona. Listen for `hypersona-connect-error` and call `preventDefault()` to show your own message instead; the event's `detail.problem.text` holds the same sentence.
+When Connect cannot start, for example because this page's address is not one of the app's redirect URIs, the element shows one line under the button that says what failed, names the page and links to your apps on Hypersona. Listen for `hypersona-connect-error` and call `preventDefault()` to show your own message instead; the event's `detail.problem.text` holds the same sentence. When Hypersona refused the request, that sentence ends with its reason, such as which kind it does not know. An `OAuthError` holds the reason alone in `description`.
 
 In TypeScript, importing `@hypersona-org/sdk/connect` also types the element: `document.querySelector('hypersona-connect')` gives a `HypersonaConnectElement`, whose `session` you set without a cast.
 

@@ -334,6 +334,8 @@ describe('connectProblem', () => {
   it('names the refusal when the server does not know the app', () => {
     expect(connectProblem(new OAuthError('invalid_client', 'x', 400), { page }).text)
       .toBe('Hypersona does not know this app at http://localhost:5173 (invalid_client). Check its client ID and redirect URIs.')
+    expect(connectProblem(new OAuthError('invalid_request', 'x', 400, 'redirect_uri is missing'), { page }).text)
+      .toBe('Hypersona does not know this app at http://localhost:5173 (invalid_request). Check its client ID and redirect URIs. It said: redirect_uri is missing')
   })
 
   it('passes on any other error, and links nowhere without a server or with one that is not http', () => {
