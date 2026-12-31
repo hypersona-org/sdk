@@ -66,4 +66,8 @@ export const PINNED: { program: ProgramName, seed: number, lost: string }[] = [
   { program: 'moves, refused', seed: 65, lost: 'one of several refused changes of a row' },
   { program: 'moves, everything refused', seed: 40_180, lost: 'one of several refused changes of a row' },
   { program: 'days', seed: 1104, lost: 'one of several refused changes of a row' },
+  // HYP-439
+  { program: 'days, the clock goes back', seed: 798_710_201, lost: 'what was typed in a change that was not sent, of a row that was removed since' },
+  { program: 'days, the clock goes back', seed: 798_713_355, lost: 'what was typed in a change that was not sent, of a row that was removed since' },
+  { program: 'answers, two tabs, bad connection', seed: 798_710_558, lost: 'a change to a removed row that an older copy showed again' },
 ]

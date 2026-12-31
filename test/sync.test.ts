@@ -522,6 +522,17 @@ describe('offline-first sync (fixture server)', () => {
       expect(copies()).toContain('New here, changed')
     })
 
+    // HYP-439
+    it('brings no row back that a read found gone', async () => {
+      const { here, olderCopy } = await tabs()
+      fake.resources.delete(rows(here)[0]!.resource!)
+      await here.refresh()
+      expect(names(here)).toEqual([])
+      await olderCopy()
+      expect(names(here)).toEqual([])
+      expect(copies()).not.toContain('Shared')
+    })
+
     it('undoes no change and no removal', async () => {
       const { other, here, olderCopy } = await tabs()
       const row = rows(here)[0]!

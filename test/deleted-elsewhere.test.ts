@@ -1,12 +1,18 @@
 import { expect, it } from 'vitest'
 import type { Todo } from '../src/generated/todo.js'
 import { todoShape } from '../src/generated/todo.js'
+import type { Synced } from '../src/sync.js'
 import { openSync } from '../src/sync.js'
 import { Page, pause, play } from './histories/world.js'
 
 // On the clock of the random histories: which change is lost depends on when the first answer comes in.
 
 const todo = (name: string): Todo => ({ name, actionStatus: 'PotentialActionStatus', dateCreated: '2026-11-17T16:00:00.000Z' })
+
+const until = async (isSo: () => boolean) => {
+  for (let i = 0; i < 1000 && !isSo(); i++) await pause(5)
+  expect(isSo()).toBe(true)
+}
 
 it.each([0, 4, 8, 12, 16, 20, 24])('still tells of a second change of a row that was deleted elsewhere when the page ends, made %i ms after the first', async (delay) => {
   const { wrong } = await play(1, async (world) => {
@@ -38,6 +44,156 @@ it.each([0, 4, 8, 12, 16, 20, 24])('still tells of a second change of a row that
     await pause(6_000)
     expect(next.failures()).toMatchObject([{ kind: 'update', wanted: { data: { name: isThere ? 'goat milk' : 'oat milk' } } }])
     next.close()
+  })
+  expect(wrong).toEqual([])
+})
+
+// HYP-439: the row of a change that was not sent can be gone too, and then nothing said what was typed.
+it('tells what was wanted in every change of a batch when its rows were deleted elsewhere, also on the next page', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const open = () => openSync(world.client(new Page()), todoShape, { ...world.options(new Page()), container: 'Todos' })
+    const first = open()
+    await first.ready
+    const made = ['milk', 'eggs', 'bread'].map(name => first.insert({ ...todo(name), endTime: '2026-12-02T08:00:00.000Z' }).key)
+    await first.flush()
+    await pause(300)
+    const [milk, eggs, bread] = made.map(key => first.currentKey(key)) as [string, string, string]
+    for (const key of [milk, eggs, bread]) world.fake.resources.delete(first.rows.get(key)!.resource!)
+
+    first.batch(() => {
+      first.update(milk, { name: 'oat milk' })
+      first.update(eggs, { name: 'six eggs', endTime: undefined })
+      first.remove(bread)
+    })
+    await until(() => first.failures().length > 0)
+    await first.refresh()
+    expect(first.rows.size).toBe(0)
+    const isListed = (synced: typeof first) => {
+      expect(synced.failures()).toMatchObject([{ kind: 'update', status: 404, wanted: { data: { name: 'oat milk' } }, notSent: [{ key: eggs, kind: 'update', wanted: { key: eggs, data: { name: 'six eggs' } } }, { key: bread, kind: 'delete' }] }])
+      const [change, removal] = synced.failures()[0]!.notSent!
+      expect(change!.wanted!.data).not.toHaveProperty('endTime')
+      // Nothing of the collection behind the rows, such as the address and the persona in its name.
+      expect(Object.keys(change!.wanted!).filter(name => name.startsWith('$'))).toEqual([])
+      expect(removal).not.toHaveProperty('wanted')
+    }
+    isListed(first)
+    await pause(300)
+    first.close()
+
+    const next = open()
+    await next.ready
+    await pause(300)
+    isListed(next)
+    next.close()
+  })
+  expect(wrong).toEqual([])
+})
+
+it('tells the newer text of a change that was not sent, when the row was changed since and then deleted elsewhere', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const page = new Page()
+    const synced = openSync(world.client(page), todoShape, { ...world.options(page), container: 'Todos' })
+    await synced.ready
+    const made = ['milk', 'eggs'].map(name => synced.insert({ ...todo(name), endTime: '2026-12-02T08:00:00.000Z' }).key)
+    await synced.flush()
+    await pause(300)
+    const [milk, eggs] = made.map(key => synced.currentKey(key)) as [string, string]
+    world.fault = sent => sent.body.includes('oat milk') ? 'refuse' : undefined
+    synced.batch(() => {
+      synced.update(milk, { name: 'oat milk' })
+      synced.update(eggs, { name: 'six eggs', endTime: undefined })
+    })
+    await until(() => synced.failures().length > 0)
+    synced.update(eggs, { name: 'ten eggs' })
+    await synced.flush()
+
+    const wanted = () => synced.failures()[0]!.notSent![0]!.wanted!
+    expect(Object.keys(wanted()).sort()).toEqual(['data', 'key', 'resource'])
+    world.fake.resources.delete(synced.rows.get(eggs)!.resource!)
+    await synced.refresh()
+    expect(synced.rows.has(eggs)).toBe(false)
+    expect(wanted().data).toEqual(todo('ten eggs'))
+    synced.close()
+  })
+  expect(wrong).toEqual([])
+})
+
+it('reads the server once for a row deleted elsewhere, however long another tab keeps saving', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const reads = [0, 0]
+    const [watching, saving] = await Promise.all([0, 1].map(async (tab) => {
+      const page = new Page(), client = world.client(page), contents = client.contents.bind(client)
+      client.contents = ((...asked: Parameters<typeof contents>) => {
+        reads[tab]!++
+        return contents(...asked)
+      })
+      const synced = openSync(client, todoShape, { ...world.options(page), container: 'Todos', broadcast: true })
+      await synced.ready
+      return synced
+    })) as [Synced<Todo>, Synced<Todo>]
+    const made = ['milk', 'eggs'].map(name => saving.insert(todo(name)).key)
+    await saving.flush()
+    await pause(1000)
+    const [milk, eggs] = made.map(key => saving.currentKey(key)) as [string, string]
+    // An answer takes longer than the pause between two changes, so the saving tab takes no copy of the other one.
+    world.slow = () => 200
+    reads.fill(0)
+
+    world.fake.resources.delete(watching.rows.get(eggs)!.resource!)
+    await watching.refresh()
+    for (let i = 0; i < 40; i++) {
+      saving.update(milk, { name: `milk ${i}` })
+      await pause(150)
+    }
+    await saving.flush()
+    await pause(3000)
+    expect(reads).toEqual([1, 0])
+    for (const synced of [watching, saving]) {
+      expect([...synced.rows.values()].map(row => row.data.name)).toEqual(['milk 39'])
+      synced.close()
+    }
+  })
+  expect(wrong).toEqual([])
+})
+
+it('keeps a row on both screens that one tab makes while another reads the server, however long the first keeps saving', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const [reading, saving] = await Promise.all([0, 1].map(async () => {
+      const page = new Page()
+      const synced = openSync(world.client(page), todoShape, { ...world.options(page), container: 'Todos', broadcast: true })
+      await synced.ready
+      return synced
+    })) as [Synced<Todo>, Synced<Todo>]
+    const others = [...'abcdefghij']
+    const made = ['milk', 'eggs', ...others].map(name => saving.insert(todo(name)).key)
+    await saving.flush()
+    await pause(1000)
+    const [milk, eggs] = made.map(key => saving.currentKey(key)) as [string, string]
+    // The row changed elsewhere is read after the list, and the new one is stored in between.
+    const changed = saving.rows.get(eggs)!.resource!
+    world.fake.update(changed, world.fake.resources.get(changed)!.body.replace('eggs', 'six eggs'))
+    world.slow = () => 150
+
+    const read = reading.refresh()
+    await pause(160)
+    const { key: bread } = saving.insert(todo('bread'))
+    for (let i = 0; i < 30; i++) {
+      await pause(150)
+      saving.update(milk, { name: `milk ${i}` })
+    }
+    await read
+    await saving.flush()
+    await pause(3000)
+    const names = (synced: Synced<Todo>) => [...synced.rows.values()].map(row => row.data.name).sort()
+    for (const synced of [reading, saving]) expect(names(synced)).toContain('bread')
+    saving.update(saving.currentKey(bread), { name: 'rye bread' })
+    await saving.flush()
+    await reading.refresh()
+    await pause(300)
+    for (const synced of [reading, saving]) {
+      expect(names(synced)).toEqual([...others, 'milk 29', 'rye bread', 'six eggs'])
+      synced.close()
+    }
   })
   expect(wrong).toEqual([])
 })
