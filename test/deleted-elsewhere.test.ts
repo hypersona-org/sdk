@@ -129,6 +129,56 @@ it('tells what was wanted in the rest of a batch when its rows were deleted else
   expect(wrong).toEqual([])
 })
 
+// HYP-466: the second change became a question about a row that is not there, and the first was listed nowhere.
+it('tells what was wanted in two changes that were not sent, of a row that was deleted elsewhere', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const open = (page = new Page()) => openSync(world.client(page), todoShape, { ...world.options(page), container: 'Todos' })
+    const synced = open()
+    await synced.ready
+    const made = ['milk', 'eggs'].map(name => synced.insert({ ...todo(name), endTime: '2026-12-01T08:00:00.000Z' }).key)
+    await synced.flush()
+    await pause(300)
+    const [milk, eggs] = made.map(key => synced.currentKey(key)) as [string, string]
+    let isRefusing = true
+    world.fault = sent => isRefusing && sent.body.includes('oat') ? 'refuse' : undefined
+    world.fake.offline = true
+    world.online = false
+    synced.batch(() => {
+      synced.update(milk, { name: 'oat milk' })
+      synced.update(eggs, { name: 'six eggs' })
+    })
+    synced.batch(() => {
+      synced.update(milk, { name: 'oat milk, two' })
+      synced.update(eggs, { endTime: '2026-12-02T08:00:00.000Z' })
+    })
+    await pause(50)
+    world.fake.offline = false
+    world.online = true
+    world.tellOnline()
+    await until(() => synced.failure(milk)?.notSent?.length === 2)
+    world.fake.resources.delete(synced.rows.get(eggs)!.resource!)
+    await synced.refresh()
+    await pause(300)
+    isRefusing = false
+    synced.retry(milk)
+    await until(() => synced.failure(eggs) !== undefined)
+    await pause(300)
+    const isListed = (tab: typeof synced) => {
+      expect(tab.failures()).toMatchObject([{ key: eggs, kind: 'update', status: 404, wanted: { key: eggs, data: { name: 'six eggs', endTime: '2026-12-02T08:00:00.000Z' } } }])
+      expect(tab.conflict(eggs)).toBeUndefined()
+    }
+    isListed(synced)
+    synced.close()
+
+    const next = open()
+    await next.ready
+    await pause(300)
+    isListed(next)
+    next.close()
+  })
+  expect(wrong).toEqual([])
+})
+
 it('tells the newer text of a change that was not sent, when the row was changed since and then deleted elsewhere', async () => {
   const { wrong } = await play(1, async (world) => {
     const page = new Page()
