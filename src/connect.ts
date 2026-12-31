@@ -81,7 +81,9 @@ export function connectProblem(error: unknown, where: { page?: string, server?: 
   if (code !== undefined && UNREACHED.has(code)) {
     text = `Hypersona did not answer ${at}. Is ${at} one of this app's redirect URIs? Register it, then try again.`
   } else if (code !== undefined && UNKNOWN_APP.has(code)) {
+    const { description } = error as { description?: unknown }
     text = `Hypersona does not know this app at ${at} (${code}). Check its client ID and redirect URIs.`
+    if (typeof description === 'string') text += ` It said: ${description}`
   } else {
     text = `Connect could not start at ${at}${error instanceof Error && error.message !== '' ? `: ${error.message}` : '.'}`
   }
@@ -161,7 +163,7 @@ const ELEMENT_CSS = `:host { display: inline-block; }
 :host([hidden]) { display: none; }
 :host([full-width]) { display: block; }
 :host([full-width]) .hs-connect { width: 100%; }
-.hs-problem { max-width: 360px; margin: 8px 0 0; font-family: 'IBM Plex Sans', sans-serif; font-size: 14px; line-height: 1.5; color: #b42318; }
+.hs-problem { max-width: 360px; margin: 8px 0 0; font-family: 'IBM Plex Sans', sans-serif; font-size: 14px; line-height: 1.5; color: #b42318; overflow-wrap: anywhere; }
 .hs-problem[hidden] { display: none; }
 .hs-problem a { color: inherit; font-weight: 600; }
 ${CONNECT_BUTTON_CSS}`

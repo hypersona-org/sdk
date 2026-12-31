@@ -49,12 +49,19 @@ export type OAuthErrorCode =
 export class OAuthError extends Error {
   readonly code: OAuthErrorCode
   readonly status?: number
+  /**
+   * The server's own sentence on why it refused a connect or token request (`error_description`), such as which kind it
+   * does not know. The message ends with it. It is for the person building the app, on one line and at most 300
+   * characters. Undefined when the server gave none, or when the sentence repeated a private value of the request.
+   */
+  readonly description?: string
 
-  constructor(code: OAuthErrorCode, message: string, status?: number) {
+  constructor(code: OAuthErrorCode, message: string, status?: number, description?: string) {
     super(message)
     this.name = 'OAuthError'
     this.code = code
     this.status = status
+    this.description = description
   }
 }
 
@@ -508,8 +515,8 @@ async function exchangeForPersona(options: RefreshOptions & { resource: string }
 
 /**
  * Posts a form to the token endpoint and returns the answer, checked to carry a Bearer access token. The request
- * sends no cookies, follows no redirect and is never cached. A refusal throws with the server's safe error code and
- * the HTTP status; an unreachable endpoint throws without a status.
+ * sends no cookies, follows no redirect and is never cached. A refusal throws with the server's safe error code, its
+ * sentence and the HTTP status; an unreachable endpoint throws without a status.
  */
 async function postToken(endpoint: string, body: URLSearchParams, doFetch: typeof fetch, timeoutMs?: number): Promise<Record<string, unknown>> {
   let response: Response
@@ -528,8 +535,7 @@ async function postToken(endpoint: string, body: URLSearchParams, doFetch: typeo
   }
   const payload = await readJson(response)
   if (!response.ok) {
-    const code = safeErrorCode(payload?.error)
-    throw new OAuthError(code, `The token endpoint refused the request (${code}, HTTP ${response.status})`, response.status)
+    throw refusal('The token endpoint refused the request', response.status, payload, body)
   }
   const type = typeof payload?.token_type === 'string' ? payload.token_type : ''
   if (typeof payload?.access_token !== 'string' || payload.access_token === '' || type.toLowerCase() !== 'bearer') {
@@ -1989,8 +1995,7 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
   }
   const payload = await readJson(response)
   if (!response.ok) {
-    const code = safeErrorCode(payload?.error)
-    throw new OAuthError(code, `The server refused the pushed authorization request (${code}, HTTP ${response.status})`, response.status)
+    throw refusal('The server refused the pushed authorization request', response.status, payload, body)
   }
   const requestUri = payload?.request_uri
   if (typeof requestUri !== 'string' || requestUri === '' || requestUri.length > 512) {
@@ -2030,6 +2035,37 @@ async function readJson(response: Response): Promise<Record<string, unknown> | u
   } catch {
     return undefined
   }
+}
+
+/** The error for an answer that refused `sent`: the server's safe code, the status, and its sentence when it gave one. */
+function refusal(what: string, status: number, payload: Record<string, unknown> | undefined, sent: URLSearchParams): OAuthError {
+  const code = safeErrorCode(payload?.error)
+  const description = safeDescription(payload?.error_description, sent)
+  const message = `${what} (${code}, HTTP ${status})`
+  return new OAuthError(code, description === undefined ? message : `${message}: ${description}`, status, description)
+}
+
+/** Parameters whose value must not come back in an error, which apps log: secrets, and what names a person. */
+const PRIVATE_PARAMETERS = ['code', 'code_verifier', 'state', 'nonce', 'refresh_token', 'subject_token', 'login_hint']
+/** The longest sentence of the server an error holds, in characters. */
+const DESCRIPTION_LENGTH = 300
+
+/**
+ * The server's `error_description` on one line, without control or invisible formatting characters, and cut to a fixed
+ * length. Left out whole when it repeats a private value of the request, in capitals or not: that is looked for before
+ * the text is cut, so no half of one stays.
+ */
+function safeDescription(value: unknown, sent: URLSearchParams): string | undefined {
+  if (typeof value !== 'string') return undefined
+  const line = value.replaceAll(/\p{Cf}/gu, '').replaceAll(/[\p{Cc}\s]+/gu, ' ').trim()
+  if (line === '') return undefined
+  const said = value.toLowerCase()
+  const unbroken = said.replaceAll(/[\p{Cf}\p{Cc}\s]+/gu, '')
+  const secrets = PRIVATE_PARAMETERS.flatMap(name => sent.getAll(name)).filter(secret => secret !== '').map(secret => secret.toLowerCase())
+  const repeats = secrets.some(secret => said.includes(secret) || unbroken.includes(secret))
+  if (repeats) return undefined
+  const characters = [...line]
+  return characters.length <= DESCRIPTION_LENGTH ? line : `${characters.slice(0, DESCRIPTION_LENGTH - 1).join('')}…`
 }
 
 function wellKnownFor(resource: URL): string {
