@@ -155,3 +155,45 @@ it('reads the server once for a row deleted elsewhere, however long another tab 
   })
   expect(wrong).toEqual([])
 })
+
+it('keeps a row on both screens that one tab makes while another reads the server, however long the first keeps saving', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const [reading, saving] = await Promise.all([0, 1].map(async () => {
+      const page = new Page()
+      const synced = openSync(world.client(page), todoShape, { ...world.options(page), container: 'Todos', broadcast: true })
+      await synced.ready
+      return synced
+    })) as [Synced<Todo>, Synced<Todo>]
+    const others = [...'abcdefghij']
+    const made = ['milk', 'eggs', ...others].map(name => saving.insert(todo(name)).key)
+    await saving.flush()
+    await pause(1000)
+    const [milk, eggs] = made.map(key => saving.currentKey(key)) as [string, string]
+    // The row changed elsewhere is read after the list, and the new one is stored in between.
+    const changed = saving.rows.get(eggs)!.resource!
+    world.fake.update(changed, world.fake.resources.get(changed)!.body.replace('eggs', 'six eggs'))
+    world.slow = () => 150
+
+    const read = reading.refresh()
+    await pause(160)
+    const { key: bread } = saving.insert(todo('bread'))
+    for (let i = 0; i < 30; i++) {
+      await pause(150)
+      saving.update(milk, { name: `milk ${i}` })
+    }
+    await read
+    await saving.flush()
+    await pause(3000)
+    const names = (synced: Synced<Todo>) => [...synced.rows.values()].map(row => row.data.name).sort()
+    for (const synced of [reading, saving]) expect(names(synced)).toContain('bread')
+    saving.update(saving.currentKey(bread), { name: 'rye bread' })
+    await saving.flush()
+    await reading.refresh()
+    await pause(300)
+    for (const synced of [reading, saving]) {
+      expect(names(synced)).toEqual([...others, 'milk 29', 'rye bread', 'six eggs'])
+      synced.close()
+    }
+  })
+  expect(wrong).toEqual([])
+})

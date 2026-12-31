@@ -889,10 +889,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     own.set(address, ++wrote)
   }
 
-  const noteLeft = (left: Stored<T>[]) => {
+  /** Notes the rows that a read did not find. One that is not in `had` came in after the read began, so the read can't tell. */
+  const noteLeft = (left: Stored<T>[], had: Set<string>) => {
     const here = new Set(left.map(entry => entry.resource))
+    here.forEach(resource => foundGone.delete(resource))
     for (const { resource } of stored.values()) {
-      if (here.has(resource)) continue
+      if (here.has(resource) || !had.has(resource)) continue
       own.delete(resource)
       foundGone.set(resource, ++unfound)
     }
@@ -1383,6 +1385,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
     takenOut = new Set()
+    const had = new Set([...stored.values()].map(entry => entry.resource))
     const included = [...named].slice(-TABS_NAMED).map(([name, numbers]): Numbers => [name, ...numbers])
     const home = await collection()
     const { lws } = client
@@ -1476,7 +1479,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       next.push({ ...entry, key, ...elsewhereOf(entry.resource) })
     }
     // A copy saved before this read, by this tab or another, still has them, and would show them again (HYP-439).
-    noteLeft(next)
+    noteLeft(next, had)
     const nextFolders: Folder[] = titled.map(folder => {
       const known = [...folderRows.values()].find(row => row.container === folder.container)
       return { key: known?.key ?? folder.container, container: folder.container, title: folder.title! }
@@ -3528,7 +3531,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (next === 'gone') return []
       return [next ?? entry]
     })
-    noteLeft(rowsNow)
+    noteLeft(rowsNow, new Set(byResource.keys()))
     adopt({ version: SNAPSHOT_VERSION, rows: [...rowsNow, ...twins], folders: [...folderRows.values()].filter(folder => folder.container !== undefined) })
     saveSoon()
   }
