@@ -2,6 +2,29 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.19.0](https://github.com/hypersona-org/sdk/compare/v0.18.2...v0.19.0) (2026-12-31)
+
+
+### Features
+
+* **auth:** say why the server refused a connect or token request (HYP-149) ([#137](https://github.com/hypersona-org/sdk/issues/137)) ([65ff86d](https://github.com/hypersona-org/sdk/commit/65ff86dc0b3cf293e0558147fb05ff8aeaf56b9d))
+* **oauth:** name authorization details and the persona name claim under hypersona.org ([#132](https://github.com/hypersona-org/sdk/issues/132)) ([9ac3bf8](https://github.com/hypersona-org/sdk/commit/9ac3bf8f8a4ae18fef2af62175888fd569af79d3))
+* **sync:** take the documents along with a search on the first load ([#127](https://github.com/hypersona-org/sdk/issues/127)) ([8415f8d](https://github.com/hypersona-org/sdk/commit/8415f8d635931d554a17968d743b68fba4f21012))
+
+
+### Bug Fixes
+
+* **sync:** ask about a change that Try again could not store as it was (THU-1408) ([#131](https://github.com/hypersona-org/sdk/issues/131)) ([e7d652a](https://github.com/hypersona-org/sdk/commit/e7d652a4a433af39ac9a21a34d21fe2edaf3889f))
+* **sync:** keep a later change when the device's clock is set back (THU-1407) ([#130](https://github.com/hypersona-org/sdk/issues/130)) ([1b5c1ac](https://github.com/hypersona-org/sdk/commit/1b5c1acbe88be24dfd9540420828492a4ac7663b))
+* **sync:** keep a refused change of a row that another tab has ([#124](https://github.com/hypersona-org/sdk/issues/124)) ([c47dafb](https://github.com/hypersona-org/sdk/commit/c47dafb25cbf27622d368b98b7fc8fdfe80223d9))
+* **sync:** keep each of several refused changes of a row (THU-1422) ([#133](https://github.com/hypersona-org/sdk/issues/133)) ([472d18e](https://github.com/hypersona-org/sdk/commit/472d18e3190b98a4a8ee1a3c3916dd7357470d3c))
+* **sync:** read again once a save is done, not over and over while it hangs (THU-1449) ([#135](https://github.com/hypersona-org/sdk/issues/135)) ([e337718](https://github.com/hypersona-org/sdk/commit/e337718b2b3cd2ca5fae45998536be109d6e3e6c))
+
+
+### Documentation
+
+* track work on our own board ([#136](https://github.com/hypersona-org/sdk/issues/136)) ([5c4f9f1](https://github.com/hypersona-org/sdk/commit/5c4f9f144391f61e5014a7de123e8baebd87b1d1))
+
 ## [0.18.2](https://github.com/hypersona-org/sdk/compare/v0.18.1...v0.18.2) (2026-12-30)
 
 
