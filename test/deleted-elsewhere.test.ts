@@ -347,3 +347,35 @@ it('shows what another tab keeps saving at once, also just after a change of its
   })
   expect(wrong).toEqual([])
 })
+
+it('shows what someone else changes within a few seconds while a person types in the only tab', async () => {
+  const { wrong } = await play(1, async (world) => {
+    world.fake.options.notifications = true
+    const page = new Page()
+    const typing = openSync(world.client(page), todoShape, { ...world.options(page), live: true, container: 'Todos', broadcast: true })
+    await typing.ready
+    const [milk, eggs] = ['milk', 'eggs'].map(name => typing.insert(todo(name)).key) as [string, string]
+    await typing.flush()
+    await pause(4000)
+    world.slow = () => 50 + 100 * world.random()
+
+    const elsewhere = typing.rows.get(typing.currentKey(eggs))!.resource!
+    const late: number[] = []
+    for (let i = 0; i < 8; i++) {
+      const name = `${i} eggs`
+      world.fake.update(elsewhere, world.fake.resources.get(elsewhere)!.body.replace(/"name":"[^"]*"/, `"name":"${name}"`))
+      world.fake.emit('Update', elsewhere)
+      const since = Date.now()
+      let shown: number | undefined
+      for (let j = 0; j < 30; j++) {
+        typing.update(typing.currentKey(milk), { name: `milk ${i} ${j}` })
+        await pause(700 * (0.8 + 0.4 * world.random()))
+        if (typing.rows.get(typing.currentKey(eggs))!.data.name === name) shown ??= Date.now() - since
+      }
+      late.push(shown ?? Infinity)
+    }
+    expect(Math.max(...late)).toBeLessThanOrEqual(7000)
+    typing.close()
+  })
+  expect(wrong).toEqual([])
+})

@@ -489,9 +489,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let running = 0
   /** Whether a read waits for the writes under way. */
   let readsAfter = false
-  /** How long the next read after a write waits, and its timer. */
+  /** How long the next read after a write waits when it only settles two tabs, and its timer. */
   let afterNext = 0
   let afterTimer: ReturnType<typeof setTimeout> | undefined
+  /** Whether a read that the app, a live event or the page asked for has not ended well yet. */
+  let owed = false
   let closed = false
   /** Aborted when the sync closes. */
   const closing = new AbortController()
@@ -1127,7 +1129,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     settling = setTimeout(() => {
       const readAgain = () => {
         settling = undefined
-        if (!closed) void refresh().catch(() => undefined)
+        if (!closed) void startRead().catch(() => undefined)
       }
       // A read that is under way may have begun too early to tell.
       if (reading === undefined) readAgain()
@@ -1355,19 +1357,23 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /**
    * Reads again once the writes under way are done. A read that ends while one is being sent is set aside, so reading
    * at once would ask the server for everything over and over for as long as that write takes. One write after another
-   * sets the next reads aside too, so each waits longer than the one before.
+   * sets the next reads aside too, so each that only settles two tabs waits longer than the one before. One that was
+   * asked for does not: it shows what someone else changed.
    */
   const readAfterWrites = (): void => {
-    if (readsAfter) return
+    if (readsAfter && (afterTimer === undefined || !owed)) return
+    clearTimeout(afterTimer)
+    afterTimer = undefined
     readsAfter = true
-    const wait = haveAll ? afterNext : 0
-    afterNext = waitLonger(wait)
     void written().then(() => {
       if (closed) return
+      const wait = haveAll && !owed ? afterNext : 0
+      if (!owed) afterNext = waitLonger(wait)
       // Not before the read that asked for this one has ended: until then, a new one is that same one.
       afterTimer = setTimeout(() => {
         readsAfter = false
-        void refresh().catch(() => undefined)
+        afterTimer = undefined
+        void startRead().catch(() => undefined)
       }, wait)
     })
   }
@@ -1554,13 +1560,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // A copy taken over while it ran may include writes this read came too early for.
     theirs = included
     fresh = true
+    owed = false
     afterNext = 0
     endGoneRemovals(new Set(modified.keys()))
     if (again.size > 0) queueMicrotask(retryAgain)
     saveSoon()
   }
 
-  const refresh = async (): Promise<void> => {
+  const startRead = async (): Promise<void> => {
     if (closed) return
     reading ??= read()
       .catch((error: unknown) => {
@@ -1571,6 +1578,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       })
       .finally(() => reading = undefined)
     return reading
+  }
+
+  /** Reads everything because the app, a live event or the page asks for it, not to settle two tabs. */
+  const refresh = (): Promise<void> => {
+    owed = true
+    return startRead()
   }
 
   // ---- Writing ----------------------------------------------------------------------------------------------------
@@ -3661,7 +3674,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     })
     const changed = new Map(read.filter(([, entry]) => entry !== undefined) as [string, Stored<T> | 'gone'][])
     if (changed.size === 0 || closed) return
-    if (writes !== writesDone || running > 0) return readAfterWrites()
+    if (writes !== writesDone || running > 0) {
+      owed = true
+      return readAfterWrites()
+    }
     const rowsNow = [...stored.values()].flatMap(entry => {
       const next = changed.get(entry.resource)
       if (next === 'gone') return []

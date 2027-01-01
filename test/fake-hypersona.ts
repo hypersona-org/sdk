@@ -103,7 +103,7 @@ export class FakeHypersona {
   private readonly prints = new Map<string, string>()
   private next = 0
   private clock = 0
-  private readonly options: Required<FakeOptions>
+  readonly options: Required<FakeOptions>
   /** Subscription URL to the subscription. */
   readonly subscriptions = new Map<string, FakeSubscription>()
   /** Status for a subscription POST. 201 makes one. */
