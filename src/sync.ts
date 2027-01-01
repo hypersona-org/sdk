@@ -1498,7 +1498,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // A copy taken over while it ran may include writes this read came too early for.
     theirs = included
     fresh = true
-    endGoneRemovals()
+    endGoneRemovals(new Set(modified.keys()))
     if (again.size > 0) queueMicrotask(retryAgain)
     saveSoon()
   }
@@ -1899,6 +1899,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const replaced = forget(key)
     const now = stored.get(key)
     const about: About<T> = now === undefined ? {} : { etag: now.etag, ...(kind === 'delete' ? {} : { wanted: wantedOf(now, mine) }) }
+    // Where the row was, also when it leaves the list, as the next page has it from the entry.
+    if (now !== undefined && now.resource !== key) firstKeys.set(key, now.resource)
     const kept: Kept<T> = { id: crypto.randomUUID(), failures: [], redo: [], conflict: { key, kind, mine: toPatch(mine), ...about }, ...when, addresses: addressesOf([key]) }
     conflicts.set(key, { key, kind, mine: mine as KeptConflict<T>['mine'], about, at: [kept.id, key], ...when })
     refused.put(kept, replaced)
@@ -1954,9 +1956,14 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     setStatus([key], 'synced')
   }
 
-  /** Takes back the questions about removals of rows that someone else deleted meanwhile: they are as the person wants them. */
-  const endGoneRemovals = () => {
-    for (const [key, { kind }] of conflicts) if (kind === 'delete' && !stored.has(key) && !queued.has(key)) cleared(key)
+  /**
+   * Takes back the questions about removals of rows that someone else deleted meanwhile: they are as the person wants them.
+   * One that is still `listed` and that no longer fits its kind was not deleted, and comes back when it fits again.
+   */
+  const endGoneRemovals = (listed: Set<string>) => {
+    for (const [key, { kind }] of conflicts) {
+      if (kind === 'delete' && !stored.has(key) && !queued.has(key) && !listed.has(addressOf(key) ?? key)) cleared(key)
+    }
   }
 
   /** Whether an earlier change of the row still waits for the person, when these properties of it are stored. */

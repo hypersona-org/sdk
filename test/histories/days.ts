@@ -57,6 +57,8 @@ class Days {
   private busy = new Set<string>()
   /** Rows with a change that was listed as not sent, and that is not sent any more. */
   private readonly dropped = new Set<string>()
+  /** Rows that the person removed. A page that died before its copy had that shows them again. */
+  private readonly removed = new Set<string>()
   private ids = 0
   private versions = 0
 
@@ -141,6 +143,7 @@ class Days {
     const id = idOf(row.data)
     this.busy.add(id)
     this.want.delete(id)
+    this.removed.add(id)
     this.world.say(`removes ${id}`)
     this.moment()
     keys.add(row.key)
@@ -295,6 +298,12 @@ class Days {
       this.want.delete(id)
     }
     for (const { synced } of tabs) this.notSent(synced).forEach(id => this.dropped.add(id))
+    // Dropped as well, and of a row that an earlier page had removed: the removal stands.
+    for (const id of this.dropped) {
+      if (!this.removed.has(id) || !this.want.has(id) || stored.some(name => name.startsWith(`${id} `))) continue
+      outcome.notes.push(`dropped, and removed: round ${round}, ${this.want.get(id)}`)
+      this.want.delete(id)
+    }
     for (const name of stored) {
       const id = name.split(' ')[0]!, last = this.want.get(id)
       if (last === undefined || !this.dropped.has(id)) continue

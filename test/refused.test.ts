@@ -4046,6 +4046,39 @@ describe('several refused changes that share a row (THU-1348)', () => {
         expect(page.conflict(eggsKey)).toBeUndefined()
       })
 
+      it('keeps the question about a removal while the row does not fit its kind (HYP-468)', async () => {
+        const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
+          tab.update(first, { name: 'Buy oat milk' })
+          await pause(30)
+          tab.batch(() => {
+            tab.update(first, { endTime: '2026-11-17T18:00:00.000Z' })
+            tab.remove(second)
+          })
+        })
+        changeEggs(eggsAddress!, { endTime: '2026-11-17T19:00:00.000Z' })
+        allow()
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(synced.conflict(eggsKey)).toMatchObject({ kind: 'delete' })
+        const fitting = fake.resources.get(eggsAddress!)!.body
+        // Another app leaves out what every to-do has, for a while.
+        fake.update(eggsAddress!, JSON.stringify({ ...JSON.parse(fitting) as Todo, name: undefined }))
+        await synced.refresh()
+        await pause(50)
+        expect(synced.rows.has(eggsKey)).toBe(false)
+        expect(synced.conflict(eggsKey)).toMatchObject({ kind: 'delete' })
+        const page = await reload(synced)
+        await page.refresh()
+        expect(page.conflict(eggsKey)).toMatchObject({ kind: 'delete' })
+        fake.update(eggsAddress!, fitting)
+        await page.refresh()
+        expect(names(page)).toContain('Eggs')
+        expect(page.status(eggsKey)).toBe('conflict')
+        page.useMine(eggsKey)
+        await settled(page)
+        expect(fake.resources.has(eggsAddress!)).toBe(false)
+      })
+
       it.each(['nothing', 'another row'])('asks nothing about a removal when an earlier change finds the row deleted, sent with %s after it (HYP-468)', async (after) => {
         const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
           tab.batch(() => {
