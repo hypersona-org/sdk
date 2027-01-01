@@ -24,7 +24,7 @@ const PROPERTIES: Property[] = ['name', 'endTime', 'dateCreated']
 type Wish = Partial<Record<Property, string>> | 'gone'
 
 const START = Date.parse('2026-11-17T10:00:00.000Z')
-/** A time for each number. No value is chosen twice, so a change back to what is stored is never taken for a lost one. */
+/** A time for each number. No time is chosen twice: a change back to what is stored would be taken for a lost one. */
 const time = (n: number) => new Date(START + n * 60_000).toISOString()
 const todo = (name: string): Todo => ({ name, actionStatus: 'PotentialActionStatus', dateCreated: time(0), endTime: time(0) })
 
@@ -43,6 +43,10 @@ class Refusals {
   private readonly wish = new Map<string, Wish>()
   /** What someone else set after the person did. */
   private readonly theirs = new Map<string, Set<string>>()
+  /** The names the person gave each row. */
+  private readonly chosen = new Map<string, string[]>()
+  /** The names the server had at some moment: a change back to one can be no change at all. */
+  private readonly stored = new Set<string>()
   private readonly deletedElsewhere = new Set<string>()
   private versions = 0
 
@@ -65,7 +69,11 @@ class Refusals {
     await this.tab.flush()
     made.forEach(({ name, key }) => this.names.set(this.tab.currentKey(key), name))
     this.keys = [...this.names.keys()]
-    world.fault = () => world.chance(this.refuse) ? 'refuse' : undefined
+    world.fault = ({ body }) => {
+      if (world.chance(this.refuse)) return 'refuse'
+      if (body !== '') this.stored.add((JSON.parse(body) as Todo).name)
+      return undefined
+    }
     for (let day = 0; day < 2; day++) await this.day()
     this.look('at rest')
     if (world.chance(0.5)) {
@@ -127,11 +135,20 @@ class Refusals {
     if (failure !== undefined || this.tab.conflict(key) !== undefined) this.wish.delete(key)
   }
 
+  /** A name for the row: sometimes one that the person chose before, when the server only ever refused it. */
+  private newName(key: string): string {
+    const { world, chosen } = this, before = chosen.get(key) ?? [], shown = this.tab.rows.get(key)?.data.name
+    const again = world.chance(0.5) ? world.pick(before.filter(name => name !== shown && !this.stored.has(name))) : undefined
+    const name = again ?? `${this.nameOf(key)}${++this.versions}`
+    chosen.set(key, [...before, name])
+    return name
+  }
+
   private edit(key: string): void {
     const { world, tab } = this
     if (!tab.rows.has(key)) return
     const patch: Exclude<Wish, 'gone'> = {}
-    if (world.chance(0.6)) patch.name = `${this.nameOf(key)}${++this.versions}`
+    if (world.chance(0.6)) patch.name = this.newName(key)
     if (world.chance(0.4) || patch.name === undefined) patch.endTime = time(++this.versions)
     if (world.chance(0.25)) patch.dateCreated = time(++this.versions)
     world.say(`edits ${this.nameOf(key)} ${JSON.stringify(patch)}`)
@@ -171,6 +188,7 @@ class Refusals {
     const value = same ?? (name === 'name' ? `${this.nameOf(key)}${n} of theirs` : time(n))
     world.say(`someone else sets ${name} of ${this.nameOf(key)} to ${value}`)
     world.fake.update(key, JSON.stringify({ ...stored, [name]: value }))
+    if (name === 'name') this.stored.add(value)
     this.theirs.set(key, new Set([...this.theirs.get(key) ?? [], name]))
   }
 
@@ -263,28 +281,36 @@ class Refusals {
     }
   }
 
+  /** Of all failures, not only of those to try again: such a row is gone from the server because the person removed it. */
+  private calledElsewhere(): boolean {
+    const { tab, wish, deletedElsewhere } = this
+    const found = tab.failures().some(({ key, status }) => status === 404 && wish.get(key) === 'gone' && !deletedElsewhere.has(key))
+    if (found) this.wrong('a row that the person removed is called deleted elsewhere')
+    return found
+  }
+
+  private keeps(key: string): void {
+    this.world.say(`keeps ${this.nameOf(key)}`)
+    if (this.tab.conflict(key)!.kind === 'delete') this.wish.set(key, 'gone')
+    this.tab.useMine(key)
+  }
+
   /** The server takes everything from here on. Each question is answered with `useMine`, and the rest is tried again. */
   private async allAccepted(): Promise<void> {
-    const { world, tab, wish } = this
+    const { world, tab } = this
     world.say('-- everything is accepted')
     this.refuse = 0
     const open = () => this.keys.filter(key => tab.conflict(key) !== undefined)
     // A change of a row that is gone for good stays listed: there is nothing to write it to.
-    const failed = () => tab.failures().filter(({ kind, key }) => kind !== 'update' || tab.rows.has(key) || !this.deletedElsewhere.has(key))
+    const failed = () => tab.failures().filter(({ kind, key }) => kind !== 'update' || tab.rows.has(key) || world.fake.resources.has(key))
     for (let i = 0; i < 12 && (failed().length > 0 || open().length > 0); i++) {
-      if (failed().some(({ key, status }) => status === 404 && wish.get(key) === 'gone')) {
-        this.wrong('a row that the person removed is called deleted elsewhere')
-        return
-      }
+      if (this.calledElsewhere()) return
       failed().forEach(({ key }) => tab.retry(key))
       await this.settled()
-      for (const key of open()) {
-        world.say(`keeps ${this.nameOf(key)}`)
-        if (tab.conflict(key)!.kind === 'delete') wish.set(key, 'gone')
-        tab.useMine(key)
-      }
+      open().forEach(key => this.keeps(key))
       await this.settled()
     }
+    if (this.calledElsewhere()) return
     if (failed().length > 0 || open().length > 0) this.wrong('trying again never ends')
     if (this.outcome.wrong.length === 0) this.look('at the end')
     for (const key of this.keys) {

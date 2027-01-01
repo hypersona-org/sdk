@@ -258,14 +258,16 @@ export interface Synced<T> {
   /**
    * Writes this device's values of a kept conflict after all, once the rows are read and no other change of the row waits
    * to be sent. For a change of a row that was deleted elsewhere since, `failure(key)` says so then. When someone else
-   * changed the row again before the person could see it, the conflict stays.
+   * changed the row again before the person could see it, the conflict stays. So does one about a removal while the row
+   * can't be read.
    */
   useMine(key: string): void
   /**
    * Sends a failed write again, and after it the writes of its `batch` that were not sent. Of those, what only the
    * person changed is stored. A property that someone else changed too is a `conflict`, unless `onConflict` decides, and
-   * so is the removal of a row that someone else changed. A change of a row that was deleted elsewhere is a failure of
-   * its own. Of a row that the person changed again since, only what the newer change sets is left out. A new change to
+   * so is the removal of a row that someone else changed, or that the person changed after the removal. A change of a row
+   * that was deleted elsewhere is a failure of its own. When the person changed a row again after a change that was not
+   * sent, only what the newer change sets is left out. A new change to
    * the row in place of a retry, its removal too, drops those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
    * nothing to send, as for a row that was deleted elsewhere. When someone else changed the row before the person could
    * see it, that change stays and the row is a `conflict`. A new row that the server turns out to have, because the
@@ -3115,7 +3117,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       const shown = one.row === undefined || newer.length === 0 ? one
         : { ...one, row: { ...one.row, data: withValues(one.row.data, Object.fromEntries(newer.map(name => [name, mine[name]]))) } }
       const next = seen === undefined || before.length === 0 ? shown : { ...shown, seen: { ...seen, before: [...seen.before ?? [], toPatch(toAddresses(Object.fromEntries(before)))] } }
-      if (redo.type === 'delete') return [next]
+      if (redo.type === 'delete') {
+        // Changed after the removal, maybe to what the row showed then: the person decides, as about any other change.
+        const { seen: _seen, ...changed } = next
+        return [newer.length === 0 ? next : changed]
+      }
       const patch = lessOf(redo.patch, newer)
       return Object.keys(fromPatch(patch)).length === 0 ? [] : [{ ...next, redo: { ...redo, patch } }]
     })
