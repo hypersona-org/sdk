@@ -520,6 +520,24 @@ describe('asking for kinds of data at Connect (fake OP)', () => {
     await expect(bare.start()).rejects.toThrow(TypeError)
   })
 
+  it('asks for what others share with sharedWithMe, only where the server knows it, and needs access for it', async () => {
+    const access = { datatypes: [TODO], actions: ['read' as const], purpose: 'Plan your week' }
+    const asked = async (options: { asksShared?: true }, more: { sharedWithMe?: boolean, whileAway?: boolean }) => {
+      const op = new FakeOp({ par: true, ...options })
+      await new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, access, ...more }).start()
+      const form = new URLSearchParams(op.requests.find(r => r.url === `${BASE}/par`)?.body)
+      return (JSON.parse(form.get('authorization_details') ?? '') as { shared_with_me?: boolean }[]).map(entry => entry.shared_with_me)
+    }
+    expect(await asked({ asksShared: true }, { sharedWithMe: true })).toEqual([true])
+    // The entry for the app itself is about no person's page.
+    expect(await asked({ asksShared: true }, { sharedWithMe: true, whileAway: true })).toEqual([true, undefined])
+    expect(await asked({ asksShared: true }, {})).toEqual([undefined])
+    expect(await asked({}, { sharedWithMe: true })).toEqual([undefined])
+
+    const bare = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: new FakeOp({ par: true }).fetch, sharedWithMe: true })
+    await expect(bare.start()).rejects.toThrow(TypeError)
+  })
+
   it('sends one authorization detail per entry, so each kind keeps its own actions', async () => {
     const op = new FakeOp({ par: true })
     const ENTRY = 'https://hypersona.org/shapehub/journal/1.0.0#Entry'

@@ -84,6 +84,8 @@ export interface FakeOpOptions {
   personas?: FakePersona[]
   /** False: the server has the option switched off, so its metadata does not name it and each approval gives one persona. */
   offersSeveral?: false
+  /** The server asks about what others share only when the app says so (`shared_with_me_supported`). */
+  asksShared?: true
 }
 
 export class FakeOp {
@@ -178,6 +180,7 @@ export class FakeOp {
         ...(this.options.detailsTypes === undefined ? {} : { authorization_details_types_supported: this.options.detailsTypes }),
         ...(this.options.revocation === undefined ? {} : { revocation_endpoint: this.options.revocation === true ? `${BASE}/revoke` : this.options.revocation }),
         ...(this.options.personas === undefined || this.options.offersSeveral === false ? {} : { multiple_personas_supported: true }),
+        ...(this.options.asksShared ? { shared_with_me_supported: true } : {}),
         code_challenge_methods_supported: this.options.withoutS256 ? ['plain'] : ['S256'],
       })
     }
