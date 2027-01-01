@@ -104,7 +104,7 @@ class Refusals {
 
   private async settled(): Promise<void> {
     for (let i = 0; i < 3; i++) {
-      await pause(1_500)
+      await pause(1500)
       this.world.tellOnline()
     }
     await pause(300)
@@ -158,20 +158,12 @@ class Refusals {
   }
 
   private someoneElse(): void {
-    const { world, wish, theirs } = this, key = world.pick(this.keys)!
+    const { world, wish } = this, key = world.pick(this.keys)!
     const now = world.fake.resources.get(key)
     if (now === undefined) return
     const stored = JSON.parse(now.body) as Todo, mine = wish.get(key)
     if (world.chance(0.2)) {
-      world.say(`someone else deletes ${this.nameOf(key)}`)
-      // What was stored went with the row: only what waits must be told.
-      if (mine !== undefined && mine !== 'gone') {
-        const waits = PROPERTIES.filter(name => mine[name] !== undefined && mine[name] !== stored[name] && theirs.get(key)?.has(name) !== true)
-        if (waits.length === 0) wish.delete(key)
-        else wish.set(key, Object.fromEntries(waits.map(name => [name, mine[name]!])))
-      }
-      world.fake.resources.delete(key)
-      this.deletedElsewhere.add(key)
+      this.someoneDeletes(key, stored)
       return
     }
     const name = world.pick(PROPERTIES)!, n = ++this.versions
@@ -179,7 +171,19 @@ class Refusals {
     const value = same ?? (name === 'name' ? `${this.nameOf(key)}${n} of theirs` : time(n))
     world.say(`someone else sets ${name} of ${this.nameOf(key)} to ${value}`)
     world.fake.update(key, JSON.stringify({ ...stored, [name]: value }))
-    theirs.set(key, new Set([...theirs.get(key) ?? [], name]))
+    this.theirs.set(key, new Set([...this.theirs.get(key) ?? [], name]))
+  }
+
+  private someoneDeletes(key: string, stored: Todo): void {
+    const { world, wish } = this, mine = wish.get(key)
+    world.say(`someone else deletes ${this.nameOf(key)}`)
+    world.fake.resources.delete(key)
+    this.deletedElsewhere.add(key)
+    if (mine === undefined || mine === 'gone') return
+    // What was stored went with the row: only what waits must be told.
+    const waits = PROPERTIES.filter(name => mine[name] !== undefined && mine[name] !== stored[name] && this.theirs.get(key)?.has(name) !== true)
+    if (waits.length === 0) wish.delete(key)
+    else wish.set(key, Object.fromEntries(waits.map(name => [name, mine[name]!])))
   }
 
   /** Changes without a connection, then the server answers, and the person tries some of it again. */
