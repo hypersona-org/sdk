@@ -3,6 +3,7 @@ import type { Todo } from './generated/todo-1.0.0.js'
 import { todoShape } from './generated/todo-1.0.0.js'
 import type { Synced } from '../src/sync.js'
 import { openSync } from '../src/sync.js'
+import type { Client } from '../src/client.js'
 import type { World } from './histories/world.js'
 import { Page, pause, play } from './histories/world.js'
 
@@ -380,19 +381,23 @@ it('shows what someone else changes within a few seconds while a person types in
   expect(wrong).toEqual([])
 })
 
-/** Two tabs as a browser has them, each with the SDK of its own: the first hears live what happens, for both. */
+/**
+ * Two tabs as a browser has them: the first hears live what happens, for both. Each has the SDK of its own, and its
+ * client from that same SDK: the sync knows a refusal by the class of the error.
+ */
 const twoLiveTabs = async (world: World): Promise<{ hearing: Synced<Todo>, typing: Synced<Todo> }> => {
   world.fake.options.notifications = true
-  const open = async (opened: typeof openSync) => {
+  const open = async (opened: typeof openSync, client: (page: Page) => Client) => {
     const page = new Page()
-    const synced = opened(world.client(page), todoShape, { ...world.options(page), live: true, container: 'Todos', broadcast: true })
+    const synced = opened(client(page), todoShape, { ...world.options(page), live: true, container: 'Todos', broadcast: true })
     await synced.ready
     return synced
   }
-  const hearing = await open(openSync)
+  const hearing = await open(openSync, page => world.client(page))
   vi.resetModules()
   const { openSync: another } = await import('../src/sync.js')
-  return { hearing, typing: await open(another) }
+  const { World: AnotherWorld } = await import('./histories/world.js')
+  return { hearing, typing: await open(another, page => AnotherWorld.prototype.client.call(world, page)) }
 }
 
 const namesIn = (synced: Synced<Todo>) => [...synced.rows.values()].map(row => row.data.name).sort()
@@ -452,6 +457,69 @@ it('shows in both tabs what someone else made of a row just after one of them sa
     await pause(3000)
     for (const synced of [hearing, typing]) {
       expect(namesIn(synced)).toEqual(['ten eggs'])
+      synced.close()
+    }
+  })
+  expect(wrong).toEqual([])
+})
+
+/** What an assistant does with one row of the world, while the person goes on typing. */
+const stories: { name: string, act: (world: World, resource: string, late: number) => Promise<void> }[] = [
+  {
+    name: 'adds and changes a moment later',
+    act: async (world, resource, late) => {
+      const { body, ...row } = world.fake.resources.get(resource)!
+      const made = world.fake.add({ ...row, body: body.replace(/"name":"[^"]*"/, '"name":"new"') })
+      world.fake.emit('Create', made)
+      await pause(late)
+      changeElsewhere(world, made, 'new and changed')
+    },
+  },
+  {
+    name: 'changes, deletes and puts back',
+    act: async (world, resource, late) => {
+      changeElsewhere(world, resource, 'changed')
+      await pause(1000)
+      const kept = [...world.fake.resources].filter(([address]) => address === resource || address === `${resource}/meta`)
+      kept.forEach(([address]) => world.fake.resources.delete(address))
+      world.fake.emit('Delete', resource)
+      await pause(3000)
+      kept.forEach(([address, row]) => world.fake.resources.set(address, row))
+      world.fake.emit('Create', resource)
+      await pause(late)
+    },
+  },
+]
+
+// On these days the first version of HYP-479's repair lost a row in each of the two stories.
+it.each(stories)('keeps in both tabs each row that someone else $name, while a person types in one', async ({ act }) => {
+  const { wrong } = await play(6, async (world) => {
+    const { hearing, typing } = await twoLiveTabs(world)
+    const milk = typing.insert(todo('milk')).key
+    const made = Array.from({ length: 24 }, (_, i) => typing.insert(todo(`row ${i}`)).key)
+    await typing.flush()
+    await pause(4000)
+    world.slow = () => 50 + 100 * world.random()
+
+    let done = false
+    const type = async () => {
+      for (let i = 0; !done; i++) {
+        typing.update(typing.currentKey(milk), { name: `milk ${i}` })
+        await pause(560 + 280 * world.random())
+      }
+    }
+    const typed = type()
+    for (const key of made) {
+      await act(world, typing.rows.get(typing.currentKey(key))!.resource!, 200 + 600 * world.random())
+      await pause(2000 + 500 * world.random())
+    }
+    done = true
+    await typed
+    await typing.flush()
+    await pause(20_000)
+    const stored = [...world.fake.resources].filter(([, row]) => row.kind === 'data').map(([address]) => address).sort()
+    for (const synced of [hearing, typing]) {
+      expect([...synced.rows.values()].map(row => row.resource).sort()).toEqual(stored)
       synced.close()
     }
   })

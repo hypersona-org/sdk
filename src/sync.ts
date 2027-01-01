@@ -906,6 +906,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * saving (HYP-439).
    */
   const foundOther = new Map<string, number>()
+  /** Of those, the rows that were new, with the number of the read that found them so: a later one can find them changed. */
+  const foundNew = new Map<string, number>()
   /** By the address of a row, the ETags that were replaced here, by a write or a read: a copy with one has an older row. */
   const replaced = new Map<string, Set<string>>()
   const noteReplaced = (address: string, etag: string) => {
@@ -928,6 +930,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     for (const resource of before.keys()) {
       if (here.has(resource) || !had.has(resource)) continue
       own.delete(resource)
+      foundNew.delete(resource)
       foundOther.set(resource, ++unfound)
     }
     for (const { resource, etag } of found) {
@@ -937,6 +940,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       // On a first load every row is new, and no copy of another tab has less.
       if (haveAll) foundOther.set(resource, ++unfound)
       else foundOther.delete(resource)
+      if (haveAll && was === undefined) foundNew.set(resource, unfound)
     }
   }
 
@@ -1165,13 +1169,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   }
 
   /**
-   * Which of `addresses`, that a read of this tab found otherwise, a copy has as they were before. One it lacks that was
-   * not new here was removed since. Two cases are not plain, so such a row is read once more when these copies stop
-   * coming. A row that was new here and that the copy lacks stays: mostly the other tab does not know it yet, but it can
-   * also be removed there. A row that the copy has in a way not seen here is taken over: mostly it was written since, but
+   * Which of `addresses`, that a read of this tab found otherwise, a copy has as they were before. `included` is the
+   * last number of such a read that the copy knows. A row it lacks was removed since, unless the read that found it new
+   * has a later number. Two cases are not plain, so such a row is read once more when these copies stop coming. A row
+   * that is new for the copy stays: mostly the other tab does not know it yet, but it can also be removed there. A row that the copy has in a way not seen here is taken over: mostly it was written since, but
    * the read here can also have come after that write.
    */
-  const olderIn = (copy: Snapshot<T>, addresses: string[]): string[] => {
+  const olderIn = (copy: Snapshot<T>, addresses: string[], included: number): string[] => {
     if (addresses.length === 0) {
       doubtNext = 0
       return []
@@ -1181,7 +1185,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     return addresses.filter((address) => {
       const etag = there.get(address)
       if (!here.has(address)) return true
-      if (etag === undefined ? replaced.has(address) : etag === here.get(address)) return false
+      if (etag === undefined ? (foundNew.get(address) ?? 0) <= included : etag === here.get(address)) return false
       if (etag !== undefined && replaced.get(address)?.has(etag)) return true
       doubted.add(address)
       clearTimeout(doubting)
@@ -1218,7 +1222,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
     const after = (numbered: Map<string, number>, last: number) => [...numbered].filter(([, number]) => number > last).map(([address]) => address)
     const written = after(own, included)
-    const missing = new Set([...written, ...olderIn(copy, after(foundOther, includedUnfound))])
+    const missing = new Set([...written, ...olderIn(copy, after(foundOther, includedUnfound), includedUnfound)])
     const knew = new Map(theirs.map(([name, number]) => [name, number]))
     if (written.length > 0 && others.some(([name, number]) => number > (knew.get(name) ?? 0))) {
       // Both tabs wrote without knowing of the other: only the server knows all of it. Until it is read, the copy is
