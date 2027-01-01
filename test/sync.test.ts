@@ -2642,6 +2642,77 @@ describe('live updates over the event stream (fixture server)', () => {
     expect(fake.requests.slice(listed).some(request => request.url === home)).toBe(true)
   })
 
+  it('shows a row that came while it was still reading the home', async () => {
+    const slow: { until?: Promise<void> } = {}
+    let resource = ''
+    let waits = 0
+    client = createClient({
+      base: BASE,
+      persona: PERSONA,
+      fetch: async (input, init) => {
+        const answer = await fake.fetch(input, init)
+        if (slow.until !== undefined && String(input) === resource) {
+          waits += 1
+          await slow.until
+        }
+        return answer
+      },
+    })
+    const synced = sync()
+    await synced.ready
+    await until(() => synced.live, 'the stream to open')
+    resource = await storedHere(synced)
+    const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+    const home = [...fake.resources.entries()].find(([, r]) => r.kind === 'container' && r.parent === fake.root)![0]
+    const add = (name: string) => fake.add({ kind: 'data', parent: home, body: JSON.stringify({ ...theirs, '@id': `urn:uuid:${name}`, name }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
+
+    // A first row comes, so the whole home is read. One of its documents takes a while to answer.
+    let release: () => void = () => undefined
+    slow.until = new Promise<void>((resolve) => { release = resolve })
+    fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
+    fake.emit('Create', add('first'))
+    await until(() => waits > 0, 'the document that takes a while')
+    // The list was read by now. Then a second row comes, and the stream tells of it.
+    fake.emit('Create', add('second'))
+    await new Promise(resolve => setTimeout(resolve, 200))
+    release()
+    await until(() => names(synced).includes('first'), 'the first row')
+    await until(() => names(synced).includes('second'), 'the second row')
+  })
+
+  it('shows a row that came between its first read of the home and the opening of the stream', async () => {
+    const first = sync()
+    await first.ready
+    const resource = await storedHere(first)
+    first.close()
+    const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+    const home = [...fake.resources.entries()].find(([, r]) => r.kind === 'container' && r.parent === fake.root)![0]
+
+    let waits = 0
+    let release: () => void = () => undefined
+    const slow = new Promise<void>((resolve) => { release = resolve })
+    client = createClient({
+      base: BASE,
+      persona: PERSONA,
+      fetch: async (input, init) => {
+        const answer = await fake.fetch(input, init)
+        if (String(input) === resource) {
+          waits += 1
+          await slow
+        }
+        return answer
+      },
+    })
+    const synced = sync({ store: new MemoryStore() })
+    await until(() => waits > 0, 'the document that takes a while')
+    // No event tells of this one: the stream may not be open yet.
+    fake.add({ kind: 'data', parent: home, body: JSON.stringify({ ...theirs, '@id': 'urn:uuid:second', name: 'second' }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
+    await until(() => synced.live, 'the stream to open')
+    await new Promise(resolve => setTimeout(resolve, 200))
+    release()
+    await until(() => names(synced).includes('second'), 'the second row')
+  })
+
   it('listens only in the leading tab when tabs share their copy, and takes over when it leads', async () => {
     let tell: (leader: boolean) => void = () => undefined
     const follower: LeaderElection = {
