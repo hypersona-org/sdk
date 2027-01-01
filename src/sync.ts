@@ -265,8 +265,9 @@ export interface Synced<T> {
   /**
    * Sends a failed write again, and after it the writes of its `batch` that were not sent. Of those, what only the
    * person changed is stored. A property that someone else changed too is a `conflict`, unless `onConflict` decides, and
-   * so is the removal of a row that someone else changed. A change of a row that was deleted elsewhere is a failure of
-   * its own. Of a row that the person changed again since, only what the newer change sets is left out. A new change to
+   * so is the removal of a row that someone else changed, or that the person changed after the removal. A change of a row
+   * that was deleted elsewhere is a failure of its own. When the person changed a row again after a change that was not
+   * sent, only what the newer change sets is left out. A new change to
    * the row in place of a retry, its removal too, drops those writes, as `dismiss` does. Called before the rows are read, it waits for them. Does nothing when there is
    * nothing to send, as for a row that was deleted elsewhere. When someone else changed the row before the person could
    * see it, that change stays and the row is a `conflict`. A new row that the server turns out to have, because the

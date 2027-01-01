@@ -47,6 +47,7 @@ class Refusals {
   private readonly chosen = new Map<string, string[]>()
   /** The names the server had at some moment: a change back to one can be no change at all. */
   private readonly stored = new Set<string>()
+  private readonly deletedElsewhere = new Set<string>()
   private versions = 0
 
   constructor(world: World, outcome: Outcome, settings: RefusalsSettings) {
@@ -195,6 +196,7 @@ class Refusals {
     const { world, wish } = this, mine = wish.get(key)
     world.say(`someone else deletes ${this.nameOf(key)}`)
     world.fake.resources.delete(key)
+    this.deletedElsewhere.add(key)
     if (mine === undefined || mine === 'gone') return
     // What was stored went with the row: only what waits must be told.
     const waits = PROPERTIES.filter(name => mine[name] !== undefined && mine[name] !== stored[name] && this.theirs.get(key)?.has(name) !== true)
@@ -279,6 +281,14 @@ class Refusals {
     }
   }
 
+  /** Of all failures, not only of those to try again: such a row is gone from the server because the person removed it. */
+  private calledElsewhere(): boolean {
+    const { tab, wish, deletedElsewhere } = this
+    const found = tab.failures().some(({ key, status }) => status === 404 && wish.get(key) === 'gone' && !deletedElsewhere.has(key))
+    if (found) this.wrong('a row that the person removed is called deleted elsewhere')
+    return found
+  }
+
   /** The server takes everything from here on. Each question is answered with `useMine`, and the rest is tried again. */
   private async allAccepted(): Promise<void> {
     const { world, tab, wish } = this
@@ -288,10 +298,7 @@ class Refusals {
     // A change of a row that is gone for good stays listed: there is nothing to write it to.
     const failed = () => tab.failures().filter(({ kind, key }) => kind !== 'update' || tab.rows.has(key) || world.fake.resources.has(key))
     for (let i = 0; i < 12 && (failed().length > 0 || open().length > 0); i++) {
-      if (failed().some(({ key, status }) => status === 404 && wish.get(key) === 'gone')) {
-        this.wrong('a row that the person removed is called deleted elsewhere')
-        return
-      }
+      if (this.calledElsewhere()) return
       failed().forEach(({ key }) => tab.retry(key))
       await this.settled()
       for (const key of open()) {
@@ -301,6 +308,7 @@ class Refusals {
       }
       await this.settled()
     }
+    if (this.calledElsewhere()) return
     if (failed().length > 0 || open().length > 0) this.wrong('trying again never ends')
     if (this.outcome.wrong.length === 0) this.look('at the end')
     for (const key of this.keys) {

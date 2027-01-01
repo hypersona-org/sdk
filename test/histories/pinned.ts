@@ -75,6 +75,7 @@ export const PINNED: { program: ProgramName, seed: number, lost: string }[] = [
   // HYP-468
   { program: 'rows, refused', seed: 798_776_781, lost: 'what someone else changed while Try again waited for its turn' },
   { program: 'refusals', seed: 8, lost: 'a removal, when an earlier change of the row was refused after it' },
+  { program: 'refusals', seed: 58066, lost: 'a removal: its row was called deleted elsewhere' },
   { program: 'refusals, more often', seed: 1017, lost: 'the newest value of a row that was deleted elsewhere' },
   { program: 'refusals, more often', seed: 1229, lost: 'a row that the person changed back after a removal that was not sent' },
 ]
