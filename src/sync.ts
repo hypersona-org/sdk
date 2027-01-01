@@ -45,6 +45,16 @@ const REFUSED = 'refused'
 const SNAPSHOT_VERSION = 1
 /** How many other tabs a copy names, the latest: closed ones need no place. */
 const TABS_NAMED = 50
+/**
+ * A whole read that the next write makes necessary again waits: not the first time, then this long, and each time twice
+ * as long, up to the second number. Without it, two tabs of which one keeps saving read the server all the time
+ * (HYP-440).
+ */
+const AGAIN_NEXT = 1_000
+const AGAIN_MOST = 8_000
+const waitLonger = (wait: number): number => Math.min(Math.max(wait * 2, AGAIN_NEXT), AGAIN_MOST)
+/** How many earlier ETags of a row that this tab changed are kept, to know an older copy by. */
+const REPLACED_KEPT = 200
 /** On a first load, how long after its start the first rows show, and at most how long between later groups of them. */
 const SHOW_FIRST = 200
 const SHOW_NEXT = 2_000
@@ -479,6 +489,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   let running = 0
   /** Whether a read waits for the writes under way. */
   let readsAfter = false
+  /** How long the next read after a write waits, and its timer. */
+  let afterNext = 0
+  let afterTimer: ReturnType<typeof setTimeout> | undefined
   let closed = false
   /** Aborted when the sync closes. */
   const closing = new AbortController()
@@ -890,6 +903,13 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * the tabs read the server again and again for as long as one of them keeps saving (HYP-439).
    */
   const foundGone = new Map<string, number>()
+  /** By the address of a row, the ETags that changes of this tab replaced: a copy with one of them has an older row. */
+  const replaced = new Map<string, Set<string>>()
+  const noteReplaced = (address: string, etag: string) => {
+    const before = replaced.get(address) ?? new Set()
+    replaced.set(address, before.add(etag))
+    if (before.size > REPLACED_KEPT) before.delete(before.values().next().value!)
+  }
   const noteWrite = (address: string) => {
     foundGone.delete(address)
     own.set(address, ++wrote)
@@ -909,7 +929,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   /** Puts one stored entry in place, in the merge base and in the synced rows. */
   const keep = (entry: Stored<T>) => {
     noteWrite(entry.resource)
-    const had = stored.has(entry.key)
+    const before = stored.get(entry.key)
+    const had = before !== undefined
+    if (had && before.resource === entry.resource && before.etag !== entry.etag) noteReplaced(entry.resource, before.etag)
     stored.set(entry.key, entry)
     applyRows([{ type: had ? 'update' : 'insert', row: rowOf(entry) }])
     saveSoon()
@@ -1097,6 +1119,35 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     showHeld()
   }
 
+  /** The read that settles what two tabs wrote at once, while it waits, and how long the next one waits. */
+  let settling: ReturnType<typeof setTimeout> | undefined
+  let settleNext = 0
+  const settleSoon = () => {
+    if (settling !== undefined) return
+    settling = setTimeout(() => {
+      const readAgain = () => {
+        settling = undefined
+        if (!closed) void refresh().catch(() => undefined)
+      }
+      // A read that is under way may have begun too early to tell.
+      if (reading === undefined) readAgain()
+      else void reading.then(readAgain, readAgain)
+    }, settleNext)
+    settleNext = waitLonger(settleNext)
+  }
+
+  /**
+   * Whether a copy has each row at `addresses`, which this tab wrote, as it was before that write, and leaves out
+   * nothing of a third tab that is known here. Then those rows are the newer ones here, and all others there.
+   */
+  const isFromBefore = (copy: Snapshot<T>, addresses: string[], others: Numbers[]): boolean => {
+    const there = new Map(copy.rows.map(entry => [entry.resource, entry.etag]))
+    const here = new Set([...stored.values()].map(entry => entry.resource))
+    const numbers = new Map(others.map(([name, number]) => [name, number]))
+    return theirs.every(([name, number]) => (numbers.get(name) ?? 0) >= number)
+      && addresses.every(address => here.has(address) && replaced.get(address)?.has(there.get(address) ?? ''))
+  }
+
   /**
    * A copy of another tab with what this tab wrote and the copy does not include yet: it was saved before the other tab
    * knew. A copy that does include the write is the newer one, so a row it lacks was removed there (THU-1222).
@@ -1116,13 +1167,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const missing = new Set([...written, ...after(foundGone, includedUnfound)])
     const knew = new Map(theirs.map(([name, number]) => [name, number]))
     if (written.length > 0 && others.some(([name, number]) => number > (knew.get(name) ?? 0))) {
-      // Both tabs wrote without knowing of the other: only the server knows which write came last. A read that is under
-      // way may have begun too early to tell.
-      const readAgain = () => void refresh().catch(() => undefined)
-      if (reading === undefined) setTimeout(readAgain, 0)
-      else void reading.then(readAgain, readAgain)
-      return undefined
+      // Both tabs wrote without knowing of the other: only the server knows all of it. Until it is read, the copy is
+      // taken over when it is plain which of the two has each row that was written here as it was last.
+      settleSoon()
+      if (!isFromBefore(copy, written, others)) return undefined
     }
+    if (written.length === 0) settleNext = 0
     theirs = others.slice(-TABS_NAMED)
     if (missing.size === 0) return copy
     // The other tabs, and the next page, get them too.
@@ -1304,17 +1354,21 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /**
    * Reads again once the writes under way are done. A read that ends while one is being sent is set aside, so reading
-   * at once would ask the server for everything over and over for as long as that write takes.
+   * at once would ask the server for everything over and over for as long as that write takes. One write after another
+   * sets the next reads aside too, so each waits longer than the one before.
    */
   const readAfterWrites = (): void => {
     if (readsAfter) return
     readsAfter = true
+    const wait = haveAll ? afterNext : 0
+    afterNext = waitLonger(wait)
     void written().then(() => {
+      if (closed) return
       // Not before the read that asked for this one has ended: until then, a new one is that same one.
-      setTimeout(() => {
+      afterTimer = setTimeout(() => {
         readsAfter = false
         void refresh().catch(() => undefined)
-      }, 0)
+      }, wait)
     })
   }
 
@@ -1500,6 +1554,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     // A copy taken over while it ran may include writes this read came too early for.
     theirs = included
     fresh = true
+    afterNext = 0
     endGoneRemovals(new Set(modified.keys()))
     if (again.size > 0) queueMicrotask(retryAgain)
     saveSoon()
@@ -3715,6 +3770,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (liveTimer !== undefined) clearTimeout(liveTimer)
     if (soon !== undefined) clearTimeout(soon)
     if (later !== undefined) clearTimeout(later)
+    clearTimeout(settling)
+    clearTimeout(afterTimer)
     leave()
     if (saving !== undefined) clearTimeout(saving)
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)

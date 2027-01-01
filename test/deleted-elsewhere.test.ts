@@ -3,6 +3,7 @@ import type { Todo } from './generated/todo-1.0.0.js'
 import { todoShape } from './generated/todo-1.0.0.js'
 import type { Synced } from '../src/sync.js'
 import { openSync } from '../src/sync.js'
+import type { World } from './histories/world.js'
 import { Page, pause, play } from './histories/world.js'
 
 // On the clock of the random histories: which change is lost depends on when the first answer comes in.
@@ -208,19 +209,25 @@ it('tells the newer text of a change that was not sent, when the row was changed
   expect(wrong).toEqual([])
 })
 
+/** Two tabs on one list, and how often each of them read all of it. */
+const twoTabs = async (world: World): Promise<{ reads: [number, number], tabs: [Synced<Todo>, Synced<Todo>] }> => {
+  const reads: [number, number] = [0, 0]
+  const open = async (tab: 0 | 1) => {
+    const page = new Page(), client = world.client(page), contents = client.contents.bind(client)
+    client.contents = ((...asked: Parameters<typeof contents>) => {
+      reads[tab]++
+      return contents(...asked)
+    })
+    const synced = openSync(client, todoShape, { ...world.options(page), container: 'Todos', broadcast: true })
+    await synced.ready
+    return synced
+  }
+  return { reads, tabs: await Promise.all([open(0), open(1)]) }
+}
+
 it('reads the server once for a row deleted elsewhere, however long another tab keeps saving', async () => {
   const { wrong } = await play(1, async (world) => {
-    const reads = [0, 0]
-    const [watching, saving] = await Promise.all([0, 1].map(async (tab) => {
-      const page = new Page(), client = world.client(page), contents = client.contents.bind(client)
-      client.contents = ((...asked: Parameters<typeof contents>) => {
-        reads[tab]!++
-        return contents(...asked)
-      })
-      const synced = openSync(client, todoShape, { ...world.options(page), container: 'Todos', broadcast: true })
-      await synced.ready
-      return synced
-    })) as [Synced<Todo>, Synced<Todo>]
+    const { reads, tabs: [watching, saving] } = await twoTabs(world)
     const made = ['milk', 'eggs'].map(name => saving.insert(todo(name)).key)
     await saving.flush()
     await pause(1000)
@@ -284,6 +291,59 @@ it('keeps a row on both screens that one tab makes while another reads the serve
       expect(names(synced)).toEqual([...others, 'milk 29', 'rye bread', 'six eggs'])
       synced.close()
     }
+  })
+  expect(wrong).toEqual([])
+})
+
+it.each([
+  { name: 'changed a row', milliseconds: 100, first: (tab: Synced<Todo>, eggs: string) => tab.update(eggs, { name: 'six eggs' }), names: ['milk 133', 'six eggs'] },
+  { name: 'made a row', milliseconds: 100, first: (tab: Synced<Todo>) => void tab.insert(todo('bread')), names: ['bread', 'eggs', 'milk 133'] },
+  { name: 'changed a row, on a slow line', milliseconds: 200, first: (tab: Synced<Todo>, eggs: string) => tab.update(eggs, { name: 'six eggs' }), names: ['milk 133', 'six eggs'] },
+])('reads the server a few times, not for every save, when one tab $name just before another keeps saving', async ({ milliseconds, first, names }) => {
+  const { wrong } = await play(1, async (world) => {
+    const { reads, tabs: [quiet, saving] } = await twoTabs(world)
+    const [milk, eggs] = ['milk', 'eggs'].map(name => saving.insert(todo(name)).key) as [string, string]
+    await saving.flush()
+    await pause(1000)
+    world.slow = () => milliseconds
+    reads.fill(0)
+
+    first(quiet, saving.currentKey(eggs))
+    for (let i = 0; i < 134; i++) {
+      saving.update(saving.currentKey(milk), { name: `milk ${i}` })
+      await pause(150)
+    }
+    await saving.flush()
+    await pause(10_000)
+    // Both tabs read all the time for these 20 seconds before, 130 times together.
+    expect(reads[0] + reads[1]).toBeLessThanOrEqual(14)
+    for (const synced of [quiet, saving]) {
+      expect([...synced.rows.values()].map(row => row.data.name).sort()).toEqual(names)
+      synced.close()
+    }
+  })
+  expect(wrong).toEqual([])
+})
+
+it('shows what another tab keeps saving at once, also just after a change of its own', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const { tabs: [quiet, saving] } = await twoTabs(world)
+    const [milk, eggs] = ['milk', 'eggs'].map(name => saving.insert(todo(name)).key) as [string, string]
+    await saving.flush()
+    await pause(1000)
+    world.slow = () => 50
+
+    quiet.update(saving.currentKey(eggs), { name: 'six eggs' })
+    let behind = 0
+    for (let i = 0; i < 60; i++) {
+      saving.update(saving.currentKey(milk), { name: `milk ${i}` })
+      await pause(300)
+      const shown = quiet.rows.get(saving.currentKey(milk))!.data.name
+      if (i > 5) behind = Math.max(behind, i - Number(shown.replace('milk ', '')))
+      expect(quiet.rows.get(saving.currentKey(eggs))!.data.name).toBe('six eggs')
+    }
+    expect(behind).toBeLessThanOrEqual(3)
+    for (const synced of [quiet, saving]) synced.close()
   })
   expect(wrong).toEqual([])
 })
