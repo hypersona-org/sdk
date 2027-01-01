@@ -526,7 +526,7 @@ it.each(stories)('keeps in both tabs each row that someone else $name, while a p
   expect(wrong).toEqual([])
 })
 
-// Before HYP-479's repair the other tab took the row out again in each of these orders.
+// HYP-478: in each of these orders the other tab took the row out again before HYP-479's repair.
 it.each([2, 5, 6, 9])('keeps in both tabs a row that was put back from the bin, when one of them reads the server, order %i', async (seed) => {
   const { wrong } = await play(seed, async (world) => {
     const open = async () => {
@@ -545,7 +545,7 @@ it.each([2, 5, 6, 9])('keeps in both tabs a row that was put back from the bin, 
 
     world.fake.resources.delete(resource)
     await Promise.all([first.refresh(), second.refresh()])
-    await pause(400)
+    await pause(300)
     for (const synced of [first, second]) expect(namesIn(synced)).toEqual(['milk'])
 
     world.fake.resources.set(resource, row)
