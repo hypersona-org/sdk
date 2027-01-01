@@ -90,6 +90,8 @@ export interface Kept<T> extends Times {
   conflict?: { key: string, kind: KeptConflict<T>['kind'], mine: Patch } & About<T>
   /** The versions of the rows that `redo` removes, by key. An entry of an earlier SDK has none. */
   etags?: Record<string, string>
+  /** What the person set in a row that was deleted elsewhere. It is not sent: a later change of the row is told with it. */
+  told?: Patch
   /** The refused change, by its id in the outbox. */
   change?: string
   /** The addresses of the rows and folders named here by the key they had before they were stored. */
