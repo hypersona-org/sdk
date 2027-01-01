@@ -210,6 +210,11 @@ class Refusals {
       await this.tab.refresh().catch(() => undefined)
     }
     if (world.chance(0.4)) await this.reload()
+    await this.triesAgain()
+  }
+
+  private async triesAgain(): Promise<void> {
+    const { world } = this
     for (let i = 1 + world.whole(3); i > 0; i--) {
       const key = world.pick(this.tab.failures())?.key
       if (key !== undefined) {
