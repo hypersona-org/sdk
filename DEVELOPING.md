@@ -46,6 +46,7 @@ A history comes from a program and a seed. It runs on a clock of its own (`clock
 | `moves.ts` | Moves rows between folders in one, two or three tabs |
 | `answers.ts` | Answers refusals and conflicts at once from `onStatus`, or late |
 | `days.ts` | A bad connection, a call to `flush()` after each part of the day, and a page that dies |
+| `refusals.ts` | Batches that are refused in part while someone else changes and deletes the same rows, tried again in any order |
 | `tab-order.ts` | Tabs that open, close and disconnect on one outbox |
 
 `npm test` plays the histories in `pinned.ts`, which each went wrong before a fix, and the first 40 seeds of every program. Programs with `known` in `programs.ts` still find a loss that has an issue: `npm test` plays only their pinned histories.

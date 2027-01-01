@@ -2317,7 +2317,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       const key = current(one.key)
       setIn.set(key, [...setIn.get(key) ?? [], [Object.keys(fromPatch(one.patch)), timesOf(times)]])
     })
-    setIn.forEach((of, key) => made.some(one => current(one.key) === key) || mades.set(key, joinedTimes(of)))
+    // A removal after them keeps its own time: what the person changed before it is over once the row is removed.
+    const hasOwnTime = (key: string) => made.some(one => current(one.key) === key) || rest.some(({ redo: one }) => one.type === 'delete' && current(one.key) === key)
+    setIn.forEach((of, key) => hasOwnTime(key) || mades.set(key, joinedTimes(of)))
     const sameRequest = { idempotencyKey: kept.id, ids, creates, replaces, mades, besides }
     if (all.length === 0) refused.drop(replaces)
     const [only, more] = all
@@ -3483,8 +3485,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       onceRead(given, unseen === undefined, answerAgain)
       return
     }
+    // Deleted meanwhile, or still there and not fitting its kind: a read tells, and ends the question of a deleted one.
     if (isRemoved && held === undefined) {
-      cleared(key)
+      void refresh().catch(() => undefined)
       return
     }
     // Nothing is left to write it to. The app shows that, as for a refused change of such a row.

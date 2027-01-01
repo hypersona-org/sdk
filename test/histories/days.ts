@@ -297,13 +297,13 @@ class Days {
       outcome.notes.push(`listed as not sent, and removed: round ${round}, ${wanted!.data.name}`)
       this.want.delete(id)
     }
-    for (const { synced } of tabs) this.notSent(synced).forEach(id => this.dropped.add(id))
     // Dropped as well, and of a row that an earlier page had removed: the removal stands.
     for (const id of this.dropped) {
       if (!this.removed.has(id) || !this.want.has(id) || stored.some(name => name.startsWith(`${id} `))) continue
       outcome.notes.push(`dropped, and removed: round ${round}, ${this.want.get(id)}`)
       this.want.delete(id)
     }
+    for (const { synced } of tabs) this.notSent(synced).forEach(id => this.dropped.add(id))
     for (const name of stored) {
       const id = name.split(' ')[0]!, last = this.want.get(id)
       if (last === undefined || !this.dropped.has(id)) continue

@@ -74,4 +74,8 @@ export const PINNED: { program: ProgramName, seed: number, lost: string }[] = [
   { program: 'days', seed: 798_733_268, lost: 'what was typed in the rest of a refused batch, when its rows were deleted and the person removed the refused one' },
   // HYP-468
   { program: 'rows, refused', seed: 798_776_781, lost: 'what someone else changed while Try again waited for its turn' },
+  { program: 'refusals, more often', seed: 47, lost: 'a removal, when an earlier change of the row was refused after it' },
+  { program: 'refusals', seed: 1507, lost: 'the newest value of a row that was deleted elsewhere' },
+  { program: 'refusals, more often', seed: 297, lost: 'the newest value of a row that was deleted elsewhere' },
+  { program: 'refusals', seed: 1721, lost: 'that the person removed a row: an older change of it was listed as deleted elsewhere' },
 ]

@@ -2,6 +2,7 @@ import { answers, ANSWERS } from './answers.js'
 import { days, DAYS } from './days.js'
 import { moves, MOVES } from './moves.js'
 import { properties, PROPERTIES } from './properties.js'
+import { refusals } from './refusals.js'
 import { tabOrder, TAB_ORDER } from './tab-order.js'
 import type { Outcome } from './world.js'
 
@@ -39,6 +40,8 @@ export const PROGRAMS = {
   'days, refused, the page dies': { run: seed => days(seed, { ...DAYS, refuse: 0.3, die: 0.5 }) },
   'days, the clock goes back': { run: seed => days(seed, { ...DAYS, die: 0.4, back: 0.3 }) },
   'days, two tabs': { run: seed => days(seed, { ...DAYS, tabs: 2 }), known: TWO_TABS },
+  'refusals': { run: seed => refusals(seed) },
+  'refusals, more often': { run: seed => refusals(seed, { refuse: 0.8 }) },
   'tab order': { run: seed => tabOrder(seed) },
   'tab order, closing': { run: seed => tabOrder(seed, { ...TAB_ORDER, others: 'close' }) },
   'tab order, disconnect': { run: seed => tabOrder(seed, { ...TAB_ORDER, others: 'disconnect' }), known: 'THU-1373: a page that closed before a disconnect leaves the address of its row' },
