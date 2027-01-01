@@ -72,4 +72,6 @@ export const PINNED: { program: ProgramName, seed: number, lost: string }[] = [
   { program: 'answers, two tabs, bad connection', seed: 798_710_558, lost: 'a change to a removed row that an older copy showed again' },
   // HYP-466
   { program: 'days', seed: 798_733_268, lost: 'what was typed in the rest of a refused batch, when its rows were deleted and the person removed the refused one' },
+  // HYP-468
+  { program: 'rows, refused', seed: 798_776_781, lost: 'what someone else changed while Try again waited for its turn' },
 ]

@@ -3991,6 +3991,61 @@ describe('several refused changes that share a row (THU-1348)', () => {
         expect(page.conflict(eggsKey)).toMatchObject({ kind: 'delete' })
       })
 
+      const changeEggs = (address: string, change: Partial<Todo>) =>
+        fake.update(address, JSON.stringify({ ...JSON.parse(fake.resources.get(address)!.body) as Todo, ...change }))
+
+      it.each(['nothing', 'another row'])('still asks about a removal when an earlier change of the row is refused, sent with %s after it (HYP-468)', async (after) => {
+        const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
+          tab.batch(() => {
+            tab.update(first, { name: 'Buy oat milk' })
+            tab.update(second, { name: 'Six eggs' })
+            if (after === 'another row') tab.insert({ ...milk, name: 'Bread' })
+          })
+          await pause(30)
+          tab.batch(() => {
+            tab.update(first, { endTime: '2026-11-17T18:00:00.000Z' })
+            tab.remove(second)
+          })
+        })
+        changeEggs(eggsAddress!, { endTime: '2026-11-17T19:00:00.000Z' })
+        await synced.refresh()
+        connection = body => body.includes('"Six eggs"') ? 'refuse' : undefined
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(synced.conflict(eggsKey)).toMatchObject({ kind: 'delete' })
+        expect(synced.status(eggsKey)).toBe('conflict')
+        expect(synced.failures()).toEqual([])
+        expect(summary()).toEqual([...after === 'another row' ? ['Bread'] : [], expect.stringContaining('Buy oat milk'), expect.stringContaining('Eggs')])
+        const page = await reload(synced)
+        expect(page.conflict(eggsKey)).toMatchObject({ kind: 'delete' })
+        page.useMine(eggsKey)
+        await settled(page)
+        expect(names(page)).not.toContain('Eggs')
+        expect(fake.resources.has(eggsAddress!)).toBe(false)
+      })
+
+      it('asks when someone changed the row while Try again waited for its turn (HYP-468)', async () => {
+        const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
+          connection = body => body.includes('"Buy oat milk') || body.includes('"Six eggs"') ? 'refuse' : undefined
+          tab.update(second, { name: 'Six eggs' })
+          await pause(30)
+          both(tab, first, second, { endTime: '2026-11-17T18:00:00.000Z' })
+        })
+        expect(synced.failures()).toHaveLength(2)
+        changeEggs(eggsAddress!, { name: 'Brown eggs' })
+        let refusals = 1
+        connection = body => body.includes('"Brown eggs"') && refusals-- > 0 ? 'refuse' : undefined
+        // The eggs are sent with the milk, so the second answer waits. What it met is not on the screen yet.
+        synced.retry(milkKey)
+        synced.retry(eggsKey)
+        await settled(synced)
+        await pause(300)
+        await settled(synced)
+        expect(refusals).toBeLessThan(1)
+        expect((JSON.parse(fake.resources.get(eggsAddress!)!.body) as Todo).name).toBe('Brown eggs')
+        expect(synced.conflict(eggsKey)).toMatchObject({ kind: 'update', mine: { name: 'Six eggs' } })
+      })
+
       it('does not store an older value when someone else stored the newest one', async () => {
         const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
           both(tab, first, second, { name: 'Six eggs' })

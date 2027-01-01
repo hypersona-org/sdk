@@ -1810,6 +1810,10 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
 
   /** Refuses a change that is sent now. What an earlier refusal of the row, or a question about it, kept stays with it. */
   const refuse = (write: FailedWrite<T>, given: Redo<T>[], change: Change) => {
+    if (waitsForRemoval(write.key, change)) {
+      leaveToRemoval(write.key, change)
+      return
+    }
     const before = refusedBefore(write.key)
     const made = given.length === 1 && given[0]!.type === 'insert' ? newerInsert(write.key, change) : undefined
     if (made !== undefined) {
@@ -1837,6 +1841,26 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     record([{ ...write, ...wanted }], redo, change, later, times)
     if (before !== undefined) addAddresses(failures.get(write.key)!.kept, before.addresses)
   }
+
+  /**
+   * A change was refused of a row that the person removed after it: the removal, which still waits for them, decides on
+   * the row (HYP-468). What was not sent after the change is kept with a refused removal, and sent next to a question.
+   */
+  const leaveToRemoval = (key: string, change: Change) => {
+    const { times } = openOf(key)!
+    const isOver = ({ redo, made }: Later<T>) => (redo.type === 'update' || redo.type === 'delete') && current(redo.key) === key && isBefore(made, times.made)
+    const later = laterOf(change.after ?? []).filter(one => !isOver(one))
+    const kept = failures.get(key)?.kept
+    if (kept !== undefined && later.length > 0) {
+      kept.later = joinedLater(kept.later, later)
+      addAddresses(kept, addressesIn(mutationsOf(change.after)))
+    }
+    setOpen(key)
+    if (kept !== undefined || later.length === 0) return
+    record([{ key, kind: 'delete' }], [{ type: 'delete', key }], change, later, times)
+    endsLater(key, () => recordConflict(key, 'delete', {}, times), { type: 'delete', key }, times)
+  }
+
   const addAddresses = (kept: Kept<T>, addresses: [string, string][]) => {
     kept.addresses = [...kept.addresses, ...addresses]
     refused.put(kept)
@@ -2179,8 +2203,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       !same(asRead(value), asRead(now[name])) && (base === undefined || !same(asRead(base[name]), asRead(now[name]))))
   }
 
-  /** `wasUnseen`: the row was not on the screen when the person answered. */
-  const retry = (given: string, wasUnseen = false) => {
+  /**
+   * `wasUnseen`: the row was not on the screen when the person answered. `isOther`: it was, and another version of it
+   * came since, while the answer waited for its turn.
+   */
+  const retry = (given: string, wasUnseen = false, isOther = false) => {
     const kept = failures.get(current(given))?.kept
     if (kept === undefined) return
     const { later = [] } = kept
@@ -2192,7 +2219,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     const isWaiting = [...redo, ...later.map(one => one.redo)].some(one => (one.type === 'update' || one.type === 'delete') && isUnread(current(one.key)))
       || (!fresh && stillToMake(later).some(one => !isAsSeen(one)))
     const unseen = wasUnseen || isWaiting
-    const answerAgain = () => retry(given, unseen)
+    const versions = () => redo.map(one => one.type === 'update' || one.type === 'delete' ? stored.get(current(one.key))?.etag : undefined)
+    const seen = versions()
+    const answerAgain = () => retry(given, unseen, isOther || !same(seen, versions()))
     // `onStatus` tells of a refusal a moment before the refused change is off the screen.
     if (keys.some(key => ending.has(key))) return
     if (keys.some(key => queued.has(key))) {
@@ -2218,7 +2247,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return
     }
     // What someone changed since is a question, as when the row was on the screen. The rest is made.
-    const changed = unseen ? left.filter(one => isChangedSince(one, kept.etags)) : []
+    const changed = unseen || isOther ? left.filter(one => isChangedSince(one, kept.etags)) : []
     makeAll(kept, left.filter(one => !changed.includes(one)))
     changed.forEach((one) => {
       if (one.type === 'update') recordConflict(current(one.key), 'update', fromPatch(one.patch), kept)
