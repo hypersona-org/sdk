@@ -525,3 +525,37 @@ it.each(stories)('keeps in both tabs each row that someone else $name, while a p
   })
   expect(wrong).toEqual([])
 })
+
+// HYP-478: in each of these orders the other tab took the row out again before HYP-479's repair.
+it.each([2, 5, 6, 9])('keeps in both tabs a row that was put back from the bin, when one of them reads the server, order %i', async (seed) => {
+  const { wrong } = await play(seed, async (world) => {
+    const open = async () => {
+      const page = new Page()
+      const synced = openSync(world.client(page), todoShape, { ...world.options(page), container: 'Todos', broadcast: true })
+      await synced.ready
+      return synced
+    }
+    const first = await open()
+    const [, eggs] = ['milk', 'eggs'].map(name => first.insert(todo(name)).key) as [string, string]
+    await first.flush()
+    const second = await open()
+    await pause(300)
+    const resource = first.rows.get(first.currentKey(eggs))!.resource!
+    const row = world.fake.resources.get(resource)!
+
+    world.fake.resources.delete(resource)
+    await Promise.all([first.refresh(), second.refresh()])
+    await pause(300)
+    for (const synced of [first, second]) expect(namesIn(synced)).toEqual(['milk'])
+
+    world.fake.resources.set(resource, row)
+    await second.refresh()
+    await pause(400)
+    const next = await open()
+    for (const synced of [first, second, next]) {
+      expect(namesIn(synced)).toEqual(['eggs', 'milk'])
+      synced.close()
+    }
+  })
+  expect(wrong).toEqual([])
+})
