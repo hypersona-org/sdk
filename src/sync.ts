@@ -50,8 +50,8 @@ const TABS_NAMED = 50
  * as long, up to the second number. Without it, two tabs of which one keeps saving read the server all the time
  * (HYP-440).
  */
-const AGAIN_NEXT = 1_000
-const AGAIN_MOST = 8_000
+const AGAIN_NEXT = 1000
+const AGAIN_MOST = 8000
 const waitLonger = (wait: number): number => Math.min(Math.max(wait * 2, AGAIN_NEXT), AGAIN_MOST)
 /** How many earlier ETags of a row that this tab changed are kept, to know an older copy by. */
 const REPLACED_KEPT = 200
