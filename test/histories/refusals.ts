@@ -289,9 +289,15 @@ class Refusals {
     return found
   }
 
+  private keeps(key: string): void {
+    this.world.say(`keeps ${this.nameOf(key)}`)
+    if (this.tab.conflict(key)!.kind === 'delete') this.wish.set(key, 'gone')
+    this.tab.useMine(key)
+  }
+
   /** The server takes everything from here on. Each question is answered with `useMine`, and the rest is tried again. */
   private async allAccepted(): Promise<void> {
-    const { world, tab, wish } = this
+    const { world, tab } = this
     world.say('-- everything is accepted')
     this.refuse = 0
     const open = () => this.keys.filter(key => tab.conflict(key) !== undefined)
@@ -301,11 +307,7 @@ class Refusals {
       if (this.calledElsewhere()) return
       failed().forEach(({ key }) => tab.retry(key))
       await this.settled()
-      for (const key of open()) {
-        world.say(`keeps ${this.nameOf(key)}`)
-        if (tab.conflict(key)!.kind === 'delete') wish.set(key, 'gone')
-        tab.useMine(key)
-      }
+      open().forEach(key => this.keeps(key))
       await this.settled()
     }
     if (this.calledElsewhere()) return
