@@ -2676,8 +2676,8 @@ describe('live updates over the event stream (fixture server)', () => {
     fake.emit('Create', add('second'))
     await new Promise(resolve => setTimeout(resolve, 200))
     release()
-    await until(() => names(synced).includes('first'), 'the first row')
     await until(() => names(synced).includes('second'), 'the second row')
+    expect(names(synced)).toContain('first')
   })
 
   it('shows a row that came between its first read of the home and the opening of the stream', async () => {
@@ -2711,6 +2711,7 @@ describe('live updates over the event stream (fixture server)', () => {
     await new Promise(resolve => setTimeout(resolve, 200))
     release()
     await until(() => names(synced).includes('second'), 'the second row')
+    expect(synced.live).toBe(true)
   })
 
   it('listens only in the leading tab when tabs share their copy, and takes over when it leads', async () => {
