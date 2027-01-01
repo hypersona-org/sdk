@@ -120,6 +120,8 @@ export interface IssuerMetadata {
   multiplePersonasSupported?: boolean
   /** The server asks a person whether an app may use what others share with them only when the app says so (`sharedWithMe`). */
   sharedWithMeSupported?: boolean
+  /** The server can ask a person whether an app may see who they share with from it (`shareRecipients`). */
+  shareRecipientsSupported?: boolean
   /** RFC 9396: the types of `authorization_details` the server reads, when it lists them. */
   authorizationDetailsTypes?: string[]
 }
@@ -696,6 +698,14 @@ export interface SessionOptions {
    * nothing about sharing. Someone who connected before sees the question at `start({ review: true })`. Needs `access`.
    */
   sharedWithMe?: boolean
+  /**
+   * True is for an app that shows who the person shared with from it (`to` in `client.sharedByMe()`). Without it the app
+   * knows only the handles it filled in itself. The consent screen then asks the person whether the app may see who they
+   * share with from it, and starts on no. A yes counts for what they share from then on, and only for people they name
+   * by handle. Someone who connected before is asked the next time the app sends them to Hypersona, as with
+   * `start({ review: true })`. Needs `access`.
+   */
+  shareRecipients?: boolean
 }
 
 /** See `SessionOptions.persona`. */
@@ -976,18 +986,14 @@ export class OAuthSession extends EventTarget implements TokenSource {
       },
       material,
     )
-    if (options.whileAway === true && options.access === undefined) {
-      throw new TypeError('whileAway needs access: say what the app asks for')
-    }
-    if (options.sharedWithMe === true && options.access === undefined) {
-      throw new TypeError('sharedWithMe needs access: name the kinds of data the app uses')
-    }
+    needsAccess(options)
     const href = options.access === undefined
       ? request.href
       : await pushRequest(doFetch, issuer, request, options.access, timeoutMs, {
           assignee: options.whileAway === true ? options.clientId : undefined,
           multiplePersonas: options.multiplePersonas === true && issuer.multiplePersonasSupported === true,
           sharedWithMe: options.sharedWithMe === true && issuer.sharedWithMeSupported === true,
+          shareRecipients: options.shareRecipients === true && issuer.shareRecipientsSupported === true,
         })
     // `disconnect()` may have run meanwhile, and read back the details as an earlier connection kept them.
     this.issuer = issuer
@@ -1916,6 +1922,7 @@ function checkIssuer(metadata: Record<string, unknown>, issuerUrl: string): Issu
     ...(revocation === undefined ? {} : { revocationEndpoint: revocation }),
     ...(metadata.multiple_personas_supported === true ? { multiplePersonasSupported: true } : {}),
     ...(metadata.shared_with_me_supported === true ? { sharedWithMeSupported: true } : {}),
+    ...(metadata.share_recipients_supported === true ? { shareRecipientsSupported: true } : {}),
     ...(Array.isArray(types) ? { authorizationDetailsTypes: types.filter(text) } : {}),
   }
 }
@@ -1955,6 +1962,21 @@ async function revokeToken(options: { endpoint: string, clientId: string, token:
   }
 }
 
+/** What an app asks about beside its kinds of data goes on the entries of `access`, so without `access` it would be lost. */
+function needsAccess(options: SessionOptions): void {
+  if (options.access !== undefined) {
+    return
+  }
+  if (options.whileAway === true) {
+    throw new TypeError('whileAway needs access: say what the app asks for')
+  }
+  for (const name of ['sharedWithMe', 'shareRecipients'] as const) {
+    if (options[name] === true) {
+      throw new TypeError(`${name} needs access: name the kinds of data the app uses`)
+    }
+  }
+}
+
 const PERSONA_DATA = 'https://hypersona.org/ns/rar#persona-data'
 /** The name the type had before. A server that does not list the new one reads only this. */
 const EARLIER_PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
@@ -1963,7 +1985,7 @@ const EARLIER_PERSONA_DATA = 'https://hypersona.app/ns/rar#persona-data'
  * Pushes the request (RFC 9126) with what the app asks for, and returns the address to send the
  * person to: the authorization endpoint with the client id and the `request_uri` only.
  */
-async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number, { assignee, multiplePersonas, sharedWithMe }: { assignee?: string, multiplePersonas: boolean, sharedWithMe: boolean }): Promise<string> {
+async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, request: AuthorizationRequest, access: AccessRequest | AccessRequest[], timeoutMs: number, { assignee, multiplePersonas, sharedWithMe, shareRecipients }: { assignee?: string, multiplePersonas: boolean, sharedWithMe: boolean, shareRecipients: boolean }): Promise<string> {
   const endpoint = issuer.pushedAuthorizationRequestEndpoint
   if (endpoint === undefined) {
     throw discoveryFailed('The issuer names no pushed authorization request endpoint')
@@ -1988,6 +2010,7 @@ async function pushRequest(doFetch: typeof fetch, issuer: IssuerMetadata, reques
     ...(item.purpose === undefined ? {} : { purpose: item.purpose }),
     ...(multiplePersonas ? { multiple_personas: true } : {}),
     ...(sharedWithMe ? { shared_with_me: true } : {}),
+    ...(shareRecipients ? { share_recipients: true } : {}),
   }))
   // The same entries again for the app itself: the server takes one answer for all of it, so they ask the same. The
   // purpose is said once, because the server limits how long the request may be, and so are the fields about the app.

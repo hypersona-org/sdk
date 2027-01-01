@@ -538,6 +538,27 @@ describe('asking for kinds of data at Connect (fake OP)', () => {
     await expect(bare.start()).rejects.toThrow(TypeError)
   })
 
+  it('asks to see who the person shares with through shareRecipients, apart from sharedWithMe', async () => {
+    const access = { datatypes: [TODO], actions: ['read' as const], purpose: 'Plan your week' }
+    const asked = async (options: { asksShared?: true, asksRecipients?: true }, more: { sharedWithMe?: boolean, shareRecipients?: boolean, whileAway?: boolean }) => {
+      const op = new FakeOp({ par: true, ...options })
+      await new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: op.fetch, access, ...more }).start()
+      const form = new URLSearchParams(op.requests.find(r => r.url === `${BASE}/par`)?.body)
+      return (JSON.parse(form.get('authorization_details') ?? '') as { shared_with_me?: boolean, share_recipients?: boolean }[])
+        .map(entry => [entry.share_recipients, entry.shared_with_me])
+    }
+    const both = { asksShared: true, asksRecipients: true } as const
+    expect(await asked(both, { shareRecipients: true })).toEqual([[true, undefined]])
+    expect(await asked(both, { sharedWithMe: true })).toEqual([[undefined, true]])
+    // The entry for the app itself is about no person's page.
+    expect(await asked(both, { shareRecipients: true, sharedWithMe: true, whileAway: true })).toEqual([[true, true], [undefined, undefined]])
+    // A server that does not know the field is not sent it.
+    expect(await asked({ asksShared: true }, { shareRecipients: true })).toEqual([[undefined, undefined]])
+
+    const bare = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: new FakeOp({ par: true }).fetch, shareRecipients: true })
+    await expect(bare.start()).rejects.toThrow('shareRecipients needs access')
+  })
+
   it('sends one authorization detail per entry, so each kind keeps its own actions', async () => {
     const op = new FakeOp({ par: true })
     const ENTRY = 'https://hypersona.org/shapehub/journal/1.0.0#Entry'
