@@ -884,6 +884,12 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    */
   let twins: Stored<T>[] = []
 
+  /** Every stored row this tab knows: those on screen, and those kept out of it for now. */
+  const storedHere = (): Stored<T>[] => {
+    const shown = new Set([...stored.values()].map(entry => entry.resource))
+    return [...stored.values(), ...twins.filter(twin => !shown.has(twin.resource))]
+  }
+
   /** Reads again once the write that kept rows out is over: they are shown, or are the row itself. */
   const showTwins = () => {
     if (twins.length > 0) setTimeout(() => void refresh().catch(() => undefined), 0)
@@ -925,7 +931,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
    * after the read began, so the read can't tell that it is gone.
    */
   const noteFound = (found: Stored<T>[], had: Set<string>) => {
-    const before = new Map([...stored.values()].map(entry => [entry.resource, entry.etag]))
+    const before = new Map(storedHere().map(entry => [entry.resource, entry.etag]))
     const here = new Set(found.map(entry => entry.resource))
     for (const resource of before.keys()) {
       if (here.has(resource) || !had.has(resource)) continue
@@ -1049,9 +1055,8 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     for (const [key, entry] of stored) if (awaitsKey(key) && !stored.has(entry.resource)) renamed.set(key, entry.resource)
     for (const [key, folder] of folderRows) if (folder.container !== undefined && awaitsKey(key) && !folderRows.has(folder.container)) renamed.set(key, folder.container)
     const now = (key: string) => renamed.get(key) ?? key
-    const here = new Set([...stored.values()].map(entry => entry.resource))
     return {
-      rows: [...stored.values(), ...twins.filter(twin => !here.has(twin.resource))].map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
+      rows: storedHere().map(entry => ({ ...entry, key: now(entry.key), ...(entry.folder === undefined ? {} : { folder: now(entry.folder) }) })),
       folders: [...folderRows.values()].filter(folder => folder.container !== undefined).map(folder => ({ ...folder, key: now(folder.key) })),
       aliases: [...aliases, ...renamed],
       writes: [...theirs, [tab, wrote, unfound]],
@@ -1181,7 +1186,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       return []
     }
     const there = etagsIn(copy.rows)
-    const here = etagsIn(stored.values())
+    const here = etagsIn(storedHere())
     return addresses.filter((address) => {
       const etag = there.get(address)
       if (!here.has(address)) return true
@@ -1237,7 +1242,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     saveSoon()
     return {
       ...copy,
-      rows: [...copy.rows.filter(entry => !missing.has(entry.resource)), ...[...stored.values()].filter(entry => missing.has(entry.resource))],
+      rows: [...copy.rows.filter(entry => !missing.has(entry.resource)), ...storedHere().filter(entry => missing.has(entry.resource))],
       folders: [
         ...copy.folders.filter(folder => !missing.has(folder.container!)),
         ...[...folderRows.values()].filter(folder => folder.container !== undefined && missing.has(folder.container)),
@@ -1507,7 +1512,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const read = async (lookAgain = true): Promise<void> => {
     const writes = writesDone
     takenOut = new Set()
-    const had = new Set([...stored.values()].map(entry => entry.resource))
+    const had = new Set(storedHere().map(entry => entry.resource))
     const included = [...named].slice(-TABS_NAMED).map(([name, numbers]): Numbers => [name, ...numbers])
     const home = await collection()
     const { lws } = client
