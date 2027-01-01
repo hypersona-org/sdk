@@ -1455,7 +1455,8 @@ describe('offline-first sync (fixture server)', () => {
 
     const wait = (ms: number) => new Promise(resolve => setTimeout(resolve, ms))
 
-    it('keeps a row in the other tab when this one leaves it out', async () => {
+    // The difference between the two reads decides which copy each tab sees first (HYP-479).
+    it.each([0, 2, 4, 13])('keeps a row in the other tab when this one leaves it out and reads %i ms later', async (later) => {
       const here = sync({ broadcast: true, outbox: new MemoryStore() })
       const other = sync({ broadcast: true, outbox: new MemoryStore() })
       await Promise.all([here.ready, other.ready])
@@ -1464,7 +1465,7 @@ describe('offline-first sync (fixture server)', () => {
       const mine = here.insert(milk)
       await until(() => here.status(mine.key) === 'waiting', 'waiting')
       add('Buy milk')
-      await Promise.all([other.refresh(), here.refresh()])
+      await Promise.all([other.refresh(), wait(later).then(() => here.refresh())])
       expect(names(other)).toEqual(['Buy milk'])
       await wait(700)
       expect(names(here)).toEqual(['Buy milk'])
