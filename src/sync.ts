@@ -258,7 +258,8 @@ export interface Synced<T> {
   /**
    * Writes this device's values of a kept conflict after all, once the rows are read and no other change of the row waits
    * to be sent. For a change of a row that was deleted elsewhere since, `failure(key)` says so then. When someone else
-   * changed the row again before the person could see it, the conflict stays.
+   * changed the row again before the person could see it, the conflict stays. So does one about a removal while the row
+   * can't be read.
    */
   useMine(key: string): void
   /**
@@ -3115,7 +3116,11 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       const shown = one.row === undefined || newer.length === 0 ? one
         : { ...one, row: { ...one.row, data: withValues(one.row.data, Object.fromEntries(newer.map(name => [name, mine[name]]))) } }
       const next = seen === undefined || before.length === 0 ? shown : { ...shown, seen: { ...seen, before: [...seen.before ?? [], toPatch(toAddresses(Object.fromEntries(before)))] } }
-      if (redo.type === 'delete') return [next]
+      if (redo.type === 'delete') {
+        // Changed after the removal, maybe to what the row showed then: the person decides, as about any other change.
+        const { seen: _seen, ...changed } = next
+        return [newer.length === 0 ? next : changed]
+      }
       const patch = lessOf(redo.patch, newer)
       return Object.keys(fromPatch(patch)).length === 0 ? [] : [{ ...next, redo: { ...redo, patch } }]
     })

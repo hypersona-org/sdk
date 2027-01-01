@@ -4084,6 +4084,37 @@ describe('several refused changes that share a row (THU-1348)', () => {
         expect(saved()).toEqual(['Buy oat milk', 'Rye bread'])
       })
 
+      it.each(['Nine eggs', 'Six eggs'])('asks before it removes a row that the person changed to %s after the removal (HYP-468)', async (name) => {
+        const { synced, key: milkKey } = await withRow()
+        const eggs = synced.insert({ ...milk, name: 'Eggs' })
+        await isSynced(synced, eggs.key)
+        await settled(synced)
+        const eggsKey = synced.currentKey(eggs.key)
+        connection = body => body === '' || body.includes('Nine eggs') ? 'refuse' : undefined
+        fake.offline = true
+        synced.update(eggsKey, { name: 'Nine eggs' })
+        await pause(30)
+        synced.batch(() => {
+          synced.remove(milkKey)
+          synced.remove(eggsKey)
+        })
+        await pause(30)
+        fake.offline = false
+        synced.retryNow()
+        await settled(synced)
+        expect(synced.failure(milkKey)?.notSent).toMatchObject([{ key: eggsKey, kind: 'delete' }])
+        connection = body => body === '' ? 'refuse' : undefined
+        synced.update(eggsKey, { name })
+        await settled(synced)
+        expect(saved()).toEqual(['Buy milk', name])
+        connection = undefined
+        const page = await reload(synced)
+        page.retry(milkKey)
+        await settled(page)
+        expect(saved()).toEqual([name])
+        expect(page.conflict(eggsKey)).toMatchObject({ kind: 'delete' })
+      })
+
       it('keeps the question about a removal while the row does not fit its kind (HYP-468)', async () => {
         const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
           tab.update(first, { name: 'Buy oat milk' })
