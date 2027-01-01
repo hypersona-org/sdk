@@ -43,6 +43,18 @@ export function exampleProblems(skill, newest) {
 }
 
 /**
+ * What is wrong with the binding the package ships as `@hypersona-org/sdk/todo` when the newest version is `newest`.
+ * @param {string} binding the text of src/generated/todo.ts
+ * @param {string} newest such as 1.5.0
+ * @returns {string[]} one line, empty when the binding is of the newest version
+ */
+export function bindingProblems(binding, newest) {
+  const iri = /iri: "([^"]*)"/.exec(binding)?.[1]
+  const wanted = `https://shapehub.org/hypersona/todo@${newest}#Todo`
+  return iri === wanted ? [] : [`src/generated/todo.ts is of ${iri ?? 'no kind'}; ShapeHub's newest is ${wanted}`]
+}
+
+/**
  * The newest `todo` 1.x version ShapeHub serves, from the address its range redirects to. Gives up after `wait`
  * milliseconds, so a ShapeHub that does not answer fails the check instead of holding the publish.
  * @param {typeof fetch} get

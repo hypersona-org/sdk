@@ -3,31 +3,39 @@
 // and a shape never grants permission to read or write anything.
 import type { ShapeBinding } from '../shape.js'
 
-/**
- * Todo status (https://hypersona.org/shapehub/todo/status/1.0.0).
- * Labels and definitions for the schema.org action statuses a Todo may use. The shape enumeration remains the closed list.
- *
- * - `PotentialActionStatus` — Potential. A description of an action that is regarded as being in a potential state.
- * - `CompletedActionStatus` — Completed. An action that has already taken place.
- */
 export type TodoActionStatus = "PotentialActionStatus" | "CompletedActionStatus"
+export type TodoStatusGroup = "PotentialActionStatus" | "ActiveActionStatus" | "WaitingActionStatus" | "CompletedActionStatus"
 
 export interface Todo {
   name: string
   actionStatus: TodoActionStatus
   dateCreated: string
   endTime?: string
+  due?: string
+  starred?: boolean
+  description?: string
+  stepOf?: string
+  statusGroup?: TodoStatusGroup
+  status?: string
+  tags?: string[]
 }
 
 export const todoShape: ShapeBinding<Todo> = {
-  package: { slug: "todo", version: "1.0.0" },
+  package: { slug: "todo", version: "1.6.0" },
   name: "Todo",
-  iri: "https://hypersona.org/shapehub/todo@1.0.0#Todo",
+  iri: "https://shapehub.org/hypersona/todo@1.6.0#Todo",
   targetClass: "https://schema.org/Action",
   properties: {
-    name: {"iri":"https://schema.org/name","kind":"string","required":true},
+    name: {"iri":"https://schema.org/name","kind":"string","required":true,"minLength":1},
     actionStatus: {"iri":"https://schema.org/actionStatus","kind":"enum","required":true,"values":{"PotentialActionStatus":"https://schema.org/PotentialActionStatus","CompletedActionStatus":"https://schema.org/CompletedActionStatus"}},
     dateCreated: {"iri":"https://schema.org/dateCreated","kind":"dateTime","required":true},
     endTime: {"iri":"https://schema.org/endTime","kind":"dateTime","required":false},
+    due: {"iri":"https://schema.org/scheduledTime","kind":"dateTime","required":false},
+    starred: {"iri":"https://hypersona.org/ns/todo#starred","kind":"boolean","required":false},
+    description: {"iri":"https://schema.org/description","kind":"string","required":false},
+    stepOf: {"iri":"https://hypersona.org/ns/todo#stepOf","kind":"iri","required":false},
+    statusGroup: {"iri":"https://hypersona.org/ns/todo#statusGroup","kind":"enum","required":false,"values":{"PotentialActionStatus":"https://schema.org/PotentialActionStatus","ActiveActionStatus":"https://schema.org/ActiveActionStatus","WaitingActionStatus":"https://hypersona.org/ns/todo#WaitingActionStatus","CompletedActionStatus":"https://schema.org/CompletedActionStatus"}},
+    status: {"iri":"https://hypersona.org/ns/todo#status","kind":"iri","required":false},
+    tags: {"iri":"https://schema.org/keywords","kind":"string","required":false,"minLength":1,"many":true},
   },
 }

@@ -6,7 +6,7 @@ The TypeScript SDK for [Hypersona](https://hypersona.org/). It lets your app kee
 npm install @hypersona-org/sdk
 ```
 
-Node 22 or later, or a current browser. ESM with TypeScript types. Apache-2.0.
+Node 22.12 or later, or a current browser. ESM with TypeScript types. Apache-2.0.
 
 ## Connect a page and store a to-do
 
@@ -27,7 +27,7 @@ This page shows the Connect with Hypersona button, and once the person has conne
     redirectUri: `${location.origin}/`,
     store: localStorage,
     access: {
-      datatypes: [todoShape.iri],
+      datatypes: ['https://shapehub.org/hypersona/todo@1#Todo'],
       actions: ['read', 'create'],
       purpose: 'Keep your to-dos in your own Hypersona',
     },
@@ -58,11 +58,13 @@ This page shows the Connect with Hypersona button, and once the person has conne
 
 Load it through a bundler such as Vite: the main entry depends on `jsonld` and `n3`. The `await`s sit in a function because a bundler's default build, such as Vite's, refuses `await` at the top level of a module. Hypersona checks the to-do against the shared `todo` shape before it stores it, and the person sees your app's write in their activity.
 
-When Connect cannot start, for example because this page's address is not one of the app's redirect URIs, the element shows one line under the button that says what failed, names the page and links to your apps on Hypersona. Listen for `hypersona-connect-error` and call `preventDefault()` to show your own message instead; the event's `detail.problem.text` holds the same sentence.
+`todo@1#Todo` asks for every 1.x version of the kind, which is what the person's approval covers whichever version you name. So the line stays the same when you move to a newer 1.x. `todoShape` is the binding of one version, the newest 1.x when this SDK was released. For any other kind, `npx hypersona add` writes such a binding into your project.
+
+When Connect cannot start, for example because this page's address is not one of the app's redirect URIs, the element shows one line under the button that says what failed, names the page and links to your apps on Hypersona. Listen for `hypersona-connect-error` and call `preventDefault()` to show your own message instead; the event's `detail.problem.text` holds the same sentence. When Hypersona refused the request, that sentence ends with its reason, such as which kind it does not know. An `OAuthError` holds the reason alone in `description`.
 
 In TypeScript, importing `@hypersona-org/sdk/connect` also types the element: `document.querySelector('hypersona-connect')` gives a `HypersonaConnectElement`, whose `session` you set without a cast.
 
-For a complete app, [Build a to-do app with no backend](https://developer.hypersona.org/learn/todo-app/) runs the open-source [To-do app](https://github.com/hypersona-org/todo-demo), about 100 lines on this SDK.
+For a complete app, [Build a to-do app with no backend](https://developer.hypersona.org/learn/todo-app/) runs the open-source [To-do app](https://github.com/hypersona-org/todo-demo), about 150 lines on this SDK.
 
 ## Keep a copy on the device
 
@@ -118,7 +120,7 @@ The session signs a one-minute token, exchanges it for a 5-minute token to that 
 
 ## Use any kind from ShapeHub
 
-The package ships a binding for `todo` 1.0.0, enough for a first to-do. For a newer version, or any other kind, such as calendar events, the `hypersona` command line writes the types and the binding from what ShapeHub serves:
+The package ships a binding for `todo`, the newest 1.x when it was released. For a version you pin yourself, or any other kind, such as calendar events, the `hypersona` command line writes the types and the binding from what ShapeHub serves:
 
 ```shell
 npx hypersona init              # starts hypersona.json
@@ -155,7 +157,7 @@ for (const { start } of occurrences(event, january)) console.log(event.summary, 
 
 ## Share with someone
 
-`findHandle('@sam', { issuer })` looks a person up by their handle. `client.share({ things, to, returnTo, state })` asks the person to share a document, a collection or kinds with them and answers the Hypersona page to send them to: nothing is shared until they confirm there. `state` is required: `shareOutcome(location.href, { issuer, state })` reads the way back (`sent` or `cancelled`) and takes none without the state the app kept, so use the kept state up and clear the address bar before reading it. `change: true` only suggests change; the page may offer looking only. `client.sharedByMe()` lists the shares the app started, with `to` only when the person kept the handle the app filled in, and rights `look`, `change`, `add` and `remove`. `client.sharedWithMe()` lists what others share with the person, once they allow it: pass `sharedWithMe: true` to the session so that the consent screen asks them, and leave it out in an app that does not use it (handles in both lists come without the `@` that `findHandle` puts in front), and `createClient({ storage, auth: session.visit(storage) })` opens one of those storages with a short visit token, which signing out ends (with `multiplePersonas`, `persona.visit(storage)` for what is shared with that persona). On that storage read with `shape(Todo, { anywhere: true }).in(collection)`: a plain `shape(Todo)` looks for a home folder there and answers 404.
+`findHandle('@sam', { issuer })` looks a person up by their handle. `client.share({ things, to, returnTo, state })` asks the person to share a document, a collection or kinds with them and answers the Hypersona page to send them to: nothing is shared until they confirm there. `state` is required: `shareOutcome(location.href, { issuer, state })` reads the way back (`sent` or `cancelled`) and takes none without the state the app kept, so use the kept state up and clear the address bar before reading it. `change: true` only suggests change; the page may offer looking only. `client.sharedByMe()` answers `{ permission, shared, more }` with the shares the app started, each with `state` (`waiting` or `accepted`; a refusal stays `waiting`), rights `look`, `change`, `add` and `remove`, and `to` only when the person kept the handle the app filled in and the other person still shows it. `permission` says whether the app may see who the person shares with; the app must ask for that when it connects, which this SDK can't do yet, so it is `false` for now. `more` is true when the oldest shares were left out. `client.sharedWithMe()` lists what others share with the person, once they allow it: pass `sharedWithMe: true` to the session so that the consent screen asks them, and leave it out in an app that does not use it (handles in both lists come without the `@` that `findHandle` puts in front), and `createClient({ storage, auth: session.visit(storage) })` opens one of those storages with a short visit token, which signing out ends (with `multiplePersonas`, `persona.visit(storage)` for what is shared with that persona). On that storage read with `shape(Todo, { anywhere: true }).in(collection)`: a plain `shape(Todo)` looks for a home folder there and answers 404.
 
 ## Let a coding agent do it
 
@@ -177,4 +179,4 @@ A Kotlin client for Android and iPhone is being built in [`kotlin/`](https://git
 
 ## Support and changes
 
-Questions and problems: support@hypersona.org. What changed in each version is in `CHANGELOG.md` in the package. The SDK is below 1.0, so a minor version can still change the API. Working on the SDK itself is described in `packages/sdk/DEVELOPING.md` in the Hypersona repository.
+Questions and problems: support@hypersona.org. What changed in each version is in `CHANGELOG.md` in the package. The SDK is below 1.0, so a minor version can still change the API. Working on the SDK itself is described in [DEVELOPING.md](https://github.com/hypersona-org/sdk/blob/main/DEVELOPING.md).

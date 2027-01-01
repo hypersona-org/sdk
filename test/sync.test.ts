@@ -5,8 +5,8 @@ import { createClient } from '../src/index.js'
 import type { Client } from '../src/client.js'
 import { openSync } from '../src/sync.js'
 import type { DeviceStore, Synced, SyncOptions } from '../src/sync.js'
-import type { Todo } from '../src/generated/todo.js'
-import { todoShape } from '../src/generated/todo.js'
+import type { Todo } from './generated/todo-1.0.0.js'
+import { todoShape } from './generated/todo-1.0.0.js'
 import { BASE, FakeHypersona, NOTIFICATIONS, PERSONA, SHAPE } from './fake-hypersona.js'
 import { webLocks } from './web-locks.js'
 
@@ -308,6 +308,51 @@ describe('offline-first sync (fixture server)', () => {
       expect(synced.rows.get(synced.currentKey(second.key))?.data.name).toBe('Second')
     })
 
+    // The server is asked again when the write is done, not over and over until then (THU-1449).
+    it('is read again once nothing is sent, and not before', async () => {
+      const { synced } = await two()
+      const [address, first] = stored().find(([, r]) => r.body.includes('First'))!
+      fake.update(address, first.body.replace('First', 'First, by someone else'))
+      const before = fake.requests.length
+      await synced.refresh()
+      const once = fake.requests.length - before
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(fake.requests.length - before).toBe(once)
+      await synced.refresh()
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(fake.requests.length - before).toBeLessThanOrEqual(2 * once)
+
+      release()
+      await until(() => names(synced).includes('First, by someone else'), 'what changed meanwhile')
+      expect(names(synced)).toEqual(['First, by someone else', 'Second'])
+      const done = fake.requests.length
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(fake.requests).toHaveLength(done)
+    })
+
+    it('is read again once nothing is sent, when the server tells of a change meanwhile', async () => {
+      fake = new FakeHypersona({ notifications: true })
+      const synced = sync()
+      await synced.ready
+      await until(() => synced.live, 'the stream to open')
+      synced.insert({ ...milk, name: 'First' })
+      synced.insert({ ...milk, name: 'Second' })
+      await until(() => stored().length === 2, 'the second one at the server')
+      await new Promise(resolve => setTimeout(resolve, 50))
+      const [address, first] = stored().find(([, r]) => r.body.includes('First'))!
+      const before = fake.requests.length
+      fake.update(address, first.body.replace('First', 'First, by someone else'))
+      fake.emit('Update', address)
+      await until(() => fake.requests.length > before, 'a read')
+      await new Promise(resolve => setTimeout(resolve, 200))
+      const asked = fake.requests.length
+      await new Promise(resolve => setTimeout(resolve, 200))
+      expect(fake.requests).toHaveLength(asked)
+
+      release()
+      await until(() => names(synced).includes('First, by someone else'), 'what changed meanwhile')
+    })
+
     it('can be removed', async () => {
       const { synced, first } = await two()
       synced.remove(first.key)
@@ -475,6 +520,17 @@ describe('offline-first sync (fixture server)', () => {
       await settle()
       expect(names(other)).toEqual(['New here, changed', 'Shared'])
       expect(copies()).toContain('New here, changed')
+    })
+
+    // HYP-439
+    it('brings no row back that a read found gone', async () => {
+      const { here, olderCopy } = await tabs()
+      fake.resources.delete(rows(here)[0]!.resource!)
+      await here.refresh()
+      expect(names(here)).toEqual([])
+      await olderCopy()
+      expect(names(here)).toEqual([])
+      expect(copies()).not.toContain('Shared')
     })
 
     it('undoes no change and no removal', async () => {
@@ -2586,6 +2642,78 @@ describe('live updates over the event stream (fixture server)', () => {
     expect(fake.requests.slice(listed).some(request => request.url === home)).toBe(true)
   })
 
+  it('shows a row that came while it was still reading the home', async () => {
+    const slow: { until?: Promise<void> } = {}
+    let resource = ''
+    let waits = 0
+    client = createClient({
+      base: BASE,
+      persona: PERSONA,
+      fetch: async (input, init) => {
+        const answer = await fake.fetch(input, init)
+        if (slow.until !== undefined && String(input) === resource) {
+          waits += 1
+          await slow.until
+        }
+        return answer
+      },
+    })
+    const synced = sync()
+    await synced.ready
+    await until(() => synced.live, 'the stream to open')
+    resource = await storedHere(synced)
+    const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+    const home = [...fake.resources.entries()].find(([, r]) => r.kind === 'container' && r.parent === fake.root)![0]
+    const add = (name: string) => fake.add({ kind: 'data', parent: home, body: JSON.stringify({ ...theirs, '@id': `urn:uuid:${name}`, name }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
+
+    // A first row comes, so the whole home is read. One of its documents takes a while to answer.
+    let release: () => void = () => undefined
+    slow.until = new Promise<void>((resolve) => { release = resolve })
+    fake.update(resource, JSON.stringify({ ...theirs, name: 'Buy oat milk' }))
+    fake.emit('Create', add('first'))
+    await until(() => waits > 0, 'the document that takes a while')
+    // The list was read by now. Then a second row comes, and the stream tells of it.
+    fake.emit('Create', add('second'))
+    await new Promise(resolve => setTimeout(resolve, 200))
+    release()
+    await until(() => names(synced).includes('second'), 'the second row')
+    expect(names(synced)).toContain('first')
+  })
+
+  it('shows a row that came between its first read of the home and the opening of the stream', async () => {
+    const first = sync()
+    await first.ready
+    const resource = await storedHere(first)
+    first.close()
+    const theirs = JSON.parse(fake.resources.get(resource)!.body) as Record<string, unknown>
+    const home = [...fake.resources.entries()].find(([, r]) => r.kind === 'container' && r.parent === fake.root)![0]
+
+    let waits = 0
+    let release: () => void = () => undefined
+    const slow = new Promise<void>((resolve) => { release = resolve })
+    client = createClient({
+      base: BASE,
+      persona: PERSONA,
+      fetch: async (input, init) => {
+        const answer = await fake.fetch(input, init)
+        if (String(input) === resource) {
+          waits += 1
+          await slow
+        }
+        return answer
+      },
+    })
+    const synced = sync({ store: new MemoryStore() })
+    await until(() => waits > 0, 'the document that takes a while')
+    // No event tells of this one: the stream may not be open yet.
+    fake.add({ kind: 'data', parent: home, body: JSON.stringify({ ...theirs, '@id': 'urn:uuid:second', name: 'second' }), mediaType: 'application/ld+json', conformsTo: [todoShape.iri] })
+    await until(() => synced.live, 'the stream to open')
+    await new Promise(resolve => setTimeout(resolve, 200))
+    release()
+    await until(() => names(synced).includes('second'), 'the second row')
+    expect(synced.live).toBe(true)
+  })
+
   it('listens only in the leading tab when tabs share their copy, and takes over when it leads', async () => {
     let tell: (leader: boolean) => void = () => undefined
     const follower: LeaderElection = {
@@ -3799,7 +3927,8 @@ describe('a second tab of the app, offline', () => {
     await until(() => next.pending() === 0 && outboxed() === 0, 'everything to be sent')
     expect(saved()).toEqual(['Buy soy milk'])
     expect(names(next)).toEqual(['Buy soy milk'])
-    expect(next.status(row.key)).toBe('synced')
+    // Everything is sent a moment before the row says so.
+    await until(() => next.status(row.key) === 'synced', 'the row to be saved')
     // The key the app may have kept still names it.
     await until(() => next.currentKey(row.key) === stored()[0]![0], 'the new key')
     expect(rows(next).map(one => one.key)).toEqual([stored()[0]![0]])

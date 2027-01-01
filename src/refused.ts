@@ -59,6 +59,8 @@ export interface Later<T> extends Times {
   id: string
   /** Where an earlier SDK kept the `first` of a new row. */
   first?: Row<T>
+  /** For an update: the row as the person wanted it, to show when the row itself is gone. An entry of an earlier SDK has none. */
+  row?: Row<T>
   /**
    * What it was made on, for a change to a stored row: the whole row for a delete, else the properties it changes.
    * `before` has what they were before earlier changes of this device that were refused, or not sent, themselves.
@@ -88,6 +90,8 @@ export interface Kept<T> extends Times {
   conflict?: { key: string, kind: KeptConflict<T>['kind'], mine: Patch } & About<T>
   /** The versions of the rows that `redo` removes, by key. An entry of an earlier SDK has none. */
   etags?: Record<string, string>
+  /** What the person set in a row that was deleted elsewhere. It is not sent: a later change of the row is told with it. */
+  told?: Patch
   /** The refused change, by its id in the outbox. */
   change?: string
   /** The addresses of the rows and folders named here by the key they had before they were stored. */

@@ -105,6 +105,17 @@ describe('ServiceSession', () => {
     expect(session.token()).toBeUndefined()
   })
 
+  it('says why the server refused, unless the server repeats the signed token', async () => {
+    const keys = await keyPair()
+    let reason = (): string => 'The person stopped this app'
+    const issuer = fakeIssuer(keys.publicKey, () => Response.json({ error: 'invalid_grant', error_description: reason() }, { status: 400 }))
+    const session = new ServiceSession({ issuer: ISSUER, clientId: CLIENT_ID, storage: STORAGE, key: keys.privateKey, keyId: 'key-1', fetch: issuer.doFetch })
+    await expect(session.fresh()).rejects.toMatchObject({ description: 'The person stopped this app', message: expect.stringMatching(/: The person stopped this app$/) as string })
+    reason = () => `Expired: ${issuer.seen.at(-1)?.form.get('subject_token') ?? ''}`
+    await expect(session.fresh()).rejects.toMatchObject({ description: undefined, message: 'The token endpoint refused the request (invalid_grant, HTTP 400)' })
+    expect(issuer.seen).toHaveLength(2)
+  })
+
   it('never shows the private key or the token when a session is logged or serialized', async () => {
     const keys = await keyPair()
     const issuer = fakeIssuer(keys.publicKey)

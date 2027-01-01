@@ -7,7 +7,8 @@ import {
   OAuthError, OAuthSession, PERSONA_CHANGED_EVENT, bearerFetch, buildAuthorizationRequest, createAuthorizationMaterial, createClient, verifyOpenIdNonce,
   discover, exchangeCode, findStorage, parseCallback, resourceMetadataFromChallenge,
 } from '../src/index.js'
-import { todoShape } from '../src/generated/todo.js'
+import { connectProblem } from '../src/connect.js'
+import { todoShape } from './generated/todo-1.0.0.js'
 import { BASE, PERSONA } from './fake-hypersona.js'
 import { ACCESS_TOKEN, CLIENT_ID, FakeOp, REDIRECT_URI, RESOURCE, STORAGE, SUBJECT } from './fake-op.js'
 import type { FakeOpOptions } from './fake-op.js'
@@ -325,6 +326,19 @@ describe('connecting without a resource (fake OP)', () => {
     expect(op.requests.some(r => r.url === SUBJECT)).toBe(false)
   })
 
+  it('takes the storage under either name of the type, and refuses two that differ', async () => {
+    const detail = (domain: string, persona = PERSONA) => ({ type: `https://hypersona.${domain}/ns/rar#persona-data`, locations: [`${BASE}/p/${persona}/`] })
+    for (const details of [[detail('org')], [detail('app')], [detail('org'), detail('app')]]) {
+      const op = new FakeOp({ details })
+      const s = blind(op)
+      await connect(op, s)
+      expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+      expect(op.requests.some(r => r.url === SUBJECT)).toBe(false)
+    }
+    const op = new FakeOp({ details: [detail('org'), detail('app', '0a6f2f0e-6b2e-4d59-8f0f-5a0e3b7c1d22')] })
+    await expect(connect(op, blind(op))).rejects.toMatchObject({ code: 'invalid_token_response' })
+  })
+
   it('asks the identifier document when the token response names no persona data', async () => {
     for (const details of [[], 'nonsense', [{ type: 'https://example.test/other', locations: ['https://elsewhere.test/'] }], [null]]) {
       const op = new FakeOp({ details })
@@ -408,6 +422,17 @@ describe('connecting without a resource (fake OP)', () => {
     }
   })
 
+  it('reads the persona name under hypersona.org first, and under its earlier name from a server that sends only that', async () => {
+    const now = 'https://hypersona.org/ns/claims#persona_name'
+    const before = 'https://hypersona.app/ns/claims#persona_name'
+    for (const [idClaims, name] of [[{ [now]: 'Work', [before]: 'Old' }, 'Work'], [{ [now]: 'Work' }, 'Work'], [{ [before]: 'Work' }, 'Work'], [{ [now]: null, [before]: 'Old' }, undefined]] as const) {
+      const op = new FakeOp({ idClaims: { name: 'Noor Example', ...idClaims } })
+      const s = blind(op)
+      await connect(op, s)
+      expect(s.connection()?.name).toBe(name)
+    }
+  })
+
   it('never takes the name of a person for the name of a persona that has none', async () => {
     const person = `${BASE}/cid/o/5d0c7a52-3f1b-4c8e-9a6d-2b7e4f1c8a90`
     const unnamed = new FakeOp({ subject: person, idClaims: { name: 'Noor Example' } })
@@ -465,6 +490,18 @@ describe('asking for kinds of data at Connect (fake OP)', () => {
     expect(form.has('resource')).toBe(false)
     await s.complete(op.authorize(request.href))
     expect(s.connection()).toEqual({ subject: SUBJECT, storage: STORAGE })
+  })
+
+  it('names the type under hypersona.org only for a server that lists it', async () => {
+    const now = 'https://hypersona.org/ns/rar#persona-data'
+    const before = 'https://hypersona.app/ns/rar#persona-data'
+    for (const [detailsTypes, type] of [[[now, before], now], [[before], before], [undefined, before], ['nonsense', before], [[7, null], before]] as const) {
+      const op = new FakeOp({ par: true, detailsTypes })
+      const s = asking(op)
+      await s.start()
+      const form = new URLSearchParams(op.requests.find(r => r.url === `${BASE}/par`)?.body)
+      expect(JSON.parse(form.get('authorization_details') ?? '')).toMatchObject([{ type, datatypes: [TODO] }])
+    }
   })
 
   it('asks the same again for the app itself with whileAway, and needs access for it', async () => {
@@ -556,6 +593,90 @@ describe('asking for kinds of data at Connect (fake OP)', () => {
       const s = asking(op)
       expect((await failure(s.start())).code).toBe(code)
       expect((await failure(s.complete(`${REDIRECT_URI}?code=c&state=s`))).code).toBe('no_pending_authorization')
+    }
+  })
+})
+
+describe('the reason the server gives for a refusal', () => {
+  const TODO = 'https://hypersona.org/shapehub/todo/1.2.0#Todo'
+  const REASON = 'https://shapehub.org/hypersona/todoo@1#Todo is not a shape ShapeHub holds. Access is asked for by shape; GET /shapes lists them.'
+  const refusedWith = (description: unknown) => new OAuthSession({
+    issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, access: { datatypes: [TODO], actions: ['read'] },
+    fetch: new FakeOp({ par: true, parAnswer: { status: 400, body: { error: 'invalid_authorization_details', error_description: description } } }).fetch,
+  }).start()
+
+  it('stands in the error of a refused connect request, which names the kind that is wrong', async () => {
+    const error = await failure(refusedWith(REASON))
+    expect(error).toMatchObject({ code: 'invalid_authorization_details', status: 400, description: REASON })
+    expect(error.message).toBe(`The server refused the pushed authorization request (invalid_authorization_details, HTTP 400): ${REASON}`)
+    expect(connectProblem(error, { page: 'http://localhost:5173' }).text).toContain(REASON)
+  })
+
+  it('stands in the error of a refused token request', async () => {
+    const op = new FakeOp({ tokenError: 'invalid_grant' })
+    const s = session(op)
+    const error = await failure(s.complete(op.authorize((await s.start()).href)))
+    expect(error).toMatchObject({ code: 'invalid_grant', status: 400, description: 'fixture refusal' })
+    expect(error.message).toBe('The token endpoint refused the request (invalid_grant, HTTP 400): fixture refusal')
+  })
+
+  it('is one line without control or invisible characters, cut to 300 characters', async () => {
+    expect((await failure(refusedWith('  one\r\n\u001b[31mtwo\u2028three\u202e\u200b!  '))).description).toBe('one [31mtwo three!')
+    const long = (await failure(refusedWith('😀'.repeat(400)))).description ?? ''
+    expect([...long]).toHaveLength(300)
+    expect(long.endsWith('😀…')).toBe(true)
+  })
+
+  it('is left out when there is none, and the message is as it was', async () => {
+    for (const none of [undefined, 7, { text: 'x' }, '', ' \n\u0000']) {
+      const error = await failure(refusedWith(none))
+      expect(error.description).toBeUndefined()
+      expect(error.message).toBe('The server refused the pushed authorization request (invalid_authorization_details, HTTP 400)')
+    }
+  })
+
+  // A server that repeats what it was sent, plainly, at the end of a long text, or broken up in it.
+  const echoes = [
+    (secret: string) => `Refused: ${secret}`,
+    (secret: string) => `${'x'.repeat(290)}${secret}`,
+    (secret: string) => `Refused: ${secret.slice(0, 3)}\u200b${secret.slice(3)}`,
+    (secret: string) => `Refused: ${secret.slice(0, 3)}\n${secret.slice(3)}`,
+    (secret: string) => `Refused: ${secret.toLowerCase()}`,
+    (secret: string) => `Refused: ${secret.toUpperCase()}`,
+  ]
+  const repeating = (path: string, echo: (secret: string) => string, name: string, seen: string[], op: FakeOp): typeof fetch => async (input, init) => {
+    const url = input instanceof Request ? input.url : String(input)
+    if (url !== `${BASE}${path}`) return op.fetch(input, init)
+    const secret = new URLSearchParams(String(init?.body)).get(name) ?? ''
+    seen.push(secret)
+    return new Response(JSON.stringify({ error: 'invalid_request', error_description: echo(secret) }), { status: 400 })
+  }
+
+  it.each(['state', 'nonce', 'login_hint'])('is left out when it repeats the %s of the connect request', async name => {
+    for (const echo of echoes) {
+      const seen: string[] = []
+      const op = new FakeOp({ par: true })
+      const s = new OAuthSession({
+        issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, access: { datatypes: [TODO], actions: ['read'] },
+        fetch: repeating('/par', echo, name, seen, op),
+      })
+      const error = await failure(s.start(name === 'login_hint' ? { loginHint: 'Some.One@Example.com' } : {}))
+      expect(seen[0]?.length).toBeGreaterThan(8)
+      expect(error.code).toBe('invalid_request')
+      expect(error.description).toBeUndefined()
+      expect(error.message).toBe('The server refused the pushed authorization request (invalid_request, HTTP 400)')
+    }
+  })
+
+  it.each(['code', 'code_verifier'])('is left out when it repeats the %s of the token request', async name => {
+    for (const echo of echoes) {
+      const seen: string[] = []
+      const op = new FakeOp()
+      const s = new OAuthSession({ issuer: BASE, clientId: CLIENT_ID, redirectUri: REDIRECT_URI, fetch: repeating('/token', echo, name, seen, op) })
+      const error = await failure(s.complete(op.authorize((await s.start()).href)))
+      expect(seen[0]?.length).toBeGreaterThan(4)
+      expect(error.description).toBeUndefined()
+      expect(error.message).toBe('The token endpoint refused the request (invalid_request, HTTP 400)')
     }
   })
 })

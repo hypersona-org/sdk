@@ -16,9 +16,10 @@ const input = (): FixtureInput & { concepts: Record<string, any> } => ({
 })
 
 describe('typegen on the recorded todo 1.0.0 fixture', () => {
-  it('matches the checked-in generated module', () => {
-    const checkedIn = readFileSync(new URL('../src/generated/todo.ts', import.meta.url), 'utf8')
-    expect(generateShapeModule(input())).toBe(checkedIn)
+  it('matches the module the tests use', () => {
+    const checkedIn = readFileSync(new URL('./generated/todo-1.0.0.ts', import.meta.url), 'utf8')
+    const { concepts: _concepts, ...bare } = input()
+    expect(generateShapeModule({ ...bare, bindingModule: '../../src/shape.js' })).toBe(checkedIn)
   })
 
   it.each(supportedFeatures)('$feature', (feature) => {

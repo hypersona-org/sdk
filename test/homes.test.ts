@@ -1,7 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import { createClient, fileCollection } from '../src/index.js'
 import type { FileKind } from '../src/files.js'
-import { todoShape } from '../src/generated/todo.js'
+import { todoShape } from './generated/todo-1.0.0.js'
 import { kindPlural } from '../src/plural.js'
 import { atForm } from '../src/shape-iri.js'
 import { CONTEXT, BASE, DOCUMENT, FakeHypersona, HOMES, PERSONA, SHAPE } from './fake-hypersona.js'

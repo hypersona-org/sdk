@@ -1,7 +1,7 @@
 // Runs before `npm publish`. Publishing is an owner decision; this only stops a publish that is missing
 // something an outside developer needs from the package page.
 import { readFileSync } from 'node:fs'
-import { exampleProblems, newestTodo } from './skill-example.mjs'
+import { bindingProblems, exampleProblems, newestTodo } from './skill-example.mjs'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
 const missing = []
@@ -15,10 +15,13 @@ const changelog = readFileSync(new URL('../CHANGELOG.md', import.meta.url), 'utf
 if (!changelog.includes(`## ${pkg.version}`) && !changelog.includes(`## [${pkg.version}]`))
   missing.push(`CHANGELOG.md has no "## ${pkg.version}" entry`)
 
-// The skill's worked example picks the newest to-do version on ShapeHub (THU-946): a release refreshes it by hand.
+// The skill's worked example and the binding of `@hypersona-org/sdk/todo` are of the newest to-do version on ShapeHub
+// (THU-946, HYP-166): a pull request refreshes them before a release.
 const skill = readFileSync(new URL('../skills/hypersona/SKILL.md', import.meta.url), 'utf8')
+const binding = readFileSync(new URL('../src/generated/todo.ts', import.meta.url), 'utf8')
 try {
-  missing.push(...exampleProblems(skill, await newestTodo()))
+  const newest = await newestTodo()
+  missing.push(...exampleProblems(skill, newest), ...bindingProblems(binding, newest))
 } catch (error) {
   missing.push(`could not read the newest todo version from ShapeHub: ${error.message}`)
 }
