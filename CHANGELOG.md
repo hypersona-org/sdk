@@ -2,6 +2,25 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.21.0](https://github.com/hypersona-org/sdk/compare/v0.20.0...v0.21.0) (2027-01-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* **sharing:** say in sharedByMe whether a share was accepted (HYP-469) ([#144](https://github.com/hypersona-org/sdk/issues/144))
+
+### Features
+
+* **sharing:** say in sharedByMe whether a share was accepted (HYP-469) ([#144](https://github.com/hypersona-org/sdk/issues/144)) ([a7ff45f](https://github.com/hypersona-org/sdk/commit/a7ff45f576e3246a303f5f64d3b986b65d0b8ce2))
+
+
+### Bug Fixes
+
+* **sync:** keep a removal and ask about a change that met a refusal (HYP-468) ([#147](https://github.com/hypersona-org/sdk/issues/147)) ([ecae9c3](https://github.com/hypersona-org/sdk/commit/ecae9c33dcef076dea561ccfff6725c22b66e5f5))
+* **sync:** keep asking about a removal while the row can't be read (HYP-468) ([#149](https://github.com/hypersona-org/sdk/issues/149)) ([971b6ac](https://github.com/hypersona-org/sdk/commit/971b6ac6608436ab79d4d8f4704a9806f38d48dc))
+* **sync:** list the newest values of a row that was deleted elsewhere (HYP-468) ([#148](https://github.com/hypersona-org/sdk/issues/148)) ([efe3cf9](https://github.com/hypersona-org/sdk/commit/efe3cf96bf36c9d14ee3209ab196db54b1446639))
+* **sync:** show a row that came while the list was still being read (HYP-476) ([#146](https://github.com/hypersona-org/sdk/issues/146)) ([a71edc9](https://github.com/hypersona-org/sdk/commit/a71edc9afa54e55a1037798502ba851b8087fb5c))
+
 ## [0.20.0](https://github.com/hypersona-org/sdk/compare/v0.19.0...v0.20.0) (2026-12-31)
 
 
