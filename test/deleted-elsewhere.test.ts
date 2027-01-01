@@ -1,4 +1,4 @@
-import { expect, it } from 'vitest'
+import { expect, it, vi } from 'vitest'
 import type { Todo } from './generated/todo-1.0.0.js'
 import { todoShape } from './generated/todo-1.0.0.js'
 import type { Synced } from '../src/sync.js'
@@ -376,6 +376,84 @@ it('shows what someone else changes within a few seconds while a person types in
     }
     expect(Math.max(...late)).toBeLessThanOrEqual(7000)
     typing.close()
+  })
+  expect(wrong).toEqual([])
+})
+
+/** Two tabs as a browser has them, each with the SDK of its own: the first hears live what happens, for both. */
+const twoLiveTabs = async (world: World): Promise<{ hearing: Synced<Todo>, typing: Synced<Todo> }> => {
+  world.fake.options.notifications = true
+  const open = async (opened: typeof openSync) => {
+    const page = new Page()
+    const synced = opened(world.client(page), todoShape, { ...world.options(page), live: true, container: 'Todos', broadcast: true })
+    await synced.ready
+    return synced
+  }
+  const hearing = await open(openSync)
+  vi.resetModules()
+  const { openSync: another } = await import('../src/sync.js')
+  return { hearing, typing: await open(another) }
+}
+
+const namesIn = (synced: Synced<Todo>) => [...synced.rows.values()].map(row => row.data.name).sort()
+
+const changeElsewhere = (world: World, resource: string, name: string) => {
+  world.fake.update(resource, world.fake.resources.get(resource)!.body.replace(/"name":"[^"]*"/, `"name":"${name}"`))
+  world.fake.emit('Update', resource)
+}
+
+it('keeps what someone else changed and made in both tabs, while a person types in the one that does not hear it', async () => {
+  const { wrong } = await play(6, async (world) => {
+    const { hearing, typing } = await twoLiveTabs(world)
+    const [milk, eggs] = ['milk', 'eggs'].map(name => typing.insert(todo(name)).key) as [string, string]
+    await typing.flush()
+    await pause(4000)
+    world.slow = () => 50 + 100 * world.random()
+
+    const type = async (from: number, to: number) => {
+      for (let i = from; i < to; i++) {
+        typing.update(typing.currentKey(milk), { name: `milk ${i}` })
+        await pause(700)
+      }
+    }
+    await type(0, 5)
+    const elsewhere = typing.rows.get(typing.currentKey(eggs))!.resource!
+    changeElsewhere(world, elsewhere, 'six eggs')
+    await type(5, 15)
+    for (const synced of [hearing, typing]) expect(namesIn(synced)).toContain('six eggs')
+
+    const made = world.fake.add({ ...world.fake.resources.get(elsewhere)!, body: world.fake.resources.get(elsewhere)!.body.replace('six eggs', 'bread') })
+    world.fake.emit('Create', made)
+    await type(15, 25)
+    for (const synced of [hearing, typing]) expect(namesIn(synced)).toContain('bread')
+
+    await typing.flush()
+    await pause(3000)
+    for (const synced of [hearing, typing]) {
+      expect(namesIn(synced)).toEqual(['bread', 'milk 24', 'six eggs'])
+      synced.close()
+    }
+  })
+  expect(wrong).toEqual([])
+})
+
+it('shows in both tabs what someone else made of a row just after one of them saved it', async () => {
+  const { wrong } = await play(1, async (world) => {
+    const { hearing, typing } = await twoLiveTabs(world)
+    const { key } = typing.insert(todo('eggs'))
+    await typing.flush()
+    await pause(4000)
+    const resource = typing.rows.get(typing.currentKey(key))!.resource!
+    world.slow = () => 20
+
+    typing.update(typing.currentKey(key), { name: 'six eggs' })
+    await typing.flush()
+    changeElsewhere(world, resource, 'ten eggs')
+    await pause(3000)
+    for (const synced of [hearing, typing]) {
+      expect(namesIn(synced)).toEqual(['ten eggs'])
+      synced.close()
+    }
   })
   expect(wrong).toEqual([])
 })
