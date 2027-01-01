@@ -4024,6 +4024,108 @@ describe('several refused changes that share a row (THU-1348)', () => {
         expect(fake.resources.has(eggsAddress!)).toBe(false)
       })
 
+      it('takes back the question about a removal when someone else deletes the row (HYP-468)', async () => {
+        const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
+          tab.update(first, { name: 'Buy oat milk' })
+          await pause(30)
+          tab.batch(() => {
+            tab.update(first, { endTime: '2026-11-17T18:00:00.000Z' })
+            tab.remove(second)
+          })
+        })
+        changeEggs(eggsAddress!, { endTime: '2026-11-17T19:00:00.000Z' })
+        allow()
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(synced.conflict(eggsKey)).toMatchObject({ kind: 'delete' })
+        fake.resources.delete(eggsAddress!)
+        await synced.refresh()
+        await until(() => synced.conflict(eggsKey) === undefined, 'the question to go')
+        expect(synced.failures()).toEqual([])
+        const page = await reload(synced)
+        expect(page.conflict(eggsKey)).toBeUndefined()
+      })
+
+      it.each(['nothing', 'another row'])('asks nothing about a removal when an earlier change finds the row deleted, sent with %s after it (HYP-468)', async (after) => {
+        const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
+          tab.batch(() => {
+            tab.update(first, { name: 'Buy oat milk' })
+            tab.update(second, { name: 'Six eggs' })
+            if (after === 'another row') tab.insert({ ...milk, name: 'Bread' })
+          })
+          await pause(30)
+          tab.batch(() => {
+            tab.update(first, { endTime: '2026-11-17T18:00:00.000Z' })
+            tab.remove(second)
+          })
+        })
+        changeEggs(eggsAddress!, { endTime: '2026-11-17T19:00:00.000Z' })
+        await synced.refresh()
+        fake.resources.delete(eggsAddress!)
+        allow()
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(synced.conflict(eggsKey)).toBeUndefined()
+        expect(synced.failures()).toEqual([])
+        expect(summary()).toEqual([...after === 'another row' ? ['Bread'] : [], expect.stringContaining('Buy oat milk')])
+      })
+
+      const gone = (data: Partial<Todo>) => ({ status: 404, detail: 'This was deleted elsewhere.', wanted: { data } })
+
+      it.each<[string, (tab: Synced<Todo>, milkKey: string, eggsKey: string) => Promise<void>]>([
+        ['refused before it', async (tab, first, second) => {
+          connection = body => body.includes('"Buy oat milk') || body.includes('"Six eggs"') ? 'refuse' : undefined
+          tab.update(second, { name: 'Six eggs' })
+          await pause(30)
+          both(tab, first, second, { endTime: '2026-11-17T18:00:00.000Z' })
+        }],
+        ['not sent, and older', async (tab, first, second) => {
+          connection = body => body.includes('"Buy oat milk') || body.includes('"Bread"') ? 'refuse' : undefined
+          both(tab, first, second, { name: 'Six eggs', endTime: '2026-11-17T17:00:00.000Z' })
+          await pause(30)
+          tab.batch(() => {
+            tab.insert({ ...milk, name: 'Bread' })
+            tab.update(second, { endTime: '2026-11-17T18:00:00.000Z' })
+          })
+        }],
+      ])('lists a changed row that was deleted elsewhere with what was %s (HYP-468)', async (_what, change) => {
+        const { synced, milkKey, eggsKey } = await refusedMilk(change)
+        for (const [address, { body }] of documents()) if (body.includes('Eggs')) fake.resources.delete(address)
+        const wanted = gone({ name: 'Six eggs', endTime: '2026-11-17T18:00:00.000Z' })
+        // The last one first, so that the older one finds the row listed already.
+        for (const key of [...synced.failures().map(failure => failure.key).filter(key => key !== eggsKey && key !== milkKey), milkKey]) {
+          synced.retry(key)
+          await settled(synced)
+        }
+        expect(synced.failures()).toMatchObject([{ key: eggsKey, ...wanted }])
+        const page = await reload(synced)
+        await page.refresh()
+        page.retry(eggsKey)
+        await settled(page)
+        expect(page.failures()).toMatchObject([{ key: eggsKey, ...wanted }])
+      })
+
+      it('asks only what is left when a newer change of the row is stored before the question is there (HYP-468)', async () => {
+        const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
+          connection = body => body.includes('"Six eggs"') || body.includes('"Buy oat milk') ? 'refuse' : undefined
+          tab.batch(() => {
+            tab.update(second, { name: 'Six eggs', dateCreated: '2026-11-17T15:00:00.000Z' })
+            tab.update(first, { dateCreated: '2026-11-17T15:00:00.000Z' })
+          })
+          await pause(30)
+          both(tab, first, second, { name: 'Ten eggs', endTime: '2026-11-17T18:00:00.000Z' })
+        })
+        changeEggs(eggsAddress!, { endTime: '2026-11-17T20:00:00.000Z' })
+        await synced.refresh()
+        connection = undefined
+        synced.retry(milkKey)
+        await settled(synced)
+        expect(synced.conflict(eggsKey)?.mine).toEqual({ dateCreated: '2026-11-17T15:00:00.000Z', endTime: '2026-11-17T18:00:00.000Z' })
+        synced.useMine(eggsKey)
+        await settled(synced)
+        expect(JSON.parse(fake.resources.get(eggsAddress!)!.body)).toMatchObject({ name: 'Ten eggs', endTime: '2026-11-17T18:00:00.000Z' })
+      })
+
       it('asks when someone changed the row while Try again waited for its turn (HYP-468)', async () => {
         const { synced, milkKey, eggsKey, eggsAddress } = await refusedMilk(async (tab, first, second) => {
           connection = body => body.includes('"Buy oat milk') || body.includes('"Six eggs"') ? 'refuse' : undefined
