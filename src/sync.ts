@@ -900,12 +900,15 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
   const named = new Map<string, [wrote: number, unfound: number]>()
   let unfound = 0
   /**
-   * The rows that a read of this tab no longer found, with a number of their own: a copy that does not include it is
-   * older than that read. They are no writes, since it is known how such a row ended. Counted as writes, they would make
-   * the tabs read the server again and again for as long as one of them keeps saving (HYP-439).
+   * The rows that a read of this tab no longer found, or found new or changed (HYP-479), with a number of their own: a
+   * copy that does not include it does not know of that read. They are no writes, since the server is known to have them
+   * so. Counted as writes, they would make the tabs read the server again and again for as long as one of them keeps
+   * saving (HYP-439).
    */
-  const foundGone = new Map<string, number>()
-  /** By the address of a row, the ETags that changes of this tab replaced: a copy with one of them has an older row. */
+  const foundOther = new Map<string, number>()
+  /** Of those, the rows that were new, with the number of the read that found them so: a later one can find them changed. */
+  const foundNew = new Map<string, number>()
+  /** By the address of a row, the ETags that were replaced here, by a write or a read: a copy with one has an older row. */
   const replaced = new Map<string, Set<string>>()
   const noteReplaced = (address: string, etag: string) => {
     const before = replaced.get(address) ?? new Set()
@@ -913,18 +916,31 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (before.size > REPLACED_KEPT) before.delete(before.values().next().value!)
   }
   const noteWrite = (address: string) => {
-    foundGone.delete(address)
+    foundOther.delete(address)
     own.set(address, ++wrote)
   }
 
-  /** Notes the rows that a read did not find. One that is not in `had` came in after the read began, so the read can't tell. */
-  const noteLeft = (left: Stored<T>[], had: Set<string>) => {
-    const here = new Set(left.map(entry => entry.resource))
-    here.forEach(resource => foundGone.delete(resource))
-    for (const { resource } of stored.values()) {
+  /**
+   * Notes the rows that a read found otherwise than they are here: gone, changed or new. One that is not in `had` came in
+   * after the read began, so the read can't tell that it is gone.
+   */
+  const noteFound = (found: Stored<T>[], had: Set<string>) => {
+    const before = new Map([...stored.values()].map(entry => [entry.resource, entry.etag]))
+    const here = new Set(found.map(entry => entry.resource))
+    for (const resource of before.keys()) {
       if (here.has(resource) || !had.has(resource)) continue
       own.delete(resource)
-      foundGone.set(resource, ++unfound)
+      foundNew.delete(resource)
+      foundOther.set(resource, ++unfound)
+    }
+    for (const { resource, etag } of found) {
+      const was = before.get(resource)
+      if (was === etag) continue
+      if (was !== undefined) noteReplaced(resource, was)
+      // On a first load every row is new, and no copy of another tab has less.
+      if (haveAll) foundOther.set(resource, ++unfound)
+      else foundOther.delete(resource)
+      if (haveAll && was === undefined) foundNew.set(resource, unfound)
     }
   }
 
@@ -1138,13 +1154,53 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     settleNext = waitLonger(settleNext)
   }
 
+  const etagsIn = (entries: Iterable<Stored<T>>) => new Map([...entries].map(entry => [entry.resource, entry.etag]))
+
+  /** The rows of which it was not plain whether a copy or the read here is the newer one. */
+  const doubted = new Set<string>()
+  let doubting: ReturnType<typeof setTimeout> | undefined
+  let doubtNext = 0
+  const readDoubted = () => {
+    doubting = undefined
+    doubtNext = waitLonger(doubtNext)
+    doubted.forEach(address => heardChanges.add(address))
+    doubted.clear()
+    readSoon()
+  }
+
+  /**
+   * Which of `addresses`, that a read of this tab found otherwise, a copy has as they were before. `included` is the
+   * last number of such a read that the copy knows. A row it lacks was removed since, unless the read that found it new
+   * has a later number. Two cases are not plain, so such a row is read once more when these copies stop coming. A row
+   * that is new for the copy stays: mostly the other tab does not know it yet, but it can also be removed there. A row that the copy has in a way not seen here is taken over: mostly it was written since, but
+   * the read here can also have come after that write.
+   */
+  const olderIn = (copy: Snapshot<T>, addresses: string[], included: number): string[] => {
+    if (addresses.length === 0) {
+      doubtNext = 0
+      return []
+    }
+    const there = etagsIn(copy.rows)
+    const here = etagsIn(stored.values())
+    return addresses.filter((address) => {
+      const etag = there.get(address)
+      if (!here.has(address)) return true
+      if (etag === undefined ? (foundNew.get(address) ?? 0) <= included : etag === here.get(address)) return false
+      if (etag !== undefined && replaced.get(address)?.has(etag)) return true
+      doubted.add(address)
+      clearTimeout(doubting)
+      doubting = setTimeout(readDoubted, waitLonger(doubtNext))
+      return etag === undefined
+    })
+  }
+
   /**
    * Whether a copy has each row at `addresses`, which this tab wrote, as it was before that write, and leaves out
    * nothing of a third tab that is known here. Then those rows are the newer ones here, and all others there.
    */
   const isFromBefore = (copy: Snapshot<T>, addresses: string[], others: Numbers[]): boolean => {
-    const there = new Map(copy.rows.map(entry => [entry.resource, entry.etag]))
-    const here = new Set([...stored.values()].map(entry => entry.resource))
+    const there = etagsIn(copy.rows)
+    const here = etagsIn(stored.values())
     const numbers = new Map(others.map(([name, number]) => [name, number]))
     return theirs.every(([name, number]) => (numbers.get(name) ?? 0) >= number)
       && addresses.every(address => here.has(address) && replaced.get(address)?.has(there.get(address) ?? ''))
@@ -1166,7 +1222,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     }
     const after = (numbered: Map<string, number>, last: number) => [...numbered].filter(([, number]) => number > last).map(([address]) => address)
     const written = after(own, included)
-    const missing = new Set([...written, ...after(foundGone, includedUnfound)])
+    const missing = new Set([...written, ...olderIn(copy, after(foundOther, includedUnfound), includedUnfound)])
     const knew = new Map(theirs.map(([name, number]) => [name, number]))
     if (written.length > 0 && others.some(([name, number]) => number > (knew.get(name) ?? 0))) {
       // Both tabs wrote without knowing of the other: only the server knows all of it. Until it is read, the copy is
@@ -1545,7 +1601,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       next.push({ ...entry, key, ...elsewhereOf(entry.resource) })
     }
     // A copy saved before this read, by this tab or another, still has them, and would show them again (HYP-439).
-    noteLeft(next, had)
+    noteFound(next, had)
     const nextFolders: Folder[] = titled.map(folder => {
       const known = [...folderRows.values()].find(row => row.container === folder.container)
       return { key: known?.key ?? folder.container, container: folder.container, title: folder.title! }
@@ -3683,7 +3739,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       if (next === 'gone') return []
       return [next ?? entry]
     })
-    noteLeft(rowsNow, new Set(byResource.keys()))
+    noteFound(rowsNow, new Set(byResource.keys()))
     adopt({ version: SNAPSHOT_VERSION, rows: [...rowsNow, ...twins], folders: [...folderRows.values()].filter(folder => folder.container !== undefined) })
     saveSoon()
   }
@@ -3788,6 +3844,7 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
     if (later !== undefined) clearTimeout(later)
     clearTimeout(settling)
     clearTimeout(afterTimer)
+    clearTimeout(doubting)
     leave()
     if (saving !== undefined) clearTimeout(saving)
     if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible)
