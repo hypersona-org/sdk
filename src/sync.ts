@@ -3480,9 +3480,9 @@ function syncWith<T>(client: Client, binding: Source<T>, options: SyncOptions<T>
       clearTimeout(later)
       later = undefined
     }
-    if (whole) return refresh()
+    // A read under way can have listed the home before this happened, so it does not stand for one that starts now.
     if (reading !== undefined) await reading.catch(() => undefined)
-    return readChanged(resources)
+    return whole ? refresh() : readChanged(resources)
   }
 
   /** Several events in a row are one read. */
