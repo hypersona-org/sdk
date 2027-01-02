@@ -13,6 +13,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.test.runTest
 import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObjectBuilder
 import kotlinx.serialization.json.JsonPrimitive
 import kotlinx.serialization.json.add
 import kotlinx.serialization.json.addJsonObject
@@ -48,7 +49,7 @@ class SessionTest {
         assertNull(form["login_hint"])
         assertNull(form["prompt"])
         assertEquals(
-            """[{"type":"https://hypersona.app/ns/rar#persona-data",""" +
+            """[{"type":"https://hypersona.org/ns/rar#persona-data",""" +
                 """"datatypes":["https://hypersona.org/shapehub/todo@1.0.0#Todo"],""" +
                 """"actions":["read","create","modify","delete"],"purpose":"Shows your to-dos"}]""",
             form["authorization_details"],
@@ -151,10 +152,43 @@ class SessionTest {
     @Test
     fun neverShowsAPersonsNameAsThePersonas() = runTest {
         server.claims = {
-            put("https://hypersona.app/ns/claims#persona_name", JsonNull)
+            put("https://hypersona.org/ns/claims#persona_name", JsonNull)
             put("name", "Ada Example")
         }
         assertNull(phone.signIn().name)
+    }
+
+    @Test
+    fun readsTodaysNameBeforeTheEarlierOne() = runTest {
+        server.claims = { put("https://hypersona.app/ns/claims#persona_name", "Earlier") }
+        server.tokenResponse = { storages(PERSONA_DATA to ROOT, EARLIER_PERSONA_DATA to ROOT) }
+        val connection = phone.signIn()
+        assertEquals("Work", connection.name)
+        assertEquals("${ROOT}storage", session.authorize().storage)
+
+        // The two may not name different storages.
+        server.tokenResponse = { storages(PERSONA_DATA to ROOT, EARLIER_PERSONA_DATA to "$BASE/p/persona-2/") }
+        assertEquals(ErrorCodes.INVALID_RESPONSE, codeOf { phone.signIn() })
+    }
+
+    @Test
+    fun signsInAtAServerThatKnowsTheEarlierNamesOnly() = runTest {
+        server.earlierNamesOnly = true
+        assertEquals("Work", phone.signIn().name)
+        assertEquals("${ROOT}storage", session.authorize().storage)
+        val asked = server.sent("/oauth/par").single().form["authorization_details"].orEmpty()
+        assertTrue(""""type":"https://hypersona.app/ns/rar#persona-data"""" in asked && "hypersona.org/ns/rar" !in asked)
+    }
+
+    private fun JsonObjectBuilder.storages(vararg each: Pair<String, String>) {
+        putJsonArray("authorization_details") {
+            each.forEach { (type, location) ->
+                addJsonObject {
+                    put("type", type)
+                    putJsonArray("locations") { add(location) }
+                }
+            }
+        }
     }
 
     @Test

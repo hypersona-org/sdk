@@ -16,6 +16,8 @@ internal class Issuer(
     val revocationEndpoint: String? = null,
     /** RFC 9207: the server says it names itself in every callback. */
     val namesItself: Boolean = false,
+    /** The name this server knows the type of a request for a persona's data by. */
+    val personaData: String = EARLIER_PERSONA_DATA,
 ) {
     /** Whether this is the server of [configured], so that what a store kept is never sent anywhere else. */
     fun belongsTo(configured: Address): Boolean =
@@ -39,7 +41,7 @@ internal suspend fun Http.discover(configured: Address): Issuer {
 }
 
 private fun issuerOf(metadata: JsonObject, configured: Address): Issuer {
-    if ((metadata["code_challenge_methods_supported"] as? JsonArray)?.contains(JsonPrimitive("S256")) != true) {
+    if (!metadata.lists("code_challenge_methods_supported", "S256")) {
         throw discoveryFailed("The server does not offer PKCE with S256")
     }
     val found = Issuer(
@@ -49,12 +51,16 @@ private fun issuerOf(metadata: JsonObject, configured: Address): Issuer {
         pushEndpoint = metadata.required("pushed_authorization_request_endpoint"),
         revocationEndpoint = metadata.text("revocation_endpoint"),
         namesItself = (metadata["authorization_response_iss_parameter_supported"] as? JsonPrimitive)?.booleanOrNull == true,
+        personaData = if (metadata.lists("authorization_details_types_supported", PERSONA_DATA)) PERSONA_DATA else EARLIER_PERSONA_DATA,
     )
     if (!found.belongsTo(configured)) {
         throw discoveryFailed("The sign-in metadata belongs to another server")
     }
     return found
 }
+
+private fun JsonObject.lists(name: String, value: String): Boolean =
+    (this[name] as? JsonArray)?.contains(JsonPrimitive(value)) == true
 
 private fun JsonObject.required(name: String): String =
     text(name) ?: throw discoveryFailed("The sign-in metadata has no $name")

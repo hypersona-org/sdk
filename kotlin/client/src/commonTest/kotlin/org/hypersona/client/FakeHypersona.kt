@@ -69,6 +69,8 @@ class FakeHypersona {
     var losesAnswerTo: ((Seen) -> Boolean)? = null
 
     /** Changes the metadata, the ID token's claims or the token response. */
+    /** Before the type and the claims moved to hypersona.org, a server gave them under their earlier names alone. */
+    var earlierNamesOnly = false
     var metadata: JsonObjectBuilder.() -> Unit = {}
     var claims: JsonObjectBuilder.() -> Unit = {}
     var tokenResponse: JsonObjectBuilder.() -> Unit = {}
@@ -111,6 +113,10 @@ class FakeHypersona {
             put("revocation_endpoint", "$BASE/oauth/revoke")
             put("authorization_response_iss_parameter_supported", true)
             putJsonArray("code_challenge_methods_supported") { add("S256") }
+            putJsonArray("authorization_details_types_supported") {
+                if (!earlierNamesOnly) add(PERSONA_DATA)
+                add(EARLIER_PERSONA_DATA)
+            }
             metadata()
         }
         "/oauth/par" -> {
@@ -154,7 +160,7 @@ class FakeHypersona {
             put("expires_in", 300)
             putJsonArray("authorization_details") {
                 addJsonObject {
-                    put("type", PERSONA_DATA)
+                    put("type", if (earlierNamesOnly) EARLIER_PERSONA_DATA else PERSONA_DATA)
                     putJsonArray("locations") { add(ROOT) }
                 }
             }
@@ -169,7 +175,7 @@ class FakeHypersona {
             put("aud", CLIENT_ID)
             put("sub", "$BASE/cid/persona-1")
             put("nonce", nonce)
-            put("https://hypersona.app/ns/claims#persona_name", "Work")
+            put("https://hypersona.${if (earlierNamesOnly) "app" else "org"}/ns/claims#persona_name", "Work")
             claims()
         }
         return "e30.${base64Url(claims.toString().encodeToByteArray())}.signature"

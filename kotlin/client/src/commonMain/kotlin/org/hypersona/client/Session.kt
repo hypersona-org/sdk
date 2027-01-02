@@ -191,7 +191,7 @@ public class Session internal constructor(
             "nonce" to pending.nonce,
             "login_hint" to kept.persona,
             "prompt" to if (choosePersona) "select_account" else null,
-            "authorization_details" to authorizationDetails(config.access).toString(),
+            "authorization_details" to authorizationDetails(config.access, issuer.personaData).toString(),
         )
         val answer = http.postForm(address(issuer.pushEndpoint), form)
         if (!answer.ok) {
