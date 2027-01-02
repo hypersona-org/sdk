@@ -2,6 +2,23 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.22.0](https://github.com/hypersona-org/sdk/compare/v0.21.0...v0.22.0) (2027-01-01)
+
+
+### Features
+
+* **auth:** ask for what others share only in an app that uses it (THU-1430) ([#129](https://github.com/hypersona-org/sdk/issues/129)) ([7318e96](https://github.com/hypersona-org/sdk/commit/7318e962d4f30a30da63703322f18d358eb60132))
+* **auth:** let an app ask to see who its person shares with (HYP-471) ([#157](https://github.com/hypersona-org/sdk/issues/157)) ([460c4f1](https://github.com/hypersona-org/sdk/commit/460c4f125743bdedf0cb6bc397ffc60babe1b3c3))
+
+
+### Bug Fixes
+
+* **sync:** ask before a removal that was not sent takes a row that was changed since (HYP-468) ([#152](https://github.com/hypersona-org/sdk/issues/152)) ([d5b8cd1](https://github.com/hypersona-org/sdk/commit/d5b8cd1c2622b0307aa9a0fe74b39b79d5bea48f))
+* **sync:** forget a removed row's older changes, and play the refused days at random (HYP-468) ([#150](https://github.com/hypersona-org/sdk/issues/150)) ([eb49360](https://github.com/hypersona-org/sdk/commit/eb49360ad7a527e08992cbfa10fb6a7def88b6e0))
+* **sync:** keep a new row in the other tab while this one holds it back (HYP-479) ([#156](https://github.com/hypersona-org/sdk/issues/156)) ([2af5104](https://github.com/hypersona-org/sdk/commit/2af5104e78e9932d0dfc4cf5ae04cb5f143cd788))
+* **sync:** keep in both tabs what someone else changed while a person types in one (HYP-479) ([#154](https://github.com/hypersona-org/sdk/issues/154)) ([04aeb77](https://github.com/hypersona-org/sdk/commit/04aeb77506c0583df178b8fef658b50f2272f30d))
+* **sync:** stop two tabs reading the whole list again and again while one saves (HYP-440) ([#153](https://github.com/hypersona-org/sdk/issues/153)) ([72ee621](https://github.com/hypersona-org/sdk/commit/72ee6219abdaa4c1ef974be398ffaff33de0c61d))
+
 ## [0.21.0](https://github.com/hypersona-org/sdk/compare/v0.20.0...v0.21.0) (2027-01-01)
 
 
