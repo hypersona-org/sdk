@@ -2,6 +2,13 @@
 
 All notable changes to `@hypersona-org/sdk`. The package follows [semantic versioning](https://semver.org/). Before 1.0.0, a minor version may change the public API; each such change is listed here.
 
+## [0.22.1](https://github.com/hypersona-org/sdk/compare/v0.22.0...v0.22.1) (2027-01-02)
+
+
+### Package
+
+* ship the app skill once, under skills/hypersona (HYP-162) ([#159](https://github.com/hypersona-org/sdk/issues/159)) ([aa0d496](https://github.com/hypersona-org/sdk/commit/aa0d4969c9b9b3738afc804fb69b055ef4a2d39d))
+
 ## [0.22.0](https://github.com/hypersona-org/sdk/compare/v0.21.0...v0.22.0) (2027-01-01)
 
 
