@@ -4,9 +4,6 @@ import { execFileSync } from 'node:child_process'
 import { readFileSync } from 'node:fs'
 
 const pkg = JSON.parse(readFileSync(new URL('../package.json', import.meta.url), 'utf8'))
-// npm pack runs prepack, which copies skills/hypersona/ to skill/; this check skips scripts, so it makes that copy itself.
-execFileSync('node', ['scripts/legacy-skill.mjs'])
-assert.equal(readFileSync(new URL('../skill/SKILL.md', import.meta.url), 'utf8'), readFileSync(new URL('../skills/hypersona/SKILL.md', import.meta.url), 'utf8'))
 const [packed] = JSON.parse(execFileSync('npm', ['pack', '--dry-run', '--json', '--ignore-scripts'], { encoding: 'utf8' }))
 const files = new Set(packed.files.map(file => file.path))
 
@@ -15,13 +12,14 @@ assert.equal(pkg.license, 'Apache-2.0')
 // matches `repository` against the repository that runs it, so it names this one exactly.
 assert.equal(pkg.private, undefined, 'the package is publishable')
 assert.deepEqual(pkg.repository, { type: 'git', url: 'git+https://github.com/hypersona-org/sdk.git' })
-for (const required of ['LICENSE', 'README.md', 'CHANGELOG.md', 'SHAPE-FEATURES.md', 'package.json', 'skills/hypersona/SKILL.md', 'skills/hypersona/examples/connect.html', 'skill/SKILL.md', 'skill/examples/connect.html',
+for (const required of ['LICENSE', 'README.md', 'CHANGELOG.md', 'SHAPE-FEATURES.md', 'package.json', 'skills/hypersona/SKILL.md', 'skills/hypersona/examples/connect.html',
   'skills/hypersona/examples/todos.mjs', 'skills/hypersona/examples/client.json', 'skills/hypersona-shapes/SKILL.md', 'assets/connect-button.css', 'assets/connect-glyph-brand.svg',
   'assets/connect-glyph-surface.svg', 'dist/index.js', 'dist/index.d.ts', 'dist/oauth.js', 'dist/connect.js', 'dist/connect.d.ts',
   'dist/recurrence.js', 'dist/generated/connect-assets.js', 'dist/generated/todo.js']) {
   assert.ok(files.has(required), `the tarball lacks ${required}`)
 }
 for (const file of files) {
+  assert.ok(!file.startsWith('skill/'), `the app skill ships once, under skills/hypersona/, not as ${file}`)
   assert.ok(!/^(src|test|fixtures|scripts|coverage|node_modules|packages)\//u.test(file), `the tarball must not ship ${file}`)
   assert.ok(!/\.env|\.pem$|\.key$/u.test(file), `the tarball must not ship ${file}`)
 }
