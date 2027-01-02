@@ -28,13 +28,16 @@ public class AccessRequest(
     public val purpose: String? = null,
 )
 
-internal const val PERSONA_DATA = "https://hypersona.app/ns/rar#persona-data"
+internal const val PERSONA_DATA = "https://hypersona.org/ns/rar#persona-data"
 
-/** The `authorization_details` (RFC 9396) that ask for [access]. */
-internal fun authorizationDetails(access: List<AccessRequest>): JsonArray = buildJsonArray {
+/** The name the type had before. A server that does not list the new one reads only this. */
+internal const val EARLIER_PERSONA_DATA = "https://hypersona.app/ns/rar#persona-data"
+
+/** The `authorization_details` (RFC 9396) that ask for [access], as objects of [type]. */
+internal fun authorizationDetails(access: List<AccessRequest>, type: String): JsonArray = buildJsonArray {
     access.forEach { request ->
         addJsonObject {
-            put("type", PERSONA_DATA)
+            put("type", type)
             put("datatypes", JsonArray(request.shapes.map(::JsonPrimitive)))
             put("actions", JsonArray(request.actions.sorted().map { JsonPrimitive(it.wire) }))
             request.purpose?.let { put("purpose", it) }

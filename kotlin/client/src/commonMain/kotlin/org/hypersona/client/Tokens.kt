@@ -18,7 +18,10 @@ internal class Tokens(val access: String, val refresh: String?, val expiresAt: L
 /** Who an ID token names, and the persona's name when it gives one. */
 internal class Persona(val subject: String, val name: String?)
 
-private const val PERSONA_NAME = "https://hypersona.app/ns/claims#persona_name"
+private const val PERSONA_NAME = "https://hypersona.org/ns/claims#persona_name"
+
+/** The name the claim had before. A server gives this one alone when it does not know the new one. */
+private const val EARLIER_PERSONA_NAME = "https://hypersona.app/ns/claims#persona_name"
 private const val MAX_NAME_LENGTH = 200
 
 /** A subject that names a person and not a persona: its `name` is that person's. */
@@ -72,6 +75,7 @@ internal fun personaOf(payload: JsonObject, issuer: String, clientId: String, no
     // The claim decides even when it holds no name to show: `name` is then the person's own.
     val given = when {
         PERSONA_NAME in claims -> claims.text(PERSONA_NAME)
+        EARLIER_PERSONA_NAME in claims -> claims.text(EARLIER_PERSONA_NAME)
         PERSON.containsMatchIn(subject) -> null
         else -> claims.text("name")
     }
@@ -95,7 +99,7 @@ private fun claimsOf(idToken: String): JsonObject? {
 internal fun storageOf(payload: JsonObject, issuer: Address): String? {
     val granted = (payload["authorization_details"] as? JsonArray).orEmpty()
         .filterIsInstance<JsonObject>()
-        .filter { it.text("type") == PERSONA_DATA }
+        .filter { it.text("type") in setOf(PERSONA_DATA, EARLIER_PERSONA_DATA) }
     if (granted.isEmpty()) return null
     val root = granted
         .map { (it["locations"] as? JsonArray)?.singleOrNull()?.text() }
